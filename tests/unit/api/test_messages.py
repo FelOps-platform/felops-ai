@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from felops.api.main import app
+from felops.services.message_service import MessageService
 
 
 def _valid_payload(**overrides) -> dict:
@@ -52,15 +53,16 @@ def _post_blocked_requests(
     idempotency_keys: tuple[str, str],
 ) -> tuple[object, object]:
     gate = threading.Event()
-    original_graph = app.state.graph
-    app.state.graph = _BlockingGraph(gate)
+    container = app.state.container
+    original_service = container.message_service
+    container.message_service = MessageService(_BlockingGraph(gate))
     try:
         first = client.post(url, headers=_headers(idempotency_keys[0]), json=_valid_payload())
         second = client.post(url, headers=_headers(idempotency_keys[1]), json=_valid_payload())
         return first, second
     finally:
         gate.set()
-        app.state.graph = original_graph
+        container.message_service = original_service
 
 
 def test_submit_message_returns_202(client: TestClient) -> None:
@@ -204,3 +206,65 @@ def test_different_conversations_independent(client: TestClient) -> None:
     assert r1.status_code == 202
     assert r2.status_code == 202
     assert r1.json()["job_id"] != r2.json()["job_id"]
+
+
+_URL = "/workspaces/ws-1/conversations/conv-validation/messages"
+
+
+def test_integer_agent_id_is_accepted(client: TestClient) -> None:
+    """Contract §3.1 example sends agent_id as an integer (12)."""
+    resp = client.post(_URL, headers=_headers("key-int-agent"), json=_valid_payload(agent_id=12))
+    assert resp.status_code == 202
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"channel": "sms"},
+        {"content": "   "},
+        {"locale": "  "},
+        {"sender": {"id": "  ", "name": "x"}},
+        {"agent_config": {}},
+        {"agent_config": {"name": " ", "instructions": {}, "tools": []}},
+        {
+            "agent_config": {
+                "name": "n",
+                "instructions": {"role": "r", "language_constraints": "", "response_format": ""},
+                "tools": [],
+                "sub_agents": ["other_agent"],
+            }
+        },
+    ],
+)
+def test_invalid_body_returns_422(client: TestClient, overrides: dict) -> None:
+    resp = client.post(_URL, headers=_headers("key-invalid"), json=_valid_payload(**overrides))
+    assert resp.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/workspaces/a%3Ab/conversations/conv-1/messages",  # ':' would collide in thread_id
+        "/workspaces/ws-1/conversations/%20%20/messages",  # blank conversation id
+    ],
+)
+def test_invalid_path_ids_return_400(client: TestClient, url: str) -> None:
+    resp = client.post(url, headers=_headers("key-bad-path"), json=_valid_payload())
+    assert resp.status_code == 400
+
+
+def test_second_turn_keeps_checkpointed_history(client: TestClient) -> None:
+    import time
+
+    url = "/workspaces/ws-turns/conversations/conv-turns/messages"
+    service = app.state.container.message_service
+    for key in ("turn-1", "turn-2"):
+        job_id = client.post(url, headers=_headers(key), json=_valid_payload()).json()["job_id"]
+        for _ in range(200):  # wait up to ~2s for the stub graph to finish
+            if service.get_job(job_id).status == "done":
+                break
+            time.sleep(0.01)
+        assert service.get_job(job_id).status == "done"
+    config = {"configurable": {"thread_id": "ws-turns:conv-turns"}}
+    messages = app.state.graph.get_state(config).values["messages"]
+    assert len(messages) == 4  # human, ai, human, ai

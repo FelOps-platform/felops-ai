@@ -21,6 +21,7 @@ class Container:
     settings: Settings
     checkpointer: BaseCheckpointSaver
     graph: CompiledStateGraph
+    message_service: MessageService
     embedding: EmbeddingModel | None = None
     vector_store: VectorStore | None = None
 
@@ -32,10 +33,6 @@ def init_container(
     embedding: EmbeddingModel | None = None,
     vector_store: VectorStore | None = None,
 ) -> Container:
-    message_service: MessageService
-
-
-def init_container(checkpointer: BaseCheckpointSaver | None = None) -> Container:
     """Build the process-level container once.
 
     Checkpointer construction is owned by build_graph().  When
@@ -60,12 +57,7 @@ def init_container(checkpointer: BaseCheckpointSaver | None = None) -> Container
         settings=resolved_settings,
         checkpointer=graph.checkpointer,
         graph=graph,
+        message_service=MessageService(graph),
         embedding=resolved_embedding,
         vector_store=resolved_vector_store,
-    )
-    message_service = MessageService(graph)
-    return Container(
-        checkpointer=graph.checkpointer,
-        graph=graph,
-        message_service=message_service,
     )

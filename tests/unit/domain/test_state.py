@@ -466,3 +466,20 @@ class TestStrictAgentConfig:
     def test_invalid_contract_config_rejected(self, payload):
         with pytest.raises(ValidationError):
             StrictAgentConfig.model_validate(payload)
+
+
+class TestStrictAgentConfigSubAgents:
+    _BASE = {
+        "name": "Support",
+        "instructions": {"role": "r", "language_constraints": "", "response_format": ""},
+        "tools": [],
+    }
+
+    def test_default_sub_agent_accepted(self):
+        cfg = StrictAgentConfig.model_validate({**self._BASE, "sub_agents": ["customer_support"]})
+        assert cfg.sub_agents == ["customer_support"]
+
+    @pytest.mark.parametrize("sub_agents", [["other"], [], ["customer_support", "other"]])
+    def test_other_sub_agents_rejected(self, sub_agents):
+        with pytest.raises(ValidationError, match="sub_agent_unsupported"):
+            StrictAgentConfig.model_validate({**self._BASE, "sub_agents": sub_agents})

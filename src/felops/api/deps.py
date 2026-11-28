@@ -2,23 +2,18 @@ from __future__ import annotations
 
 import hmac
 import os
-from contextvars import ContextVar
 from typing import TYPE_CHECKING, Annotated
 
 from fastapi import Depends, HTTPException, Path, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langgraph.graph.state import CompiledStateGraph
 
-from felops.domain.workspace import WorkspaceContext
+from felops.domain.workspace import WorkspaceContext, workspace_ctx_var
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
 
 if TYPE_CHECKING:
     from felops.services.message_service import MessageService
-
-_workspace_ctx_var: ContextVar[WorkspaceContext | None] = ContextVar(
-    "workspace_context", default=None
-)
 
 security = HTTPBearer(auto_error=False)
 
@@ -44,7 +39,7 @@ def _matches_bearer_token(
 
 
 def get_current_workspace_context() -> WorkspaceContext:
-    ctx = _workspace_ctx_var.get()
+    ctx = workspace_ctx_var.get()
     if ctx is None:
         raise RuntimeError("WorkspaceContext has not been initialized for this request.")
     return ctx
@@ -71,13 +66,14 @@ async def get_workspace_context(
     workspace_id: Annotated[str, Path(description="Workspace identifier from path")],
     _: Annotated[None, Depends(verify_backend_identity)],
 ) -> WorkspaceContext:
-    if not workspace_id or not workspace_id.strip():
+    try:
+        ctx = WorkspaceContext(workspace_id=workspace_id)
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="workspace_id path parameter cannot be empty.",
-        )
-    ctx = WorkspaceContext(workspace_id=workspace_id)
-    _workspace_ctx_var.set(ctx)
+            detail="workspace_id must be non-blank and must not contain ':'.",
+        ) from exc
+    workspace_ctx_var.set(ctx)
     return ctx
 
 

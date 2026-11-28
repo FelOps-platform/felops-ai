@@ -1,5 +1,4 @@
 """Unit tests for app/container.py and api/deps.py dependencies."""
-"""Unit tests for app/container.py and api/deps.py get_graph, get_message_service."""
 
 from types import SimpleNamespace
 
@@ -11,8 +10,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.vector import QdrantVectorStore
-from felops.api.deps import get_embedding_model, get_graph, get_vector_store
-from felops.api.deps import get_graph, get_message_service
+from felops.api.deps import get_embedding_model, get_graph, get_message_service, get_vector_store
 from felops.api.main import app
 from felops.app.container import Container, init_container
 from felops.app.settings import Settings
@@ -29,6 +27,7 @@ def test_init_container(monkeypatch: pytest.MonkeyPatch):
     assert isinstance(container.checkpointer, InMemorySaver)
     assert isinstance(container.graph, CompiledStateGraph)
     assert container.graph.checkpointer is container.checkpointer
+    assert isinstance(container.message_service, MessageService)
     assert container.embedding is None
     assert container.vector_store is None
 
@@ -127,13 +126,11 @@ def test_get_vector_store_uninitialized_raises():
 def test_get_message_service_dependency():
     with TestClient(app):
         req = Request({"type": "http", "app": app})
-        svc = get_message_service(req)
-        assert isinstance(svc, MessageService)
+        assert isinstance(get_message_service(req), MessageService)
 
 
 def test_get_message_service_uninitialized_container_raises():
-    empty_app = FastAPI()
-    req = Request({"type": "http", "app": empty_app})
+    req = Request({"type": "http", "app": FastAPI()})
     with pytest.raises(RuntimeError, match="Container has not been initialized"):
         get_message_service(req)
 

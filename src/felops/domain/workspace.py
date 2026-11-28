@@ -7,15 +7,29 @@ baggage.  Repositories require it as a non-optional argument.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Annotated, Any
 
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, Field, field_validator
 
 
 class WorkspaceContext(BaseModel, frozen=True):
     """Immutable workspace identity, propagated everywhere"""
 
     workspace_id: str = Field(min_length=1)
+
+    @field_validator("workspace_id")
+    @classmethod
+    def _valid_workspace_id(cls, value: str) -> str:
+        value = value.strip()
+        if not value or ":" in value:
+            raise ValueError("workspace_id must be non-blank and must not contain ':'")
+        return value
+
+
+workspace_ctx_var: ContextVar[WorkspaceContext | None] = ContextVar(
+    "workspace_context", default=None
+)
 
 
 def make_thread_id(workspace_id: str, conversation_id: str) -> str:
@@ -40,8 +54,8 @@ def coerce_domain_id(value: Any) -> str:
     """Normalize wire str or integer IDs at API ingress to canonical strings."""
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         raise ValueError("identifier must be a non-empty string or integer")
-    normalized = str(value)
-    if not normalized.strip():
+    normalized = str(value).strip()
+    if not normalized:
         raise ValueError("identifier must not be blank")
     return normalized
 

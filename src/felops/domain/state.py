@@ -129,6 +129,13 @@ class StrictAgentConfig(BaseModel):
             raise ValueError("agent_config.name must not be blank")
         return value
 
+    @field_validator("sub_agents")
+    @classmethod
+    def _only_default_sub_agent(cls, value: list[str]) -> list[str]:
+        if value != [DEFAULT_SUB_AGENT_ID]:
+            raise ValueError("sub_agent_unsupported")
+        return value
+
     def to_agent_config(self) -> AgentConfig:
         return AgentConfig.model_validate(self.model_dump())
 

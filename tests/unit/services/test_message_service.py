@@ -10,9 +10,11 @@ from langchain_core.messages import HumanMessage
 
 from felops.domain.agent import DEFAULT_AUDIENCE, DEFAULT_SUB_AGENT_ID
 from felops.domain.job import JobSender, JobStatus
-from felops.domain.state import AgentConfig, AgentInstructions, AgentState
-from felops.domain.workspace import WorkspaceContext, make_thread_id
+from felops.domain.state import AgentConfig, AgentInstructions
+from felops.domain.workspace import WorkspaceContext, make_thread_id, workspace_ctx_var
 from felops.services.message_service import (
+    ERROR_CANCELLED,
+    ERROR_INTERNAL,
     ConversationBusy,
     DuplicateIdempotencyKey,
     MessageService,
@@ -52,7 +54,7 @@ async def _submit(
     graph: MagicMock,
     **overrides,
 ):
-    return await service.submit_message(_make_command(**overrides), graph=graph)
+    return await service.submit_message(_make_command(**overrides))
 
 
 def _make_config() -> AgentConfig:
@@ -69,14 +71,13 @@ async def _drain_tasks(service: MessageService) -> None:
 
 @pytest.mark.asyncio
 async def test_submit_returns_job_with_queued_status() -> None:
-    service = MessageService()
     gate = asyncio.Event()
 
     async def slow_graph(*args, **kwargs):
         await gate.wait()
         return {}
 
-    graph = _make_graph(slow_graph)
+    service, graph = _make_service_graph(slow_graph)
     job = await _submit(service, graph)
     assert job.status == JobStatus.QUEUED
     gate.set()
@@ -102,8 +103,7 @@ async def test_submit_stores_job_retrievable_by_id() -> None:
 
 @pytest.mark.asyncio
 async def test_duplicate_idempotency_key_raises() -> None:
-    service = MessageService()
-    graph = _make_graph()
+    service, graph = _make_service_graph()
     first = await _submit(service, graph, idempotency_key="key-dup")
     with pytest.raises(DuplicateIdempotencyKey) as exc_info:
         await _submit(
@@ -133,14 +133,13 @@ async def test_duplicate_key_different_workspace_ok() -> None:
 
 @pytest.mark.asyncio
 async def test_conversation_busy_raises() -> None:
-    service = MessageService()
     gate = asyncio.Event()
 
     async def slow_graph(*args, **kwargs):
         await gate.wait()
         return {}
 
-    graph = _make_graph(slow_graph)
+    service, graph = _make_service_graph(slow_graph)
     first = await _submit(service, graph, content="First")
     with pytest.raises(ConversationBusy) as exc_info:
         await _submit(service, graph, idempotency_key="key-2", content="Second")
@@ -182,13 +181,12 @@ async def test_job_status_transitions_to_done() -> None:
 
 @pytest.mark.asyncio
 async def test_job_status_transitions_to_failed_on_error() -> None:
-    service = MessageService()
-    graph = _make_graph(RuntimeError("boom"))
+    service, graph = _make_service_graph(RuntimeError("boom"))
     job = await _submit(service, graph)
     await _drain_tasks(service)
     assert job.status == JobStatus.FAILED
     assert job.finished_at is not None
-    assert job.error == "boom"
+    assert job.error == ERROR_INTERNAL  # sanitized: never the raw exception text
 
 
 @pytest.mark.asyncio
@@ -206,18 +204,36 @@ async def test_initial_state_has_correct_fields() -> None:
         agent_config=cfg,
     )
     await _drain_tasks(service)
-    state: AgentState = graph.ainvoke.call_args.args[0]
-    assert isinstance(state, AgentState)
-    assert state.workspace_id == "ws-42"
-    assert state.agent_id == "agent-7"
-    assert state.sub_agent_id == DEFAULT_SUB_AGENT_ID
-    assert state.audience == DEFAULT_AUDIENCE
-    assert state.channel == "whatsapp"
-    assert state.conversation_id == "conv-99"
-    assert state.agent_config == cfg
-    assert len(state.messages) == 1
-    assert isinstance(state.messages[0], HumanMessage)
-    assert state.messages[0].content == "Where is my order?"
+    turn_input = graph.ainvoke.call_args.args[0]
+    assert turn_input["workspace_id"] == "ws-42"
+    assert turn_input["agent_id"] == "agent-7"
+    assert turn_input["sub_agent_id"] == DEFAULT_SUB_AGENT_ID
+    assert turn_input["audience"] == DEFAULT_AUDIENCE
+    assert turn_input["channel"] == "whatsapp"
+    assert turn_input["conversation_id"] == "conv-99"
+    assert turn_input["agent_config"] == cfg
+    assert len(turn_input["messages"]) == 1
+    assert isinstance(turn_input["messages"][0], HumanMessage)
+    assert turn_input["messages"][0].content == "Where is my order?"
+
+
+@pytest.mark.asyncio
+async def test_turn_input_only_has_this_turns_fields() -> None:
+    """Fields owned by later nodes must not be sent, or turn 2 would reset them."""
+    service, graph = _make_service_graph()
+    await _submit(service, graph)
+    await _drain_tasks(service)
+    turn_input = graph.ainvoke.call_args.args[0]
+    assert set(turn_input) == {
+        "workspace_id",
+        "agent_id",
+        "sub_agent_id",
+        "audience",
+        "channel",
+        "conversation_id",
+        "agent_config",
+        "messages",
+    }
 
 
 @pytest.mark.asyncio
@@ -251,3 +267,67 @@ async def test_submit_stores_locale_and_sender_on_job() -> None:
     await _drain_tasks(service)
     assert job.locale == "ar"
     assert job.sender == sender
+
+
+@pytest.mark.asyncio
+async def test_failed_job_frees_slot_and_hides_raw_error() -> None:
+    service, graph = _make_service_graph(RuntimeError("secret-token-123"))
+    job = await _submit(service, graph, idempotency_key="k-fail")
+    await _drain_tasks(service)
+    assert job.status == JobStatus.FAILED
+    assert job.error == ERROR_INTERNAL
+    assert "secret" not in (job.error or "")
+    # FAILED → a new message with a new key is accepted on the same conversation.
+    again = await _submit(service, graph, idempotency_key="k-after-fail")
+    assert again.job_id != job.job_id
+
+
+@pytest.mark.asyncio
+async def test_busy_rejection_does_not_poison_idempotency_key() -> None:
+    gate = asyncio.Event()
+
+    async def _wait(*_args, **_kwargs):
+        await gate.wait()
+
+    service, graph = _make_service_graph(_wait)
+    first = await _submit(service, graph, idempotency_key="k1")
+    with pytest.raises(ConversationBusy):
+        await _submit(service, graph, idempotency_key="k2")
+    gate.set()
+    await _drain_tasks(service)
+    assert first.status == JobStatus.DONE
+    retry = await _submit(service, graph, idempotency_key="k2")  # same key, now accepted
+    assert retry.job_id != first.job_id
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_running_job_and_frees_slot() -> None:
+    async def _forever(*_args, **_kwargs):
+        await asyncio.sleep(30)
+
+    service, graph = _make_service_graph(_forever)
+    job = await _submit(service, graph)
+    await asyncio.sleep(0)  # let the task start
+    await service.shutdown()
+    assert job.status == JobStatus.FAILED
+    assert job.error == ERROR_CANCELLED
+    assert job.finished_at is not None
+    assert not service._active_jobs
+
+
+@pytest.mark.asyncio
+async def test_background_run_has_workspace_context() -> None:
+    seen = {}
+
+    async def _peek(*_args, **_kwargs):
+        seen["ctx"] = workspace_ctx_var.get()
+
+    service, graph = _make_service_graph(_peek)
+    await _submit(service, graph, workspace=WorkspaceContext(workspace_id="ws-ctx"))
+    await _drain_tasks(service)
+    assert seen["ctx"] == WorkspaceContext(workspace_id="ws-ctx")
+
+
+def test_service_requires_a_graph() -> None:
+    with pytest.raises(TypeError):
+        MessageService()  # type: ignore[call-arg]

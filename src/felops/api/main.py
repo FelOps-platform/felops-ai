@@ -16,6 +16,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await container.message_service.shutdown()  # cancel in-flight jobs first
         # Shutdown: release adapters and P3 resources here.
         try:
             close_fn = getattr(container.embedding, "close", None)
