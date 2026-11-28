@@ -189,8 +189,7 @@ class CatalogSnapshot(BaseModel, frozen=True):
             missing = [field for field in _CATALOG_FIELDS if field not in tool]
             if missing:
                 raise ValueError(
-                    f"catalog entry {index} is missing required field(s): "
-                    f"{', '.join(missing)}"
+                    f"catalog entry {index} is missing required field(s): {', '.join(missing)}"
                 )
         return data
 

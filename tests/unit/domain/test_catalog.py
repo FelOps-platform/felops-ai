@@ -17,9 +17,7 @@ from pydantic import ValidationError
 
 from felops.domain.tools import CatalogSnapshot, ToolSpec
 
-_CATALOG_FIXTURE = (
-    Path(__file__).resolve().parents[3] / "fixtures" / "catalog" / "catalog.json"
-)
+_CATALOG_FIXTURE = Path(__file__).resolve().parents[3] / "fixtures" / "catalog" / "catalog.json"
 _TOOL_IDS = {
     "lookup_order",
     "refund_order",
@@ -175,9 +173,7 @@ def test_partial_entries_are_rejected() -> None:
 
 def test_deprecated_entries_are_preserved() -> None:
     """The backend deprecates instead of deleting; ids are never reused."""
-    snapshot = CatalogSnapshot.model_validate(
-        {"tools": [_entry("refund_order", deprecated=True)]}
-    )
+    snapshot = CatalogSnapshot.model_validate({"tools": [_entry("refund_order", deprecated=True)]})
 
     tool = snapshot.get("refund_order")
     assert tool is not None

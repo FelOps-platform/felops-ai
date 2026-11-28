@@ -77,9 +77,7 @@ def test_blank_urls_require_explicit_configuration(monkeypatch: pytest.MonkeyPat
         settings.to_qdrant_config()
 
 
-def test_felops_config_path_override(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_felops_config_path_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for var in (
         "EMBEDDING_URL",
         "EMBEDDING_MODEL_ID",
