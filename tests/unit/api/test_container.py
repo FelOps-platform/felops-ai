@@ -11,7 +11,8 @@ from felops.adapters.vector import QdrantVectorStore
 from felops.api.deps import get_embedding_model, get_graph, get_vector_store
 from felops.api.main import app
 from felops.app.container import Container, init_container
-from felops.app.settings import Settings
+from felops.app.settings import IngestionFetchSettings, IngestionSettings, Settings
+from felops.services.ingestion import IngestionPipeline
 
 
 def test_init_container(monkeypatch: pytest.MonkeyPatch):
@@ -26,6 +27,60 @@ def test_init_container(monkeypatch: pytest.MonkeyPatch):
     assert container.graph.checkpointer is container.checkpointer
     assert container.embedding is None
     assert container.vector_store is None
+    assert container.ingestion is None
+
+
+@pytest.mark.parametrize(
+    ("embedding_url", "qdrant_url"),
+    [("http://tei:80", None), (None, "http://qdrant:6333"), (None, None)],
+)
+def test_init_container_leaves_ingestion_unconfigured_without_both_urls(
+    monkeypatch: pytest.MonkeyPatch,
+    embedding_url: str | None,
+    qdrant_url: str | None,
+) -> None:
+    if embedding_url is None:
+        monkeypatch.delenv("EMBEDDING_URL", raising=False)
+    else:
+        monkeypatch.setenv("EMBEDDING_URL", embedding_url)
+    if qdrant_url is None:
+        monkeypatch.delenv("QDRANT_URL", raising=False)
+    else:
+        monkeypatch.setenv("QDRANT_URL", qdrant_url)
+
+    assert init_container(settings=Settings(_env_file=None)).ingestion is None
+
+
+def test_init_container_wires_ingestion_with_configured_fetch_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EMBEDDING_URL", "http://tei:80")
+    monkeypatch.setenv("QDRANT_URL", "http://qdrant:6333")
+    settings = Settings(
+        _env_file=None,
+        ingestion=IngestionSettings(
+            fetch=IngestionFetchSettings(
+                timeout_seconds=8.5,
+                max_bytes=4096,
+                allowed_hosts=["docs.example", "cdn.example"],
+                allow_private_hosts=["docs.example"],
+                allowed_content_types=["application/pdf", "text/markdown"],
+                require_https=False,
+            )
+        ),
+    )
+
+    container = init_container(settings=settings)
+
+    assert isinstance(container.ingestion, IngestionPipeline)
+    fetcher = container.ingestion.text_fetcher
+    assert fetcher is not None
+    assert fetcher.timeout_seconds == 8.5
+    assert fetcher.max_bytes == 4096
+    assert fetcher.allowed_hosts == {"docs.example", "cdn.example"}
+    assert fetcher.allow_private_hosts == {"docs.example"}
+    assert fetcher.allowed_content_types == {"application/pdf", "text/markdown"}
+    assert fetcher.require_https is False
 
 
 def test_init_container_wires_tei_when_embedding_url_set(monkeypatch: pytest.MonkeyPatch):

@@ -18,16 +18,9 @@ from typing import Any
 import httpx
 
 from felops.domain.retrieval_types import Vector
+from felops.ports.embedding import EmbeddingError
 
 _RETRYABLE_STATUS = frozenset({408, 429})
-
-
-class EmbeddingError(RuntimeError):
-    """Raised when the embedding service fails or returns an invalid payload."""
-
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
-        super().__init__(message)
-        self.retryable = retryable
 
 
 @dataclass(frozen=True, slots=True)

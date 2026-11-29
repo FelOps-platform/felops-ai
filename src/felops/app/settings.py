@@ -54,6 +54,21 @@ class VectorSettings(BaseModel):
     timeout: int = Field(gt=0)
 
 
+class IngestionFetchSettings(BaseModel):
+    """Safety and resource limits for fetching ingestion URLs."""
+
+    timeout_seconds: float = Field(default=15.0, gt=0)
+    max_bytes: int = Field(default=1_048_576, gt=0)
+    require_https: bool = True
+    allowed_hosts: list[str] = Field(default_factory=list)
+    allow_private_hosts: list[str] = Field(default_factory=list)
+    allowed_content_types: list[str] = Field(default_factory=list)
+
+
+class IngestionSettings(BaseModel):
+    fetch: IngestionFetchSettings = Field(default_factory=IngestionFetchSettings)
+
+
 def _blank_to_none(value: str | None) -> str | None:
     if value is None:
         return None
@@ -73,6 +88,7 @@ class Settings(BaseSettings):
 
     embedding: EmbeddingSettings
     vector: VectorSettings
+    ingestion: IngestionSettings = Field(default_factory=IngestionSettings)
 
     embedding_url: str | None = None
     embedding_model_id: str | None = None

@@ -8,11 +8,14 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 
 from felops.adapters.embedding import TeiEmbeddingModel
+from felops.adapters.ingestion.chunker import FixedSizeChunker
+from felops.adapters.ingestion.fetcher import HttpTextFetcher
 from felops.adapters.vector import QdrantVectorStore
 from felops.app.settings import Settings
 from felops.orchestrator.graph import build_graph
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
+from felops.services.ingestion.pipeline import IngestionPipeline
 
 
 @dataclass
@@ -22,6 +25,7 @@ class Container:
     graph: CompiledStateGraph
     embedding: EmbeddingModel | None = None
     vector_store: VectorStore | None = None
+    ingestion: IngestionPipeline | None = None
 
 
 def init_container(
@@ -51,10 +55,29 @@ def init_container(
     if resolved_vector_store is None and resolved_settings.qdrant_url is not None:
         resolved_vector_store = QdrantVectorStore(resolved_settings.to_qdrant_config())
 
+    ingestion = None
+    if resolved_embedding is not None and resolved_vector_store is not None:
+        fetch_settings = resolved_settings.ingestion.fetch
+        ingestion = IngestionPipeline(
+            resolved_embedding,
+            resolved_vector_store,
+            text_fetcher=HttpTextFetcher(
+                timeout_seconds=fetch_settings.timeout_seconds,
+                max_bytes=fetch_settings.max_bytes,
+                allowed_hosts=frozenset(fetch_settings.allowed_hosts) or None,
+                allow_private_hosts=frozenset(fetch_settings.allow_private_hosts),
+                allowed_content_types=frozenset(fetch_settings.allowed_content_types),
+                require_https=fetch_settings.require_https,
+            ),
+            chunker=FixedSizeChunker(),
+            max_bytes=fetch_settings.max_bytes,
+        )
+
     return Container(
         settings=resolved_settings,
         checkpointer=graph.checkpointer,
         graph=graph,
         embedding=resolved_embedding,
         vector_store=resolved_vector_store,
+        ingestion=ingestion,
     )
