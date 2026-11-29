@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import httpx
 import pytest
-from tests.fakes.retrieval import FakeEmbeddingModel, FakeVectorStore
 
 from felops.adapters.ingestion.chunker import FixedSizeChunker
 from felops.adapters.ingestion.fetcher import HttpTextFetcher
@@ -17,6 +16,7 @@ from felops.domain.retrieval_types import Vector
 from felops.ports.embedding import EmbeddingError
 from felops.ports.vector import VectorStoreError
 from felops.services.ingestion import IngestionPipeline
+from tests.fakes.retrieval import FakeEmbeddingModel, FakeVectorStore
 
 pytestmark = pytest.mark.asyncio
 

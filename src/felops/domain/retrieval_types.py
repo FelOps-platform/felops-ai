@@ -92,8 +92,8 @@ class Hit(BaseModel, frozen=True):
     ``id`` is the vector-item id (same as VectorItem.id).
     ``score`` is the relevance score (higher = better, scale depends on the
     store and the fusion method, e.g. RRF).
-    ``payload`` echoes the stored metadata so the Retriever can build ``Chunk``
-    objects without a second lookup.
+    ``payload`` echoes the stored metadata so the Retriever can build
+    ``RetrievedChunk`` objects without a second lookup.
     """
 
     id: str

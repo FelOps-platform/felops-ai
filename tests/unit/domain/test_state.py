@@ -17,7 +17,6 @@ from felops.domain.state import (
     AgentToolConfig,
     Approval,
     ApprovalStatus,
-    Chunk,
     Plan,
     PlanStep,
     StrictAgentConfig,
@@ -79,29 +78,6 @@ class TestPlan:
         s2 = PlanStep(description="step 2")
         plan = Plan(steps=[s1, s2])
         assert len(plan.steps) == 2
-
-
-# Chunk
-
-
-class TestChunk:
-    def test_creation(self):
-        c = Chunk(chunk_id="c-1", source_id="src-1", content="hello")
-        assert c.chunk_id == "c-1"
-        assert c.source_id == "src-1"
-        assert c.content == "hello"
-        assert c.score == 0.0
-        assert c.metadata == {}
-
-    def test_score_and_metadata(self):
-        c = Chunk(chunk_id="c-1", source_id="s", content="x", score=0.9, metadata={"page": 1})
-        assert c.score == 0.9
-        assert c.metadata["page"] == 1
-
-    def test_frozen(self):
-        c = Chunk(chunk_id="c-1", source_id="s", content="x")
-        with pytest.raises(ValidationError):
-            c.content = "y"  # type: ignore[misc]
 
 
 # ToolCall

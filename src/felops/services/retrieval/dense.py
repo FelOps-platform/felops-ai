@@ -1,7 +1,7 @@
 """Dense retriever v0 — §4 Retriever, task 1.4.
 
 Embeds the query with the active ``EmbeddingModel``, runs a dense top-k
-search against the ``VectorStore``, and maps each ``Hit`` to a ``Chunk``
+search against the ``VectorStore``, and maps each ``Hit`` to a ``RetrievedChunk``
 citation.  Retrieval is agent-scoped (§3.2): a query with
 ``source_id=None`` searches every source of that workspace and agent, while
 a query with a source id narrows the search to one document.
@@ -73,4 +73,4 @@ class DenseRetriever:
         )
         chunks = [chunk for hit in hits if (chunk := _to_chunk(hit, ns)) is not None]
         chunks.sort(key=lambda chunk: chunk.score, reverse=True)
-        return chunks
+        return chunks[: q.k]

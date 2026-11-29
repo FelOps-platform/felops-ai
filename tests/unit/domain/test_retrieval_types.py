@@ -1,12 +1,20 @@
 """Unit tests for felops.domain.retrieval_types.
 
-Covers Vector, VectorItem, HybridQuery, Filter, Hit, and Query.
+Covers Vector, VectorItem, HybridQuery, Filter, Hit, Query, and RetrievedChunk.
 """
 
 import pytest
 from pydantic import ValidationError
 
-from felops.domain.retrieval_types import Filter, Hit, HybridQuery, Query, Vector, VectorItem
+from felops.domain.retrieval_types import (
+    Filter,
+    Hit,
+    HybridQuery,
+    Query,
+    RetrievedChunk,
+    Vector,
+    VectorItem,
+)
 
 # ---------------------------------------------------------------------------
 # Vector
@@ -188,3 +196,30 @@ class TestQuery:
         q = Query(text="q", agent_id="ag-1")
         with pytest.raises(ValidationError):
             q.k = 4  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# RetrievedChunk
+# ---------------------------------------------------------------------------
+
+
+class TestRetrievedChunk:
+    def test_creation(self):
+        c = RetrievedChunk(chunk_id="c-1", source_id="src-1", content="hello")
+        assert c.chunk_id == "c-1"
+        assert c.source_id == "src-1"
+        assert c.content == "hello"
+        assert c.score == 0.0
+        assert c.metadata == {}
+
+    def test_score_and_metadata(self):
+        c = RetrievedChunk(
+            chunk_id="c-1", source_id="s", content="x", score=0.9, metadata={"page": 1}
+        )
+        assert c.score == 0.9
+        assert c.metadata["page"] == 1
+
+    def test_frozen(self):
+        c = RetrievedChunk(chunk_id="c-1", source_id="s", content="x")
+        with pytest.raises(ValidationError):
+            c.content = "y"  # type: ignore[misc]
