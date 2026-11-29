@@ -1,4 +1,4 @@
-"""Deterministic fixed-size text chunking."""
+"""Deterministic fixed-size text chunking adapter."""
 
 from __future__ import annotations
 

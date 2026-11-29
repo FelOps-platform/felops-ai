@@ -1,14 +1,22 @@
-"""Ingestion service implementations."""
+"""Ingestion pipeline and text processing helpers."""
 
-from felops.services.ingestion.chunking import CHUNKER_VERSION, FixedSizeChunker
-from felops.services.ingestion.fetcher import HttpTextFetcher
 from felops.services.ingestion.pipeline import IngestionPipeline
-from felops.services.ingestion.text import MAX_INGESTION_BYTES
+from felops.services.ingestion.text import (
+    MAX_INGESTION_BYTES,
+    compute_content_hash,
+    decode_utf8_strict,
+    normalize_and_validate_text,
+)
+
+# The chunker version is an implementation identifier retained here for callers
+# that need to record the current ingestion format.
+CHUNKER_VERSION = "fixed-v0"
 
 __all__ = [
     "CHUNKER_VERSION",
-    "FixedSizeChunker",
-    "HttpTextFetcher",
     "IngestionPipeline",
     "MAX_INGESTION_BYTES",
+    "compute_content_hash",
+    "decode_utf8_strict",
+    "normalize_and_validate_text",
 ]

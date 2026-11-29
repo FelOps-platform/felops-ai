@@ -11,12 +11,14 @@ import pytest
 import pytest_asyncio
 from qdrant_client import AsyncQdrantClient, models
 
+from felops.adapters.embedding import TeiEmbeddingModel
+from felops.adapters.ingestion.chunker import FixedSizeChunker
 from felops.adapters.vector import QdrantConfig, QdrantVectorStore
+from felops.app.settings import Settings
 from felops.domain.ingestion import ChunkingConfig, IngestionSource, IngestionStatus, SourceType
 from felops.domain.retrieval_types import Filter, HybridQuery
 from felops.domain.workspace import NameSpace
 from felops.services.ingestion import IngestionPipeline
-from felops.services.ingestion.chunking import FixedSizeChunker
 from tests.fakes.retrieval import FakeEmbeddingModel
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -144,6 +146,45 @@ async def test_ingestion_of_bilingual_fixtures_searches_and_is_idempotent() -> N
 
 
 @pytest.mark.asyncio
+async def test_reingest_same_source_id_replaces_old_chunks_in_qdrant() -> None:
+    client = AsyncQdrantClient(location=":memory:")
+    collection = f"ingestion_{uuid.uuid4().hex}"
+    store = QdrantVectorStore(QdrantConfig(collection_name=collection), client=client)
+    pipeline = _pipeline(store)
+    initial = IngestionSource(
+        workspace_id="demo",
+        agent_id="support",
+        source_id="updated-policy",
+        type=SourceType.TEXT,
+        name="policy.txt",
+        ref="Old policy content. " * 100,
+    )
+    changed = initial.model_copy(update={"ref": "New policy content, now shorter."})
+    try:
+        first = await pipeline.ingest(initial)
+        assert first.status is IngestionStatus.READY
+        assert await _count(client, collection) == first.chunks
+
+        second = await pipeline.ingest(changed)
+        assert second.status is IngestionStatus.READY
+        assert second.chunks < first.chunks
+        assert await _count(client, collection) == second.chunks
+
+        points, _ = await client.scroll(
+            collection_name=collection,
+            limit=100,
+            with_payload=True,
+            with_vectors=False,
+        )
+        assert len(points) == second.chunks
+        assert {point.payload["content_hash"] for point in points if point.payload} == {
+            second.content_hash
+        }
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
 async def test_ingestion_delete_is_scoped_to_workspace_agent_and_source() -> None:
     client = AsyncQdrantClient(location=":memory:")
     collection = f"ingestion_{uuid.uuid4().hex}"
@@ -226,3 +267,77 @@ class TestIngestionQdrantLive:
         text = source.ref[:240]
         query = HybridQuery(text=text, vector=await pipeline.embedding_model.embed_query(text))
         assert await store.search(ns, query, k=3)
+
+
+@pytest.mark.skipif(
+    not (os.getenv("EMBEDDING_URL") and os.getenv("QDRANT_URL")),
+    reason="EMBEDDING_URL and QDRANT_URL are required for live ingestion",
+)
+class TestIngestionFullLive:
+    @pytest.mark.asyncio
+    async def test_real_tei_and_qdrant_ingest_bilingual_fixtures(self) -> None:
+        settings = Settings()
+        collection = f"felops_test_{uuid.uuid4().hex}"
+        client = AsyncQdrantClient(url=os.environ["QDRANT_URL"], timeout=10)
+        embedding = TeiEmbeddingModel(settings.to_tei_config())
+        store: QdrantVectorStore | None = None
+        try:
+            try:
+                await client.collection_exists("__felops_health__")
+            except Exception as exc:  # pragma: no cover - depends on external service
+                pytest.skip(f"Qdrant is not reachable at {os.environ['QDRANT_URL']}: {exc}")
+
+            qdrant_config = settings.to_qdrant_config()
+            store = QdrantVectorStore(
+                QdrantConfig(
+                    collection_name=collection,
+                    url=qdrant_config.url,
+                    api_key=qdrant_config.api_key,
+                    timeout=qdrant_config.timeout,
+                    distance=qdrant_config.distance,
+                ),
+                client=client,
+            )
+            pipeline = IngestionPipeline(
+                embedding,
+                store,
+                text_fetcher=_FixtureTextFetcher(),
+                chunker=FixedSizeChunker(ChunkingConfig(chunk_size=240, chunk_overlap=30)),
+            )
+
+            for locale, query_text in (
+                ("en", "How can I track my order?"),
+                ("ar", "كيف يمكنني تتبع طلبي؟"),
+            ):
+                source = _source(
+                    locale,
+                    source_id=f"live-{locale}-{uuid.uuid4().hex}",
+                    workspace=f"live-{uuid.uuid4().hex}",
+                )
+                result = await pipeline.ingest(source)
+                assert result.status is IngestionStatus.READY
+                assert result.chunks > 0
+                namespace = NameSpace(
+                    workspace_id=source.workspace_id,
+                    agent_id=source.agent_id,
+                    source_id=source.source_id,
+                )
+                query = HybridQuery(
+                    text=query_text,
+                    vector=await embedding.embed_query(query_text),
+                )
+                hits = await store.search(namespace, query, k=3)
+                assert hits
+                assert all(hit.payload["source_id"] == source.source_id for hit in hits)
+        finally:
+            try:
+                if await client.collection_exists(collection):
+                    await client.delete_collection(collection)
+            finally:
+                try:
+                    await embedding.close()
+                finally:
+                    if store is not None:
+                        await store.close()
+                    else:
+                        await client.close()

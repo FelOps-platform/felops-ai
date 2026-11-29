@@ -114,11 +114,14 @@ class IngestionResult(BaseModel, frozen=True):
     chunks: int = Field(default=0, ge=0)
     content_hash: str | None = None
     error: IngestionErrorCode | None = None
+    retryable: bool = False
 
     @model_validator(mode="after")
     def validate_invariants(self) -> IngestionResult:
         if not self.source_id.strip() or not self.agent_id.strip():
             raise ValueError("source_id and agent_id must not be blank")
+        if self.status is not IngestionStatus.FAILED and self.retryable:
+            raise ValueError("only failed results may be retryable")
         if self.status is IngestionStatus.READY:
             if self.chunks < 1:
                 raise ValueError("ready results must contain at least one chunk")

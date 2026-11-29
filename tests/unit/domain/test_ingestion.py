@@ -186,6 +186,26 @@ def test_ingestion_result_rejects_invalid_status_invariants(
         IngestionResult(source_id="s", agent_id="a", **values)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    "status,extra",
+    [
+        (IngestionStatus.READY, {"chunks": 1}),
+        (IngestionStatus.PROCESSING, {}),
+    ],
+)
+def test_ingestion_result_rejects_retryable_non_failed_status(
+    status: IngestionStatus, extra: dict[str, object]
+) -> None:
+    with pytest.raises(ValidationError):
+        IngestionResult(
+            source_id="s",
+            agent_id="a",
+            status=status,
+            retryable=True,
+            **extra,
+        )
+
+
 def test_ingestion_result_accepts_each_status_with_valid_invariants() -> None:
     processing = IngestionResult(
         source_id="s", agent_id="a", status=IngestionStatus.PROCESSING

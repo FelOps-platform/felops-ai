@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from felops.adapters.ingestion.chunker import FixedSizeChunker
 from felops.domain.ingestion import (
     ChunkingConfig,
     IngestionError,
@@ -14,7 +15,6 @@ from felops.domain.ingestion import (
     IngestionSource,
     SourceType,
 )
-from felops.services.ingestion.chunking import FixedSizeChunker
 from felops.services.ingestion.text import (
     compute_content_hash,
     decode_utf8_strict,
