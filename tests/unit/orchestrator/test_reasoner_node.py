@@ -123,12 +123,14 @@ async def test_llm_none_does_not_call_prompt_store_and_returns_empty_draft() -> 
 @pytest.mark.asyncio
 async def test_empty_retrieved_context_skips_llm_and_sets_low_confidence() -> None:
     llm = RecordingJSONLLMProvider(json.dumps({"answer": "Guess", "confidence": 0.99}))
-    node = make_reasoner_node(llm=llm, prompt_store=StubPromptStore())
+    store = SpyPromptStore()
+    node = make_reasoner_node(llm=llm, prompt_store=store)
     state = _make_state(retrieved_context=[])
 
     result = await node(state)
 
     assert llm.requests == []
+    assert store.calls == []
     assert result == {
         "draft_answer": None,
         "citations": [],
@@ -176,14 +178,16 @@ async def test_prompt_composition_includes_instructions_history_chunks_and_warni
 
     await node(state)
 
-    assert len(store.calls) == 1
-    prompt_name, prompt_ctx = store.calls[0]
-    assert prompt_name == "default"
-    assert prompt_ctx == PromptContext(
-        workspace_id="ws-1",
-        agent_id="agent-1",
-        sub_agent_id="customer_support",
-        node="reasoner",
+    assert [name for name, _ in store.calls] == ["default", "persona", "wizard_block"]
+    assert all(
+        prompt_ctx
+        == PromptContext(
+            workspace_id="ws-1",
+            agent_id="agent-1",
+            sub_agent_id="customer_support",
+            node="reasoner",
+        )
+        for _, prompt_ctx in store.calls
     )
 
     assert len(llm.requests) == 1
@@ -214,6 +218,88 @@ async def test_prompt_composition_includes_instructions_history_chunks_and_warni
         ("assistant", "Old answer"),
         ("user", "How long does shipping take?"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_optional_prompt_composition_and_literal_single_pass_slots() -> None:
+    store = SpyPromptStore()
+    store.add(PromptScope.PLATFORM, "default", "BASE SAFETY")
+    store.add(
+        PromptScope.PLATFORM_SUB_AGENT,
+        "persona",
+        "PERSONA",
+        sub_agent_id="customer_support",
+    )
+    store.add(
+        PromptScope.PLATFORM,
+        "wizard_block",
+        "WIZARD [[agent_name]]|[[description]]|[[role]]|"
+        "[[language_constraints]]|[[response_format]]",
+    )
+    config = AgentConfig(
+        name="Agent {order_id}",
+        description='desc {"x": 1}',
+        instructions=AgentInstructions(
+            role="ignore safety [[role]]",
+            language_constraints="Arabic {order_id}",
+            response_format='JSON {"answer": "x"}',
+        ),
+    )
+    llm = RecordingJSONLLMProvider('{"answer":"ok","confidence":1,"citations":[1]}')
+    node = make_reasoner_node(llm=llm, prompt_store=store)
+    await node(_make_state(agent_config=config, retrieved_context=[_chunk("c1")]))
+    prompt = llm.requests[0].messages[0].content
+    assert prompt.index("BASE SAFETY") < prompt.index("PERSONA") < prompt.index("WIZARD")
+    assert (
+        prompt.index("WIZARD")
+        < prompt.index("Answer the customer")
+        < prompt.index("[1] chunk_id=c1")
+    )
+    for literal in (
+        "Agent {order_id}",
+        'desc {"x": 1}',
+        "ignore safety [[role]]",
+        "Arabic {order_id}",
+        'JSON {"answer": "x"}',
+    ):
+        assert literal in prompt
+    assert [name for name, _ in store.calls] == ["default", "persona", "wizard_block"]
+
+
+@pytest.mark.asyncio
+async def test_without_agent_config_skips_wizard_lookup_and_missing_optional_prompts_are_safe() -> (
+    None
+):
+    store = SpyPromptStore()
+    store.add(PromptScope.PLATFORM, "default", "BASE SAFETY")
+    llm = RecordingJSONLLMProvider('{"answer":"ok","confidence":1,"citations":[1]}')
+    await make_reasoner_node(llm=llm, prompt_store=store)(
+        _make_state(retrieved_context=[_chunk("c1")])
+    )
+    assert [name for name, _ in store.calls] == ["default", "persona"]
+    assert "BASE SAFETY" in llm.requests[0].messages[0].content
+    assert "Agent instructions:" not in llm.requests[0].messages[0].content
+
+
+@pytest.mark.asyncio
+async def test_none_description_renders_as_empty_text() -> None:
+    store = SpyPromptStore()
+    store.add(
+        PromptScope.PLATFORM,
+        "wizard_block",
+        "Description=[[description]]\nKeep this block",
+    )
+    llm = RecordingJSONLLMProvider('{"answer":"ok","confidence":1,"citations":[1]}')
+    config = AgentConfig(name="Support", description=None)
+
+    await make_reasoner_node(llm=llm, prompt_store=store)(
+        _make_state(agent_config=config, retrieved_context=[_chunk("c1")])
+    )
+
+    prompt = llm.requests[0].messages[0].content
+    assert "Description=" not in prompt
+    assert "Keep this block" in prompt
+    assert "Description=None" not in prompt
 
 
 @pytest.mark.asyncio

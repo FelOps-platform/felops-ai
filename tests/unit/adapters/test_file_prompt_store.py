@@ -107,8 +107,53 @@ def test_arabic_text_roundtrips(root: Path) -> None:
     assert FilePromptStore(root).resolve("greeting", _ctx()).template == "مرحبا بك"
 
 
-@pytest.mark.parametrize("name", ["default", "router", "responder"])
+@pytest.mark.parametrize("name", ["default", "router", "responder", "wizard_block"])
 def test_shipped_platform_templates_resolve(name: str) -> None:
     pv = FilePromptStore(REPO_PROMPTS).resolve(name, _ctx())
     assert pv.scope is PromptScope.PLATFORM
     assert pv.template.strip()
+
+
+def test_shipped_customer_support_persona_resolves() -> None:
+    pv = FilePromptStore(REPO_PROMPTS).resolve("persona", _ctx(sub_agent="customer_support"))
+    assert pv.scope is PromptScope.PLATFORM_SUB_AGENT
+    assert pv.template.strip()
+    assert "customer support" in pv.template.lower()
+
+
+def test_unshipped_sub_agent_persona_raises_prompt_not_found() -> None:
+    with pytest.raises(PromptNotFound):
+        FilePromptStore(REPO_PROMPTS).resolve("persona", _ctx(sub_agent="billing"))
+
+
+def test_new_sub_agent_persona_file_resolves_independently(root: Path) -> None:
+    (root / "customer_support" / "persona.md").write_text("support persona", encoding="utf-8")
+    (root / "billing").mkdir()
+    (root / "billing" / "persona.md").write_text("billing persona", encoding="utf-8")
+
+    store = FilePromptStore(root)
+    support_pv = store.resolve("persona", _ctx(sub_agent="customer_support"))
+    billing_pv = store.resolve("persona", _ctx(sub_agent="billing"))
+
+    assert (support_pv.template, support_pv.scope) == (
+        "support persona",
+        PromptScope.PLATFORM_SUB_AGENT,
+    )
+    assert (billing_pv.template, billing_pv.scope) == (
+        "billing persona",
+        PromptScope.PLATFORM_SUB_AGENT,
+    )
+
+
+@pytest.mark.parametrize("sub_agent", ["customer_support", "billing"])
+def test_shipped_wizard_block_resolves_with_literal_slots(sub_agent: str) -> None:
+    pv = FilePromptStore(REPO_PROMPTS).resolve("wizard_block", _ctx(sub_agent=sub_agent))
+    assert pv.scope is PromptScope.PLATFORM
+    for marker in (
+        "[[agent_name]]",
+        "[[description]]",
+        "[[role]]",
+        "[[language_constraints]]",
+        "[[response_format]]",
+    ):
+        assert marker in pv.template
