@@ -22,12 +22,12 @@ from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field, field_validator
 
 from felops.domain._freeze import FrozenDict, freeze_value
-from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.agent import (
     DEFAULT_AUDIENCE,
     DEFAULT_SUB_AGENT_ID,
     HandoffReason,
 )
+from felops.domain.retrieval_types import RetrievedChunk
 
 # Supporting value objects
 

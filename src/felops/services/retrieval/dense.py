@@ -12,8 +12,7 @@ the same ``RetrievalStrategy`` port (P5, P8).
 
 from __future__ import annotations
 
-from felops.domain.retrieval_types import Hit, HybridQuery, Query
-from felops.domain.retrieval_types import RetrievedChunk
+from felops.domain.retrieval_types import Hit, HybridQuery, Query, RetrievedChunk
 from felops.domain.workspace import NameSpace, WorkspaceContext
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
