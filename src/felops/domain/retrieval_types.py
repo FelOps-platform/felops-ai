@@ -138,3 +138,13 @@ class Query(BaseModel, frozen=True):
         if value is not None and not value.strip():
             raise ValueError("source_id must not be blank when provided")
         return value
+
+
+class RetrievedChunk(BaseModel, frozen=True):
+    """A retrieved knowledge chunk with citation"""
+
+    chunk_id: str
+    source_id: str
+    content: str
+    score: float = 0.0
+    metadata: dict[str, Any] = Field(default_factory=dict)

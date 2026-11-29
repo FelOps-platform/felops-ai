@@ -17,7 +17,7 @@ from felops.domain.retrieval_types import Query
 from felops.domain.workspace import WorkspaceContext
 
 if TYPE_CHECKING:
-    from felops.domain.state import RetrievedChunk
+    from felops.domain.retrieval_types import RetrievedChunk
 
 
 @runtime_checkable

@@ -22,6 +22,7 @@ from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field, field_validator
 
 from felops.domain._freeze import FrozenDict, freeze_value
+from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.agent import (
     DEFAULT_AUDIENCE,
     DEFAULT_SUB_AGENT_ID,
@@ -52,16 +53,6 @@ class Plan(BaseModel):
 
     steps: list[PlanStep] = Field(default_factory=list)
     cursor: int = 0
-
-
-class RetrievedChunk(BaseModel, frozen=True):
-    """A retrieved knowledge chunk with citation"""
-
-    chunk_id: str
-    source_id: str
-    content: str
-    score: float = 0.0
-    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class AgentInstructions(BaseModel):
