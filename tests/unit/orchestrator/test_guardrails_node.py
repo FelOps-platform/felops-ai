@@ -1,0 +1,143 @@
+"""Unit tests for the P1 input guardrails node (task 1.5)."""
+
+from __future__ import annotations
+
+from langchain_core.messages import AIMessage, HumanMessage
+
+from felops.domain.agent import HandoffReason
+from felops.domain.state import AgentState, Chunk
+from felops.orchestrator.nodes.guardrails import (
+    guardrails_in,
+    make_guardrails_in_node,
+)
+
+_EXPECTED_RESET = {
+    "guardrails_blocked": False,
+    "route": None,
+    "retrieved_context": [],
+    "draft_answer": None,
+    "citations": [],
+    "confidence": 0.0,
+    "handoff": None,
+}
+
+
+def _state(*, text: str = "Hello", conversation_mode: str = "active") -> AgentState:
+    return AgentState(
+        workspace_id="ws-test",
+        agent_id="agent-test",
+        conversation_mode=conversation_mode,
+        messages=[HumanMessage(content=text)],
+    )
+
+
+class TestDefaultPassThrough:
+    def test_default_node_passes_and_returns_reset_channels(self):
+        update = guardrails_in(_state())
+        assert update == _EXPECTED_RESET
+
+    def test_default_node_does_not_emit_trace_event(self):
+        update = guardrails_in(_state())
+        assert "execution_trace" not in update
+
+    def test_default_node_does_not_touch_messages(self):
+        update = guardrails_in(_state(text="hi"))
+        assert "messages" not in update
+
+
+class TestStaleStateReset:
+    def test_stale_checkpointed_values_are_cleared(self):
+        stale = AgentState(
+            workspace_id="ws-test",
+            agent_id="agent-test",
+            messages=[HumanMessage(content="next turn")],
+            route="question",
+            retrieved_context=[
+                Chunk(chunk_id="c1", source_id="s1", content="old chunk")
+            ],
+            draft_answer="stale draft",
+            citations=[{"source_id": "s1", "chunk_id": "c1"}],
+            confidence=0.9,
+            handoff=HandoffReason.LOW_CONFIDENCE,
+            guardrails_blocked=False,
+        )
+        update = guardrails_in(stale)
+        assert update["route"] is None
+        assert update["retrieved_context"] == []
+        assert update["draft_answer"] is None
+        assert update["citations"] == []
+        assert update["confidence"] == 0.0
+        assert update["handoff"] is None
+        assert update["guardrails_blocked"] is False
+
+    def test_reset_lists_are_fresh_per_call(self):
+        first = guardrails_in(_state())
+        second = guardrails_in(_state())
+        assert first["retrieved_context"] is not second["retrieved_context"]
+        assert first["citations"] is not second["citations"]
+
+
+class TestBlockPredicate:
+    def test_block_predicate_true_sets_blocked_flag(self):
+        node = make_guardrails_in_node(block_predicate=lambda text: "forbidden" in text)
+        update = node(_state(text="this is forbidden content"))
+        assert update["guardrails_blocked"] is True
+        assert update["route"] is None
+        assert update["retrieved_context"] == []
+        assert update["draft_answer"] is None
+        assert update["citations"] == []
+        assert update["confidence"] == 0.0
+        assert update["handoff"] is None
+
+    def test_block_predicate_false_passes(self):
+        node = make_guardrails_in_node(block_predicate=lambda text: "forbidden" in text)
+        update = node(_state(text="a normal question"))
+        assert update["guardrails_blocked"] is False
+
+    def test_blocked_turn_emits_no_trace_event(self):
+        node = make_guardrails_in_node(block_predicate=lambda text: True)
+        update = node(_state(text="block me"))
+        assert "execution_trace" not in update
+
+    def test_block_predicate_reads_latest_human_message_only(self):
+        captured: list[str] = []
+
+        def predicate(text: str) -> bool:
+            captured.append(text)
+            return False
+
+        state = AgentState(
+            workspace_id="ws-test",
+            agent_id="agent-test",
+            messages=[
+                HumanMessage(content="first human turn"),
+                AIMessage(content="assistant reply"),
+                HumanMessage(content="latest human turn"),
+            ],
+        )
+        make_guardrails_in_node(block_predicate=predicate)(state)
+        assert captured == ["latest human turn"]
+
+    def test_block_predicate_handles_content_blocks(self):
+        captured: list[str] = []
+
+        def predicate(text: str) -> bool:
+            captured.append(text)
+            return False
+
+        state = AgentState(
+            workspace_id="ws-test",
+            agent_id="agent-test",
+            messages=[
+                HumanMessage(
+                    content=[{"type": "text", "text": "blocked words here"}]
+                )
+            ],
+        )
+        make_guardrails_in_node(block_predicate=predicate)(state)
+        assert captured == ["blocked words here"]
+
+    def test_no_human_message_does_not_raise(self):
+        state = AgentState(workspace_id="ws-test", agent_id="agent-test")
+        node = make_guardrails_in_node(block_predicate=lambda text: bool(text))
+        assert node(state)["guardrails_blocked"] is False

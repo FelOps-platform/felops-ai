@@ -14,6 +14,9 @@ from felops.adapters.vector import QdrantVectorStore
 from felops.app.settings import Settings
 from felops.orchestrator.graph import build_graph
 from felops.ports.embedding import EmbeddingModel
+from felops.ports.llm import LLMProvider
+from felops.ports.prompts import PromptStore
+from felops.ports.retrieval import RetrievalStrategy
 from felops.ports.vector import VectorStore
 from felops.services.ingestion.pipeline import IngestionPipeline
 
@@ -34,6 +37,9 @@ def init_container(
     checkpointer: BaseCheckpointSaver | None = None,
     embedding: EmbeddingModel | None = None,
     vector_store: VectorStore | None = None,
+    llm: LLMProvider | None = None,
+    prompt_store: PromptStore | None = None,
+    retriever: RetrievalStrategy | None = None,
 ) -> Container:
     """Build the process-level container once.
 
@@ -43,7 +49,12 @@ def init_container(
     """
     resolved_settings = settings if settings is not None else Settings()
 
-    graph = build_graph(checkpointer=checkpointer)
+    graph = build_graph(
+        checkpointer=checkpointer,
+        llm=llm,
+        prompt_store=prompt_store,
+        retriever=retriever,
+    )
     if graph.checkpointer is None:
         raise RuntimeError("Graph was built without a checkpointer.")
 
