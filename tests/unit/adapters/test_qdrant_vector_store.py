@@ -167,10 +167,62 @@ class TestUnscopedCallsAreRejected:
             await store.search(ns, _query(), k=10)
 
     @pytest.mark.asyncio
-    async def test_rejects_missing_source(self, store: QdrantVectorStore) -> None:
+    async def test_rejects_blank_source(self, store: QdrantVectorStore) -> None:
         ns = NameSpace.model_construct(workspace_id="ws-1", agent_id="ag-1", source_id=" ")
         with pytest.raises(ValueError, match="source_id"):
             await store.delete(ns, Filter())
+
+    @pytest.mark.asyncio
+    async def test_upsert_rejects_missing_source(self, store: QdrantVectorStore) -> None:
+        ns = NameSpace.model_construct(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        with pytest.raises(ValueError, match="source_id"):
+            await store.upsert(ns, [_item()])
+
+    @pytest.mark.asyncio
+    async def test_delete_rejects_missing_source(self, store: QdrantVectorStore) -> None:
+        ns = NameSpace.model_construct(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        with pytest.raises(ValueError, match="source_id"):
+            await store.delete(ns, Filter())
+
+
+class TestAgentWideSearch:
+    """``source_id=None`` reads every source of one agent (§3.2)."""
+
+    @pytest.mark.asyncio
+    async def test_search_reads_all_agent_sources(self, store: QdrantVectorStore) -> None:
+        ns_a = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-a")
+        ns_b = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-b")
+        await store.upsert(ns_a, [_item("a", payload={"text": "a"})])
+        await store.upsert(ns_b, [_item("b", payload={"text": "b"})])
+
+        agent_ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        hits = await store.search(agent_ns, _query(), k=10)
+
+        assert {hit.id for hit in hits} == {"a", "b"}
+
+    @pytest.mark.asyncio
+    async def test_search_without_source_stays_inside_the_agent(
+        self, store: QdrantVectorStore
+    ) -> None:
+        own = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
+        other_agent = NameSpace(workspace_id="ws-1", agent_id="ag-2", source_id="src-1")
+        other_workspace = NameSpace(workspace_id="ws-2", agent_id="ag-1", source_id="src-1")
+        await store.upsert(own, [_item("own", payload={"text": "own"})])
+        await store.upsert(other_agent, [_item("other-agent", payload={"text": "x"})])
+        await store.upsert(other_workspace, [_item("other-workspace", payload={"text": "y"})])
+
+        agent_ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        hits = await store.search(agent_ns, _query(), k=10)
+
+        assert [hit.id for hit in hits] == ["own"]
+
+    @pytest.mark.asyncio
+    async def test_search_without_source_still_rejects_blank_agent(
+        self, store: QdrantVectorStore
+    ) -> None:
+        ns = NameSpace.model_construct(workspace_id="ws-1", agent_id="", source_id=None)
+        with pytest.raises(ValueError, match="agent_id"):
+            await store.search(ns, _query(), k=10)
 
 
 class TestPayloadIsolation:

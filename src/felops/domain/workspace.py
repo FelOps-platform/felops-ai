@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, Field, field_validator
 
 
 class WorkspaceContext(BaseModel, frozen=True):
@@ -24,11 +24,23 @@ class NameSpace(BaseModel, frozen=True):
     Knowledge is agent-level and shared by all of the agent's sub-agents.
     Default: shared collection per embedding model with indexed workspace_id
     payload.  Enterprise tier: dedicated collection.
+
+    ``source_id`` is required for writes (upsert/delete), where a source is the
+    unit of ownership.  It is optional for reads: ``None`` means "every source
+    of this agent", which is how chat retrieval is scoped (§3.2: workspace +
+    agent).  A blank string is never accepted.
     """
 
     workspace_id: str = Field(min_length=1)
     agent_id: str = Field(min_length=1)
-    source_id: str = Field(min_length=1)
+    source_id: str | None = Field(default=None, min_length=1)
+
+    @field_validator("source_id")
+    @classmethod
+    def _reject_blank_source(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("source_id must not be blank when provided")
+        return value
 
 
 def coerce_domain_id(value: Any) -> str:

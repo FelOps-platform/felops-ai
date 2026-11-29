@@ -7,6 +7,11 @@ Workspace scoping (§2.3): every ``search`` and ``delete`` is scoped by the
 ``NameSpace`` argument.  ``NameSpace.workspace_id`` is the single source of
 truth; ``Filter`` carries payload conditions only, and a ``workspace_id``
 key inside a filter is not part of the contract.
+
+``NameSpace.source_id`` is required for ``upsert`` and ``delete``.  For
+``search`` it may be ``None``, meaning every source of that workspace and
+agent: chat retrieval is scoped by workspace + agent (§3.2), while a source
+remains the unit of write ownership.
 """
 
 from __future__ import annotations
@@ -26,7 +31,8 @@ class VectorStore(Protocol):
     `upsert`
         Store (or replace) items under the given namespace.
     `search`
-        Hybrid search scoped to ``ns``, with payload filtering.
+        Hybrid search scoped to ``ns``, with payload filtering.  When
+        ``ns.source_id`` is ``None``, search every source of that agent.
     `delete`
         Remove items matching *flt* under ``ns``; return how many were
         removed.  The count is scoped by both ``ns`` and ``flt`` and is

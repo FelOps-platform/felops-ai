@@ -58,10 +58,24 @@ class FakeVectorStore:
     """
 
     def __init__(self) -> None:
-        self._data: dict[tuple[str, str, str], dict[str, VectorItem]] = {}
+        self._data: dict[tuple[str, str, str | None], dict[str, VectorItem]] = {}
 
-    def _ns_key(self, ns: NameSpace) -> tuple[str, str, str]:
+    def _ns_key(self, ns: NameSpace) -> tuple[str, str, str | None]:
         return (ns.workspace_id, ns.agent_id, ns.source_id)
+
+    def _buckets(self, ns: NameSpace) -> list[dict[str, VectorItem]]:
+        """Return the buckets a read covers.
+
+        ``source_id=None`` means every source of that workspace and agent, so
+        the read spans all of the agent's source buckets (§3.2).
+        """
+        if ns.source_id is not None:
+            return [self._data.get(self._ns_key(ns), {})]
+        return [
+            bucket
+            for (workspace_id, agent_id, _), bucket in self._data.items()
+            if workspace_id == ns.workspace_id and agent_id == ns.agent_id
+        ]
 
     async def upsert(self, ns: NameSpace, items: list[VectorItem]) -> None:
         key = self._ns_key(ns)
@@ -70,15 +84,14 @@ class FakeVectorStore:
             bucket[item.id] = item
 
     async def search(self, ns: NameSpace, q: HybridQuery, k: int) -> list[Hit]:
-        key = self._ns_key(ns)
-        bucket = self._data.get(key, {})
         hits: list[Hit] = []
-        for item in bucket.values():
-            if not _matches(item.payload, q.filter):
-                continue
-            hits.append(Hit(id=item.id, score=1.0, payload=item.payload))
-            if len(hits) == k:
-                break
+        for bucket in self._buckets(ns):
+            for item in bucket.values():
+                if not _matches(item.payload, q.filter):
+                    continue
+                hits.append(Hit(id=item.id, score=1.0, payload=item.payload))
+                if len(hits) == k:
+                    return hits
         return hits
 
     async def delete(self, ns: NameSpace, flt: Filter) -> int:
@@ -249,6 +262,24 @@ class TestVectorStoreContract:
 
         assert [h.id for h in hits_a] == ["a"]
         assert [h.id for h in hits_b] == ["b"]
+
+    @pytest.mark.asyncio
+    async def test_search_without_source_scans_the_agent(self, store: VectorStore) -> None:
+        """``source_id=None`` reads every source of the agent, and only that agent."""
+        ns_a = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-a")
+        ns_b = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-b")
+        other_agent = NameSpace(workspace_id="ws-1", agent_id="ag-2", source_id="src-a")
+        other_workspace = NameSpace(workspace_id="ws-2", agent_id="ag-1", source_id="src-a")
+
+        await store.upsert(ns_a, [_make_item("a")])
+        await store.upsert(ns_b, [_make_item("b")])
+        await store.upsert(other_agent, [_make_item("other-agent")])
+        await store.upsert(other_workspace, [_make_item("other-workspace")])
+
+        agent_ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        hits = await store.search(agent_ns, _query(), k=10)
+
+        assert {hit.id for hit in hits} == {"a", "b"}
 
     @pytest.mark.asyncio
     async def test_workspaces_are_isolated(self, store: VectorStore) -> None:

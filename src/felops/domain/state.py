@@ -54,7 +54,7 @@ class Plan(BaseModel):
     cursor: int = 0
 
 
-class Chunk(BaseModel, frozen=True):
+class RetrievedChunk(BaseModel, frozen=True):
     """A retrieved knowledge chunk with citation"""
 
     chunk_id: str
@@ -233,7 +233,7 @@ class AgentState(BaseModel):
     plan: Plan | None = None
 
     # Retrieval (Retriever)
-    retrieved_context: list[Chunk] = Field(default_factory=list)
+    retrieved_context: list[RetrievedChunk] = Field(default_factory=list)
 
     # Tool execution (Executor)
     tool_calls: list[ToolCall] = Field(default_factory=list)
@@ -257,7 +257,7 @@ STATE_TYPES: tuple[type, ...] = (
     # Pydantic value objects flowing through state channels
     PlanStep,
     Plan,
-    Chunk,
+    RetrievedChunk,
     AgentInstructions,
     AgentToolConfig,
     AgentConfig,

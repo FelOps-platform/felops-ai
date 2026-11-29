@@ -11,13 +11,14 @@ VectorItem      A document chunk prepared for upsert into a vector store.
 HybridQuery     A query carrying both dense and optional sparse vectors.
 Filter          Metadata filter applied during vector search.
 Hit             A single search result returned from the vector store.
+Query           A retrieval request scoped to one agent's knowledge.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class Vector(BaseModel, frozen=True):
@@ -98,3 +99,42 @@ class Hit(BaseModel, frozen=True):
     id: str
     score: float
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class Query(BaseModel, frozen=True):
+    """A retrieval request scoped to one agent's knowledge.
+
+    ``text``     The user question to embed and search for.
+    ``agent_id`` The agent whose knowledge is searched.  A source belongs to
+                 exactly one agent, so this is the retrieval boundary (§3.2).
+    ``source_id``Optional.  ``None`` searches every source of the agent, which
+                 is the normal chat path.  Set it to restrict retrieval to one
+                 source (for example a preview of a single document).
+    ``k``        Maximum number of chunks to return (dense top-k).
+    ``filter``   Optional payload metadata filter (for example language).
+                 Workspace scoping comes from ``WorkspaceContext`` and agent
+                 scoping from ``agent_id``, never from this filter.
+
+    The workspace is not part of ``Query``: ``RetrievalStrategy.retrieve``
+    receives it as a ``WorkspaceContext`` (§5.1).
+    """
+
+    text: str = Field(min_length=1)
+    agent_id: str = Field(min_length=1)
+    source_id: str | None = Field(default=None, min_length=1)
+    k: int = Field(default=8, gt=0)
+    filter: Filter = Field(default_factory=Filter)
+
+    @field_validator("text", "agent_id")
+    @classmethod
+    def _reject_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("source_id")
+    @classmethod
+    def _reject_blank_source(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("source_id must not be blank when provided")
+        return value

@@ -65,6 +65,20 @@ class TestNamespace:
         with pytest.raises(ValidationError):
             NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="")
 
+    def test_blank_source_id_rejected(self):
+        with pytest.raises(ValidationError):
+            NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="   ")
+
+    def test_source_id_defaults_to_none_for_agent_wide_reads(self):
+        ns = NameSpace(workspace_id="ws-1", agent_id="ag-1")
+        assert ns.source_id is None
+
+    def test_source_id_none_is_hashable_and_distinct_from_a_source(self):
+        agent_ns = NameSpace(workspace_id="ws-1", agent_id="ag-1")
+        source_ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
+        assert agent_ns != source_ns
+        assert len({agent_ns, agent_ns}) == 1
+
     def test_frozen_rejects_mutation(self):
         ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
         with pytest.raises(ValidationError):

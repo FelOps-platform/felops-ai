@@ -1,9 +1,9 @@
-"""Unit tests for felops.domain.retrieval_types — Vector, VectorItem, HybridQuery, Filter, Hit."""
+"""Unit tests for felops.domain.retrieval_types — Vector, VectorItem, HybridQuery, Filter, Hit, Query."""
 
 import pytest
 from pydantic import ValidationError
 
-from felops.domain.retrieval_types import Filter, Hit, HybridQuery, Vector, VectorItem
+from felops.domain.retrieval_types import Filter, Hit, HybridQuery, Query, Vector, VectorItem
 
 # ---------------------------------------------------------------------------
 # Vector
@@ -139,3 +139,49 @@ class TestHit:
         a = Hit(id="x", score=0.5, payload={"k": "v"})
         b = Hit(id="x", score=0.5, payload={"k": "v"})
         assert a == b
+
+
+# ---------------------------------------------------------------------------
+# Query
+# ---------------------------------------------------------------------------
+
+
+class TestQuery:
+    def test_creation_with_defaults(self):
+        q = Query(text="how long is delivery?", agent_id="ag-1")
+        assert q.text == "how long is delivery?"
+        assert q.agent_id == "ag-1"
+        assert q.source_id is None
+        assert q.k == 8
+        assert q.filter.must == []
+
+    def test_creation_with_source_and_k(self):
+        q = Query(text="q", agent_id="ag-1", source_id="src-1", k=3)
+        assert q.source_id == "src-1"
+        assert q.k == 3
+
+    def test_blank_text_rejected(self):
+        with pytest.raises(ValidationError):
+            Query(text="   ", agent_id="ag-1")
+
+    def test_empty_text_rejected(self):
+        with pytest.raises(ValidationError):
+            Query(text="", agent_id="ag-1")
+
+    def test_blank_agent_id_rejected(self):
+        with pytest.raises(ValidationError):
+            Query(text="q", agent_id=" ")
+
+    def test_blank_source_id_rejected(self):
+        with pytest.raises(ValidationError):
+            Query(text="q", agent_id="ag-1", source_id="  ")
+
+    @pytest.mark.parametrize("k", [0, -1])
+    def test_non_positive_k_rejected(self, k: int):
+        with pytest.raises(ValidationError):
+            Query(text="q", agent_id="ag-1", k=k)
+
+    def test_frozen_rejects_mutation(self):
+        q = Query(text="q", agent_id="ag-1")
+        with pytest.raises(ValidationError):
+            q.k = 4  # type: ignore[misc]
