@@ -13,6 +13,9 @@ from felops.domain.ingestion import (
     IngestionStatus,
     SourceType,
 )
+from felops.domain.retrieval_types import Vector
+from felops.ports.embedding import EmbeddingError
+from felops.ports.vector import VectorStoreError
 from felops.services.ingestion import IngestionPipeline
 
 pytestmark = pytest.mark.asyncio
@@ -130,22 +133,59 @@ async def test_embedding_failures_do_not_upsert(model, raises):
     else:
         result = await pipeline(model=model, store=store).ingest(source())
         assert result.status is IngestionStatus.FAILED
-        assert result.error is IngestionErrorCode.VALIDATION_ERROR
+        assert result.error is IngestionErrorCode.EMBED_FAILED
+        assert result.retryable is False
     assert store.upsert_calls == 0
 
 
 async def test_inf_embedding_rejected():
     class Model(FakeEmbeddingModel):
         async def embed_documents(self, texts):
-            from felops.domain.retrieval_types import Vector
-
             return [Vector(dense=[float("inf")] + [0.0] * (self.dim - 1)) for _ in texts]
 
     store = FakeVectorStore()
     result = await pipeline(model=Model(), store=store).ingest(source())
     assert result.status is IngestionStatus.FAILED
-    assert result.error is IngestionErrorCode.VALIDATION_ERROR
+    assert result.error is IngestionErrorCode.EMBED_FAILED
+    assert result.retryable is False
     assert store.upsert_calls == 0
+
+
+@pytest.mark.parametrize("retryable", [True, False])
+async def test_embedding_error_retryability_is_preserved(retryable):
+    model = FakeEmbeddingModel(
+        forced_exception=EmbeddingError("embedding unavailable", retryable=retryable)
+    )
+    store = FakeVectorStore()
+    result = await pipeline(model=model, store=store).ingest(source())
+    assert result.status is IngestionStatus.FAILED
+    assert result.error is IngestionErrorCode.EMBED_FAILED
+    assert result.retryable is retryable
+    assert store.upsert_calls == 0
+
+
+async def test_unexpected_embedding_runtime_error_propagates():
+    model = FakeEmbeddingModel(forced_exception=RuntimeError("bug"))
+    with pytest.raises(RuntimeError, match="bug"):
+        await pipeline(model=model).ingest(source())
+
+
+@pytest.mark.parametrize("failure_point", ["embedding", "chunker"])
+async def test_unexpected_value_error_propagates(failure_point):
+    class ValueErrorModel(FakeEmbeddingModel):
+        async def embed_documents(self, texts):
+            raise ValueError("unexpected value error")
+
+    class ValueErrorChunker:
+        def chunk(self, text, *, source, content_hash):
+            raise ValueError("unexpected value error")
+
+    model = ValueErrorModel() if failure_point == "embedding" else FakeEmbeddingModel()
+    chunker = ValueErrorChunker() if failure_point == "chunker" else FixedSizeChunker(
+        ChunkingConfig(chunk_size=5, chunk_overlap=0)
+    )
+    with pytest.raises(ValueError, match="unexpected value error"):
+        await IngestionPipeline(model, FakeVectorStore(), chunker=chunker).ingest(source())
 
 
 async def test_upsert_failure_and_batching_idempotency():
@@ -166,6 +206,45 @@ async def test_upsert_failure_and_batching_idempotency():
     second = await p.ingest(src)
     assert second.content_hash == first.content_hash
     assert len(store._data[("w", "a", "s")]) == prior
+
+
+@pytest.mark.parametrize("operation", ["delete", "upsert"])
+@pytest.mark.parametrize("retryable", [True, False])
+async def test_vector_store_error_retryability_is_preserved(operation, retryable):
+    class FailingStore(FakeVectorStore):
+        async def delete(self, ns, flt):
+            if operation == "delete":
+                raise VectorStoreError("store unavailable", retryable=retryable)
+            return await super().delete(ns, flt)
+
+        async def upsert(self, ns, items):
+            if operation == "upsert":
+                raise VectorStoreError("store unavailable", retryable=retryable)
+            return await super().upsert(ns, items)
+
+    store = FailingStore()
+    result = await pipeline(store=store).ingest(source())
+    assert result.status is IngestionStatus.FAILED
+    assert result.error is IngestionErrorCode.UPSERT_FAILED
+    assert result.retryable is retryable
+
+
+@pytest.mark.parametrize("operation", ["delete", "upsert"])
+@pytest.mark.parametrize("exception", [ValueError("bad input"), TypeError("bad type")])
+async def test_unexpected_vector_store_errors_propagate(operation, exception):
+    class FailingStore(FakeVectorStore):
+        async def delete(self, ns, flt):
+            if operation == "delete":
+                raise exception
+            return await super().delete(ns, flt)
+
+        async def upsert(self, ns, items):
+            if operation == "upsert":
+                raise exception
+            return await super().upsert(ns, items)
+
+    with pytest.raises(type(exception), match=str(exception)):
+        await pipeline(store=FailingStore()).ingest(source())
 
 
 async def test_real_network_request_pins_ip_preserves_host_and_sni(monkeypatch):

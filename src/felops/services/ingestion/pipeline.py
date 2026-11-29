@@ -16,9 +16,9 @@ from felops.domain.ingestion import (
 )
 from felops.domain.retrieval_types import Filter, VectorItem
 from felops.domain.workspace import NameSpace
-from felops.ports.embedding import EmbeddingModel
+from felops.ports.embedding import EmbeddingError, EmbeddingModel
 from felops.ports.ingestion import Chunker, TextFetcher
-from felops.ports.vector import VectorStore
+from felops.ports.vector import VectorStore, VectorStoreError
 from felops.services.ingestion.text import (
     MAX_INGESTION_BYTES,
     compute_content_hash,
@@ -91,13 +91,20 @@ class IngestionPipeline:
 
             normalized = normalize_and_validate_text(raw_text, max_chars=self.max_bytes)
             content_hash = compute_content_hash(normalized)
-            document = Document(
-                source_id=source.source_id,
-                type=source.type,
-                name=source.name,
-                text=normalized,
-                content_hash=content_hash,
-            )
+            try:
+                document = Document(
+                    source_id=source.source_id,
+                    type=source.type,
+                    name=source.name,
+                    text=normalized,
+                    content_hash=content_hash,
+                )
+            except ValueError as exc:
+                raise IngestionError(
+                    IngestionErrorCode.VALIDATION_ERROR,
+                    str(exc),
+                    retryable=False,
+                ) from exc
             chunks = self.chunker.chunk(
                 document.text, source=source, content_hash=document.content_hash
             )
@@ -106,16 +113,31 @@ class IngestionPipeline:
             vectors = []
             for offset in range(0, len(chunks), self.embed_batch_size):
                 batch = chunks[offset : offset + self.embed_batch_size]
-                embedded = await self.embedding_model.embed_documents(
-                    [chunk.text for chunk in batch]
-                )
+                try:
+                    embedded = await self.embedding_model.embed_documents(
+                        [chunk.text for chunk in batch]
+                    )
+                except EmbeddingError as exc:
+                    raise IngestionError(
+                        IngestionErrorCode.EMBED_FAILED,
+                        str(exc) or "Embedding failed",
+                        retryable=exc.retryable,
+                    ) from exc
                 if len(embedded) != len(batch):
-                    raise ValueError("embedding count mismatch")
+                    raise IngestionError(
+                        IngestionErrorCode.EMBED_FAILED,
+                        "Embedding count mismatch",
+                        retryable=False,
+                    )
                 for vector in embedded:
                     if len(vector.dense) != self.embedding_model.dim or not all(
                         math.isfinite(value) for value in vector.dense
                     ):
-                        raise ValueError("invalid embedding vector")
+                        raise IngestionError(
+                            IngestionErrorCode.EMBED_FAILED,
+                            "Invalid embedding vector",
+                            retryable=False,
+                        )
                 vectors.extend(embedded)
 
             items = [
@@ -139,32 +161,41 @@ class IngestionPipeline:
                 )
                 for chunk, vector in zip(chunks, vectors, strict=True)
             ]
-            ns = NameSpace(
-                workspace_id=source.workspace_id,
-                agent_id=source.agent_id,
-                source_id=source.source_id,
-            )
+            try:
+                ns = NameSpace(
+                    workspace_id=source.workspace_id,
+                    agent_id=source.agent_id,
+                    source_id=source.source_id,
+                )
+            except ValueError as exc:
+                raise IngestionError(
+                    IngestionErrorCode.VALIDATION_ERROR,
+                    str(exc),
+                    retryable=False,
+                ) from exc
             # Clear stale chunks before replacement. If a later upsert batch fails,
             # FAILED (retryable=True) is returned with partial or empty state until
             # the source is retried idempotently.
             try:
                 await self.vector_store.delete(ns, Filter())
-            except Exception as exc:
+            except (VectorStoreError, RuntimeError, OSError) as exc:
+                retryable = exc.retryable if isinstance(exc, VectorStoreError) else True
                 raise IngestionError(
                     IngestionErrorCode.UPSERT_FAILED,
-                    "Failed to delete stale vectors",
-                    retryable=True,
+                    str(exc) or "Failed to delete stale vectors",
+                    retryable=retryable,
                 ) from exc
             for offset in range(0, len(items), self.upsert_batch_size):
                 try:
                     await self.vector_store.upsert(
                         ns, items[offset : offset + self.upsert_batch_size]
                     )
-                except (RuntimeError, OSError) as exc:
+                except (VectorStoreError, RuntimeError, OSError) as exc:
+                    retryable = exc.retryable if isinstance(exc, VectorStoreError) else True
                     raise IngestionError(
                         IngestionErrorCode.UPSERT_FAILED,
-                        "Vector upsert failed",
-                        retryable=True,
+                        str(exc) or "Vector upsert failed",
+                        retryable=retryable,
                     ) from exc
             return IngestionResult(
                 source_id=source.source_id,
@@ -178,13 +209,6 @@ class IngestionPipeline:
                 source,
                 exc.code,
                 retryable=exc.retryable,
-                content_hash=content_hash,
-            )
-        except ValueError:
-            return self._failed(
-                source,
-                IngestionErrorCode.VALIDATION_ERROR,
-                retryable=False,
                 content_hash=content_hash,
             )
         except Exception:

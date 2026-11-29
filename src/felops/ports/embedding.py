@@ -13,6 +13,14 @@ from typing import Protocol, runtime_checkable
 from felops.domain.retrieval_types import Vector
 
 
+class EmbeddingError(RuntimeError):
+    """Raised when an embedding provider fails or returns an invalid result."""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
 @runtime_checkable
 class EmbeddingModel(Protocol):
     """Async embedding-model port.

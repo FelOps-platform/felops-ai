@@ -12,9 +12,11 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 
+import httpx
 import pytest
 import pytest_asyncio
 from qdrant_client import AsyncQdrantClient
+from qdrant_client.http.exceptions import ApiException, UnexpectedResponse
 from tests.unit.ports.test_vector_contract import (
     TestVectorStoreContract as _VectorStoreContract,
 )
@@ -22,7 +24,7 @@ from tests.unit.ports.test_vector_contract import (
 from felops.adapters.vector import QdrantConfig, QdrantVectorStore
 from felops.domain.retrieval_types import Filter, HybridQuery, Vector, VectorItem
 from felops.domain.workspace import NameSpace
-from felops.ports.vector import VectorStore
+from felops.ports.vector import VectorStore, VectorStoreError
 
 # Qdrant's local mode cannot create payload indexes; the adapter still asks,
 # because a real server needs them. Silence the vendor's warning in unit tests.
@@ -328,3 +330,31 @@ class TestVectorValidation:
         await store.upsert(_NS, [])
 
         assert await store.search(_NS, _query(), k=10) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "retryable"), [(500, True), (400, False)])
+async def test_unexpected_response_is_wrapped_with_status_retryability(status, retryable):
+    class FailingClient:
+        async def collection_exists(self, collection_name):
+            raise UnexpectedResponse(status, "failure", b"", httpx.Headers())
+
+    store = QdrantVectorStore(QdrantConfig(collection_name="test"), client=FailingClient())
+    with pytest.raises(VectorStoreError) as err:
+        await store.upsert(_NS, [_item()])
+    assert err.value.retryable is retryable
+    assert isinstance(err.value.__cause__, UnexpectedResponse)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [ApiException("api failure"), httpx.ConnectError("offline")])
+async def test_api_and_http_errors_are_wrapped_as_retryable(failure):
+    class FailingClient:
+        async def collection_exists(self, collection_name):
+            raise failure
+
+    store = QdrantVectorStore(QdrantConfig(collection_name="test"), client=FailingClient())
+    with pytest.raises(VectorStoreError) as err:
+        await store.upsert(_NS, [_item()])
+    assert err.value.retryable is True
+    assert err.value.__cause__ is failure
