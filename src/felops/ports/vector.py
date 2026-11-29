@@ -22,6 +22,14 @@ from felops.domain.retrieval_types import Filter, Hit, HybridQuery, VectorItem
 from felops.domain.workspace import NameSpace
 
 
+class VectorStoreError(RuntimeError):
+    """Raised when a vector store operation fails."""
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
 @runtime_checkable
 class VectorStore(Protocol):
     """Async vector-store port.

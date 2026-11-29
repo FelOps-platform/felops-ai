@@ -101,6 +101,10 @@ services:
       # http://localhost:8081 for live tests.
       EMBEDDING_URL: http://tei:80
       EMBEDDING_MODEL_ID: ${EMBEDDING_MODEL_ID:-BAAI/bge-m3}
+      # Development ingestion fetch access for the local mock backend.
+      INGESTION__FETCH__REQUIRE_HTTPS: "false"
+      INGESTION__FETCH__ALLOWED_HOSTS: '["mock-backend"]'
+      INGESTION__FETCH__ALLOW_PRIVATE_HOSTS: '["mock-backend"]'
     ports:
       - "8000:8000"
     depends_on:
