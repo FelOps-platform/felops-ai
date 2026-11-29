@@ -1,4 +1,7 @@
-"""Unit tests for felops.domain.retrieval_types — Vector, VectorItem, HybridQuery, Filter, Hit, Query."""
+"""Unit tests for felops.domain.retrieval_types.
+
+Covers Vector, VectorItem, HybridQuery, Filter, Hit, and Query.
+"""
 
 import pytest
 from pydantic import ValidationError

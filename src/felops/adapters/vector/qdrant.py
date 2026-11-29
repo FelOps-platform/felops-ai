@@ -117,7 +117,8 @@ def _validate_namespace(ns: NameSpace, *, require_source: bool) -> None:
     if source_id is None:
         if require_source:
             raise ValueError(
-                "namespace source_id is required for writes; workspace scoping is derived from NameSpace"
+                "namespace source_id is required for writes; "
+                "workspace scoping is derived from NameSpace"
             )
         return
     if not isinstance(source_id, str) or not source_id.strip():
