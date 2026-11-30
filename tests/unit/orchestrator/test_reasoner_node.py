@@ -331,13 +331,15 @@ async def test_prompt_not_found_falls_back_to_embedded_rules() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "exc",
+    ("exc", "warning"),
     [
-        LLMError("secret upstream token leaked", retryable=True),
-        RuntimeError("internal stack secret"),
+        (LLMError("secret upstream token leaked", retryable=True), "LLM call failed: LLMError"),
+        (RuntimeError("internal stack secret"), "unexpected reasoner error: RuntimeError"),
     ],
 )
-async def test_llm_error_returns_safe_low_confidence_without_leaking_error(exc: Exception) -> None:
+async def test_llm_error_returns_safe_low_confidence_without_leaking_error(
+    exc: Exception, warning: str, caplog: pytest.LogCaptureFixture
+) -> None:
     llm = RecordingJSONLLMProvider("", error=exc)
     node = make_reasoner_node(llm=llm)
     state = _make_state(retrieved_context=[_chunk("c1", score=0.95)])
@@ -350,5 +352,7 @@ async def test_llm_error_returns_safe_low_confidence_without_leaking_error(exc: 
         "confidence": 0.0,
         "handoff": HandoffReason.LOW_CONFIDENCE,
     }
+    assert warning in caplog.text
+    assert str(exc) not in caplog.text
     assert "secret" not in json.dumps(result).lower()
     assert "execution_trace" not in result

@@ -19,44 +19,15 @@ import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
-from langchain_core.messages import HumanMessage
-
 from felops.domain.agent import HandoffReason
 from felops.domain.events import EventType
 from felops.domain.retrieval_types import Query, RetrievedChunk
 from felops.domain.state import AgentState, TraceEvent
 from felops.domain.workspace import WorkspaceContext
+from felops.orchestrator.nodes._message_utils import latest_human_text
 from felops.ports.retrieval import RetrievalStrategy
 
 logger = logging.getLogger(__name__)
-
-
-def _content_to_text(content: Any) -> str:
-    """Flatten LangChain message content (string or content-block list)."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict):
-                text = block.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-            else:
-                text = getattr(block, "text", None)
-                if isinstance(text, str):
-                    parts.append(text)
-        return " ".join(parts)
-    return ""
-
-
-def _latest_human_text(state: AgentState) -> str:
-    for message in reversed(state.messages):
-        if isinstance(message, HumanMessage):
-            return _content_to_text(message.content).strip()
-    return ""
 
 
 def _retrieval_event(sources: list[dict[str, str]], chunk_count: int) -> TraceEvent:
@@ -103,7 +74,7 @@ def make_retriever_node(
     """
 
     async def retriever_node(state: AgentState) -> dict[str, Any]:
-        query_text = _latest_human_text(state)
+        query_text = latest_human_text(state).strip()
         if not query_text or retriever is None:
             return _empty_update()
 

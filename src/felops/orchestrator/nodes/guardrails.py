@@ -21,38 +21,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from langchain_core.messages import HumanMessage
-
 from felops.domain.state import AgentState
-
-
-def _content_to_text(content: Any) -> str:
-    """Flatten LangChain message content (string or content-block list)."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict):
-                text = block.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-            else:
-                text = getattr(block, "text", None)
-                if isinstance(text, str):
-                    parts.append(text)
-        return " ".join(parts)
-    return ""
-
-
-def _latest_human_text(state: AgentState) -> str:
-    """Return the most recent HumanMessage text, or ``""`` when absent."""
-    for message in reversed(state.messages):
-        if isinstance(message, HumanMessage):
-            return _content_to_text(message.content)
-    return ""
+from felops.orchestrator.nodes._message_utils import latest_human_text
 
 
 def _reset_transient_state() -> dict[str, Any]:
@@ -84,7 +54,7 @@ def make_guardrails_in_node(
     def guardrails_in_node(state: AgentState) -> dict[str, Any]:
         update = _reset_transient_state()
         if block_predicate is not None:
-            text = _latest_human_text(state)
+            text = latest_human_text(state)
             if block_predicate(text):
                 update["guardrails_blocked"] = True
         return update

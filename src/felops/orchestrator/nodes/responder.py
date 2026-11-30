@@ -18,11 +18,12 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage
 
 from felops.domain.agent import HandoffReason
 from felops.domain.events import EventType
 from felops.domain.state import AgentState, TraceEvent
+from felops.orchestrator.nodes._message_utils import latest_human_text
 
 # P0 canned reply — preserved when LLM is not configured and no draft/fallback applies.
 CANNED_REPLY = "I received your message. (stub reply — LLM not wired yet)"
@@ -79,24 +80,6 @@ _MESSAGES: dict[str, dict[str, str]] = {
 }
 
 
-def _extract_latest_human_text(state: AgentState) -> str:
-    for msg in reversed(state.messages):
-        if isinstance(msg, HumanMessage):
-            content = msg.content
-            if isinstance(content, str):
-                return content
-            if isinstance(content, list):
-                parts: list[str] = []
-                for item in content:
-                    if isinstance(item, str):
-                        parts.append(item)
-                    elif isinstance(item, dict) and isinstance(item.get("text"), str):
-                        parts.append(item["text"])
-                return "\n".join(parts)
-            return str(content)
-    return ""
-
-
 def _localized(key: str, *, is_arabic: bool) -> str:
     lang = "ar" if is_arabic else "en"
     return _MESSAGES[key][lang]
@@ -107,8 +90,8 @@ def _select_reply(
     *,
     llm_configured: bool,
 ) -> tuple[str, list[dict[str, Any]]]:
-    latest_human_text = _extract_latest_human_text(state)
-    is_arabic = bool(_ARABIC_SCRIPT_RE.search(latest_human_text))
+    human_text = latest_human_text(state, separator="\n")
+    is_arabic = bool(_ARABIC_SCRIPT_RE.search(human_text))
 
     if state.guardrails_blocked:
         return _localized("blocked", is_arabic=is_arabic), []
@@ -126,7 +109,7 @@ def _select_reply(
         return _localized("task_fallback", is_arabic=is_arabic), []
 
     if state.route == "greeting":
-        if not latest_human_text.strip():
+        if not human_text.strip():
             return _localized("clarification", is_arabic=is_arabic), []
         return _localized("greeting", is_arabic=is_arabic), []
 

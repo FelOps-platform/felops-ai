@@ -54,6 +54,8 @@ def build_graph(
     builder.add_edge(START, "guardrails_in")
     builder.add_conditional_edges(
         "guardrails_in",
+        # When blocked, guardrails_in has already reset route=None;
+        # the responder priority chain handles guardrails_blocked first.
         lambda state: "responder" if state.guardrails_blocked else "router",
         {"responder": "responder", "router": "router"},
     )

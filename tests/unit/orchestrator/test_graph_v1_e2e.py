@@ -9,6 +9,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from felops.adapters.prompts.file_store import FilePromptStore
+from felops.domain.agent import HandoffReason
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentConfig, AgentInstructions, AgentState
 from felops.orchestrator.graph import build_graph, make_thread_config
@@ -123,4 +124,38 @@ async def test_blocked_input_skips_retrieval_and_reply_contains_refusal():
     assert result["route"] is None
     assert not any(event.event_type == "retrieval.completed" for event in result["execution_trace"])
     assert isinstance(result["messages"][-1], AIMessage)
+
+
+@pytest.mark.asyncio
+async def test_multi_turn_graph_resets_low_confidence_state_across_turns():
+    graph = build_graph(llm=JsonAnswerLLM())
+    first_turn, config = _state("What is the return window?", thread="multi-turn-reset")
+
+    first_result = await graph.ainvoke(first_turn, config=config)
+
+    assert first_result["handoff"] == HandoffReason.LOW_CONFIDENCE
+    assert first_result["citations"] == []
+    first_final = next(
+        event.data
+        for event in first_result["execution_trace"]
+        if event.event_type == "message.final"
+    )
+    assert first_final["citations"] == []
+    assert "verified information" in first_final["text"]
+
+    # A partial update leaves prior checkpointed channels in place until
+    # guardrails_in resets the turn-scoped values.
+    second_result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Hello")]},
+        config=config,
+    )
+
+    assert second_result["route"] == "greeting"
+    assert second_result["handoff"] is None
+    assert second_result["retrieved_context"] == []
+    assert second_result["draft_answer"] is None
+    assert second_result["citations"] == []
+    assert second_result["confidence"] == 0.0
+    assert second_result["guardrails_blocked"] is False
+    assert second_result["messages"][-1].content == "Hello! How can I help you today?"
 

@@ -31,10 +31,9 @@ import re
 from functools import lru_cache
 from typing import Any
 
-from langchain_core.messages import HumanMessage
-
 from felops.domain.agent import HandoffReason
 from felops.domain.state import AgentState
+from felops.orchestrator.nodes._message_utils import latest_human_text
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
@@ -222,36 +221,12 @@ def _is_polite_request(text: str) -> bool:
     return _POLITE_REQUEST_RE.search(text) is not None
 
 
-def _content_to_text(content: Any) -> str:
-    """Flatten LangChain message content (string or content-block list)."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict):
-                text = block.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-            else:
-                text = getattr(block, "text", None)
-                if isinstance(text, str):
-                    parts.append(text)
-        return " ".join(parts)
-    return ""
-
-
 def _normalize(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text).strip()
 
 
 def _latest_human_text(state: AgentState) -> str:
-    for message in reversed(state.messages):
-        if isinstance(message, HumanMessage):
-            return _normalize(_content_to_text(message.content))
-    return ""
+    return _normalize(latest_human_text(state))
 
 
 def _looks_like_question(text: str) -> bool:

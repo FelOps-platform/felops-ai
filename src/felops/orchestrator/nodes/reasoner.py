@@ -7,6 +7,7 @@ Import rule: only ``felops.domain`` and ``felops.ports`` (plus ``langchain_core`
 from __future__ import annotations
 
 import json
+import logging
 import math
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
@@ -16,8 +17,11 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from felops.domain.agent import HandoffReason
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentConfig, AgentState
+from felops.orchestrator.nodes._message_utils import content_to_text
 from felops.ports.llm import LLMError, LLMMessage, LLMProvider, LLMRequest
 from felops.ports.prompts import PromptContext, PromptNotFound, PromptStore
+
+logger = logging.getLogger(__name__)
 
 _EMBEDDED_DEFAULT_RULES = (
     "You are an AI assistant that works for a business and talks to its customers.\n"
@@ -62,17 +66,7 @@ def _parse_confidence(raw: Any, *, fallback: float) -> float:
 
 
 def _extract_message_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict) and isinstance(item.get("text"), str):
-                parts.append(item["text"])
-        return "\n".join(parts)
-    return str(content)
+    return content_to_text(content, separator="\n")
 
 
 def _format_agent_instructions(agent_config: AgentConfig | None) -> str:
@@ -255,7 +249,16 @@ def make_reasoner_node(
 
         try:
             response = await llm.complete(request)
-        except (LLMError, Exception):
+        except LLMError as exc:
+            logger.warning("LLM call failed: %s", type(exc).__name__)
+            return {
+                "draft_answer": None,
+                "citations": [],
+                "confidence": 0.0,
+                "handoff": HandoffReason.LOW_CONFIDENCE,
+            }
+        except Exception as exc:
+            logger.warning("unexpected reasoner error: %s", type(exc).__name__)
             return {
                 "draft_answer": None,
                 "citations": [],
