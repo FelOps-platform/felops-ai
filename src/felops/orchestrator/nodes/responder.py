@@ -7,6 +7,12 @@ In P1 (``llm_configured=True``), formats the finalized ``AIMessage`` and
 ``message.final`` trace event from the deterministic priority chain over
 guardrails, handoff state, route fallbacks, and the reasoner's grounded draft.
 
+Event emission (§7.2):
+  - ``handoff.requested`` with ``{reason}`` is emitted **before** ``message.final``
+    whenever ``state.handoff`` is set.  Guardrails-blocked and task-fallback
+    branches carry no ``handoff`` in state and therefore do not emit this event.
+  - ``message.final`` with ``{message_id, text, citations}`` is always emitted.
+
 Import rule: only ``felops.domain`` and ``felops.ports`` (plus ``langchain_core``,
 ``langgraph``, and stdlib) may be imported here.
 """
@@ -131,26 +137,45 @@ def make_responder_node(
     """Create a responder node with P0 stub or P1 fallback behavior."""
 
     def responder_node(state: AgentState) -> dict[str, Any]:
-        """Append a finalized AIMessage and record the ``message.final`` trace event.
+        """Append a finalized AIMessage and record trace events.
 
-        The ``message.final`` TraceEvent data follows §7.2 of the architecture and
-        ``ai-service-contract.md`` with exact keys ``message_id``, ``text``, and
-        ``citations``.
+        Trace events (in order, §7.2):
+          1. ``handoff.requested`` with ``{reason}`` — only when ``state.handoff``
+             is set (i.e. any branch that hands off to a human specialist).
+          2. ``message.final`` with ``{message_id, text, citations}`` — always.
+
+        Guardrails-blocked and task-fallback branches carry no ``handoff`` in
+        state and therefore emit only ``message.final``.
         """
         text, citations = _select_reply(state, llm_configured=llm_configured)
         message_id = str(uuid.uuid4())
         reply = AIMessage(content=text, id=message_id)
-        trace = TraceEvent(
-            event_type=EventType.MESSAGE_FINAL.value,
-            data={
-                "message_id": message_id,
-                "text": text,
-                "citations": citations,
-            },
+
+        trace_events: list[TraceEvent] = []
+
+        # §7.2: emit handoff.requested before message.final on any human handoff.
+        if state.handoff is not None:
+            trace_events.append(
+                TraceEvent(
+                    event_type=EventType.HANDOFF_REQUESTED.value,
+                    data={"reason": state.handoff.value},
+                )
+            )
+
+        trace_events.append(
+            TraceEvent(
+                event_type=EventType.MESSAGE_FINAL.value,
+                data={
+                    "message_id": message_id,
+                    "text": text,
+                    "citations": citations,
+                },
+            )
         )
+
         return {
             "messages": [reply],
-            "execution_trace": [trace],
+            "execution_trace": trace_events,
         }
 
     return responder_node

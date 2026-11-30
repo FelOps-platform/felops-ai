@@ -107,6 +107,25 @@ async def test_greeting_task_assistance_and_human_control_branches():
             for event in result["execution_trace"]
         )
 
+    # assistance branch must emit handoff.requested
+    graph = build_graph()
+    state, config = _state("I want to speak to a human", thread="assist-handoff")
+    result = await graph.ainvoke(state, config=config)
+    handoff_events = [
+        e for e in result["execution_trace"]
+        if e.event_type == "handoff.requested"
+    ]
+    assert len(handoff_events) == 1
+    assert handoff_events[0].data["reason"] == "assistance_requested"
+
+    # task fallback must NOT emit handoff.requested (no state.handoff is set)
+    graph = build_graph()
+    state, config = _state("Can you cancel my order?", thread="task-no-handoff")
+    result = await graph.ainvoke(state, config=config)
+    assert not any(
+        e.event_type == "handoff.requested" for e in result["execution_trace"]
+    )
+
     graph = build_graph()
     state, config = _state("What is the return window?", thread="human-mode")
     state.conversation_mode = "human_control"

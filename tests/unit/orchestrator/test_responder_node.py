@@ -33,20 +33,51 @@ def _state(
 
 
 def _assert_contract(result: dict) -> tuple[str, list[dict]]:
+    """Assert the base AIMessage + message.final contract and return (text, citations).
+
+    Accepts 1 or 2 trace events: when a handoff.requested precedes message.final
+    this helper finds message.final by event_type rather than by position.
+    """
     assert len(result["messages"]) == 1
     ai_msg = result["messages"][0]
     assert isinstance(ai_msg, AIMessage)
     assert isinstance(ai_msg.id, str) and len(ai_msg.id) > 0
 
-    assert len(result["execution_trace"]) == 1
-    trace = result["execution_trace"][0]
-    assert trace.event_type == EventType.MESSAGE_FINAL.value
+    final_events = [
+        e for e in result["execution_trace"]
+        if e.event_type == EventType.MESSAGE_FINAL.value
+    ]
+    assert len(final_events) == 1, "expected exactly one message.final event"
+    trace = final_events[0]
     assert set(trace.data.keys()) == {"message_id", "text", "citations"}
     assert trace.data["message_id"] == ai_msg.id
     assert trace.data["text"] == ai_msg.content
     for forbidden in ("workspace_id", "agent_id", "sub_agent_id"):
         assert forbidden not in trace.data
     return trace.data["text"], trace.data["citations"]
+
+
+def _assert_no_handoff_event(result: dict) -> None:
+    """Assert no handoff.requested event was emitted."""
+    assert not any(
+        e.event_type == EventType.HANDOFF_REQUESTED.value
+        for e in result["execution_trace"]
+    ), "unexpected handoff.requested event"
+
+
+def _assert_handoff_event(result: dict, *, reason: HandoffReason) -> None:
+    """Assert exactly one handoff.requested event with the correct reason."""
+    handoff_events = [
+        e for e in result["execution_trace"]
+        if e.event_type == EventType.HANDOFF_REQUESTED.value
+    ]
+    assert len(handoff_events) == 1, "expected exactly one handoff.requested event"
+    assert handoff_events[0].data == {"reason": reason.value}
+    # handoff.requested must appear before message.final in the trace list
+    types = [e.event_type for e in result["execution_trace"]]
+    assert types.index(EventType.HANDOFF_REQUESTED.value) < types.index(
+        EventType.MESSAGE_FINAL.value
+    ), "handoff.requested must precede message.final"
 
 
 def test_default_responder_preserves_canned_reply_when_llm_not_configured() -> None:
@@ -234,3 +265,99 @@ def test_priority_8_fallback_when_no_draft_depends_on_llm_configured() -> None:
     )
     assert "لا تتوفر" in ar_text
     assert ar_cit == []
+
+
+# ---------------------------------------------------------------------------
+# handoff.requested event emission (§7.2)
+# ---------------------------------------------------------------------------
+
+
+def test_handoff_requested_emitted_for_assistance_requested() -> None:
+    node = make_responder_node(llm_configured=True)
+    result = node(_state(handoff=HandoffReason.ASSISTANCE_REQUESTED))
+    _assert_contract(result)
+    _assert_handoff_event(result, reason=HandoffReason.ASSISTANCE_REQUESTED)
+
+
+def test_handoff_requested_emitted_for_low_confidence() -> None:
+    node = make_responder_node(llm_configured=True)
+    result = node(_state(handoff=HandoffReason.LOW_CONFIDENCE))
+    _assert_contract(result)
+    _assert_handoff_event(result, reason=HandoffReason.LOW_CONFIDENCE)
+
+
+def test_handoff_requested_emitted_for_tool_failed() -> None:
+    node = make_responder_node(llm_configured=True)
+    result = node(_state(handoff=HandoffReason.TOOL_FAILED))
+    _assert_contract(result)
+    _assert_handoff_event(result, reason=HandoffReason.TOOL_FAILED)
+
+
+def test_handoff_requested_emitted_for_connector_not_connected() -> None:
+    node = make_responder_node(llm_configured=True)
+    result = node(_state(handoff=HandoffReason.CONNECTOR_NOT_CONNECTED))
+    _assert_contract(result)
+    _assert_handoff_event(result, reason=HandoffReason.CONNECTOR_NOT_CONNECTED)
+
+
+def test_handoff_requested_reason_value_matches_wire_format() -> None:
+    """The reason string on the wire must match the HandoffReason StrEnum value."""
+    node = make_responder_node(llm_configured=True)
+    for reason in HandoffReason:
+        result = node(_state(handoff=reason))
+        handoff_events = [
+            e for e in result["execution_trace"]
+            if e.event_type == EventType.HANDOFF_REQUESTED.value
+        ]
+        assert handoff_events[0].data["reason"] == reason.value
+
+
+def test_no_handoff_requested_when_guardrails_blocked() -> None:
+    """guardrails_blocked is a refusal, not a human handoff — no handoff.requested."""
+    node = make_responder_node(llm_configured=True)
+    result = node(_state(guardrails_blocked=True))
+    _assert_contract(result)
+    _assert_no_handoff_event(result)
+    assert len(result["execution_trace"]) == 1
+
+
+def test_no_handoff_requested_for_task_fallback() -> None:
+    """task route fallback has no state.handoff set — no handoff.requested."""
+    node = make_responder_node(llm_configured=True)
+    result = node(_state(route="task"))
+    _assert_contract(result)
+    _assert_no_handoff_event(result)
+    assert len(result["execution_trace"]) == 1
+
+
+def test_no_handoff_requested_for_greeting() -> None:
+    node = make_responder_node(llm_configured=True)
+    result = node(_state(route="greeting"))
+    _assert_contract(result)
+    _assert_no_handoff_event(result)
+    assert len(result["execution_trace"]) == 1
+
+
+def test_no_handoff_requested_for_grounded_answer() -> None:
+    node = make_responder_node(llm_configured=True)
+    result = node(
+        _state(
+            route="question",
+            draft_answer="Delivery takes 2 days.",
+            citations=[{"chunk_id": "c1", "source_id": "s1", "source_name": "FAQ"}],
+        )
+    )
+    _assert_contract(result)
+    _assert_no_handoff_event(result)
+    assert len(result["execution_trace"]) == 1
+
+
+def test_handoff_requested_precedes_message_final_in_trace() -> None:
+    """Order guarantee: handoff.requested must come before message.final."""
+    node = make_responder_node(llm_configured=True)
+    result = node(_state(handoff=HandoffReason.LOW_CONFIDENCE))
+    types = [e.event_type for e in result["execution_trace"]]
+    assert types == [
+        EventType.HANDOFF_REQUESTED.value,
+        EventType.MESSAGE_FINAL.value,
+    ]
