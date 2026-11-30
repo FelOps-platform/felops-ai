@@ -7,7 +7,7 @@ import math
 from typing import Any
 
 from felops.domain.retrieval_types import Filter, Hit, HybridQuery, Vector, VectorItem
-from felops.domain.workspace import NameSpace
+from felops.domain.workspace import NameSpace, validate_namespace
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
 
@@ -86,21 +86,36 @@ class FakeVectorStore(VectorStore):
     """Namespace-scoped in-memory vector store with cosine search."""
 
     def __init__(self, forced_exception: Exception | None = None) -> None:
-        self._data: dict[tuple[str, str, str], dict[str, VectorItem]] = {}
+        self._data: dict[tuple[str, str, str | None], dict[str, VectorItem]] = {}
         self.forced_exception = forced_exception
         self.upsert_calls = 0
         self.search_calls = 0
         self.delete_calls = 0
 
     @staticmethod
-    def _ns_key(ns: NameSpace) -> tuple[str, str, str]:
+    def _ns_key(ns: NameSpace) -> tuple[str, str, str | None]:
         return ns.workspace_id, ns.agent_id, ns.source_id
+
+    def _read_buckets(self, ns: NameSpace) -> list[dict[str, VectorItem]]:
+        """Return the buckets a read covers.
+
+        ``source_id=None`` means every source of that workspace and agent, so
+        an agent-wide search spans all of the agent's source buckets (§3.2).
+        """
+        if ns.source_id is not None:
+            return [self._data.get(self._ns_key(ns), {})]
+        return [
+            bucket
+            for (workspace_id, agent_id, _), bucket in self._data.items()
+            if workspace_id == ns.workspace_id and agent_id == ns.agent_id
+        ]
 
     def _raise_if_forced(self) -> None:
         if self.forced_exception is not None:
             raise self.forced_exception
 
     async def upsert(self, ns: NameSpace, items: list[VectorItem]) -> None:
+        validate_namespace(ns, require_source=True)
         self.upsert_calls += 1
         self._raise_if_forced()
         bucket = self._data.setdefault(self._ns_key(ns), {})
@@ -108,25 +123,27 @@ class FakeVectorStore(VectorStore):
             bucket[item.id] = item
 
     async def search(self, ns: NameSpace, q: HybridQuery, k: int) -> list[Hit]:
+        validate_namespace(ns, require_source=False)
         self.search_calls += 1
         self._raise_if_forced()
-        bucket = self._data.get(self._ns_key(ns), {})
         query = q.vector.dense
         hits: list[Hit] = []
-        for item in bucket.values():
-            if not _matches(item.payload, q.filter):
-                continue
-            dense = item.vector.dense
-            if len(dense) != len(query):
-                continue
-            denominator = math.sqrt(sum(v * v for v in dense) * sum(v * v for v in query))
-            dot_product = sum(a * b for a, b in zip(dense, query, strict=True))
-            score = dot_product / denominator if denominator else 0.0
-            hits.append(Hit(id=item.id, score=score, payload=item.payload))
+        for bucket in self._read_buckets(ns):
+            for item in bucket.values():
+                if not _matches(item.payload, q.filter):
+                    continue
+                dense = item.vector.dense
+                if len(dense) != len(query):
+                    continue
+                denominator = math.sqrt(sum(v * v for v in dense) * sum(v * v for v in query))
+                dot_product = sum(a * b for a, b in zip(dense, query, strict=True))
+                score = dot_product / denominator if denominator else 0.0
+                hits.append(Hit(id=item.id, score=score, payload=item.payload))
         hits.sort(key=lambda hit: hit.score, reverse=True)
         return hits[: max(k, 0)]
 
     async def delete(self, ns: NameSpace, flt: Filter) -> int:
+        validate_namespace(ns, require_source=True)
         self.delete_calls += 1
         self._raise_if_forced()
         key = self._ns_key(ns)

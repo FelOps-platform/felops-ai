@@ -9,6 +9,7 @@ from langgraph.graph.message import add_messages
 from pydantic import ValidationError
 
 from felops.domain.agent import HandoffReason
+from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import (
     STATE_TYPES,
     AgentConfig,
@@ -17,7 +18,6 @@ from felops.domain.state import (
     AgentToolConfig,
     Approval,
     ApprovalStatus,
-    Chunk,
     Plan,
     PlanStep,
     StrictAgentConfig,
@@ -79,29 +79,6 @@ class TestPlan:
         s2 = PlanStep(description="step 2")
         plan = Plan(steps=[s1, s2])
         assert len(plan.steps) == 2
-
-
-# Chunk
-
-
-class TestChunk:
-    def test_creation(self):
-        c = Chunk(chunk_id="c-1", source_id="src-1", content="hello")
-        assert c.chunk_id == "c-1"
-        assert c.source_id == "src-1"
-        assert c.content == "hello"
-        assert c.score == 0.0
-        assert c.metadata == {}
-
-    def test_score_and_metadata(self):
-        c = Chunk(chunk_id="c-1", source_id="s", content="x", score=0.9, metadata={"page": 1})
-        assert c.score == 0.9
-        assert c.metadata["page"] == 1
-
-    def test_frozen(self):
-        c = Chunk(chunk_id="c-1", source_id="s", content="x")
-        with pytest.raises(ValidationError):
-            c.content = "y"  # type: ignore[misc]
 
 
 # ToolCall
@@ -262,6 +239,25 @@ class TestApproval:
         assert isinstance(restored, Approval)
         with pytest.raises(TypeError):
             restored.params["nested"][0]["x"] = 2
+
+
+class TestRetrievedChunk:
+    def test_msgpack_serializer_roundtrip(self):
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+        chunk = RetrievedChunk(
+            chunk_id="chunk-42",
+            source_id="source-7",
+            content="Résumé des résultats — 東京のデータ",
+            score=0.73,
+            metadata={"tags": ["résumé", "東京"], "details": {"page": 4, "kind": "paragraph"}},
+        )
+
+        serde = JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)
+        restored = serde.loads_typed(serde.dumps_typed(chunk))
+
+        assert isinstance(restored, RetrievedChunk)
+        assert restored == chunk
 
 
 # TraceEvent
