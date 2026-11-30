@@ -9,7 +9,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from felops.domain.agent import HandoffReason
-from felops.domain.chunk import Chunk
+from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentConfig, AgentInstructions, AgentState
 from felops.orchestrator.nodes.reasoner import make_reasoner_node, reasoner
 from felops.ports.llm import (
@@ -66,11 +66,11 @@ def _chunk(
     source_name: str | None = "FAQ.pdf",
     content: str = "Shipping takes 2 business days.",
     score: float = 0.85,
-) -> Chunk:
+) -> RetrievedChunk:
     metadata: dict[str, object] = {}
     if source_name is not None:
         metadata["source_name"] = source_name
-    return Chunk(
+    return RetrievedChunk(
         chunk_id=chunk_id,
         source_id=source_id,
         content=content,
@@ -82,7 +82,7 @@ def _chunk(
 def _make_state(
     *,
     messages: list[HumanMessage | AIMessage] | None = None,
-    retrieved_context: list[Chunk] | None = None,
+    retrieved_context: list[RetrievedChunk] | None = None,
     agent_config: AgentConfig | None = None,
     handoff: HandoffReason | None = None,
 ) -> AgentState:

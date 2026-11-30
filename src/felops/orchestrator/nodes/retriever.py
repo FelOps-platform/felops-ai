@@ -22,10 +22,11 @@ from typing import Any
 from langchain_core.messages import HumanMessage
 
 from felops.domain.agent import HandoffReason
-from felops.domain.chunk import Chunk
 from felops.domain.events import EventType
+from felops.domain.retrieval_types import Query, RetrievedChunk
 from felops.domain.state import AgentState, TraceEvent
-from felops.ports.retrieval import RetrievalContext, RetrievalQuery, RetrievalStrategy
+from felops.domain.workspace import WorkspaceContext
+from felops.ports.retrieval import RetrievalStrategy
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +71,7 @@ def _retrieval_event(sources: list[dict[str, str]], chunk_count: int) -> TraceEv
     )
 
 
-def _dedupe_sources(chunks: Sequence[Chunk]) -> list[dict[str, str]]:
+def _dedupe_sources(chunks: Sequence[RetrievedChunk]) -> list[dict[str, str]]:
     """Unique ``{source_id, source_name}`` summaries in retrieval order."""
     seen: set[str] = set()
     sources: list[dict[str, str]] = []
@@ -108,11 +109,8 @@ def make_retriever_node(
 
         try:
             chunks = await retriever.retrieve(
-                RetrievalQuery(text=query_text, k=k),
-                RetrievalContext(
-                    workspace_id=state.workspace_id,
-                    agent_id=state.agent_id,
-                ),
+                Query(text=query_text, agent_id=state.agent_id, k=k),
+                WorkspaceContext(workspace_id=state.workspace_id),
             )
         except Exception as exc:  # adapter transport failures must not crash the job
             logger.warning("retrieval failed: %s", type(exc).__name__)

@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.state import CompiledStateGraph
 
+import felops.app.container as container_module
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.vector import QdrantVectorStore
 from felops.api.deps import get_embedding_model, get_graph, get_vector_store
@@ -13,6 +14,19 @@ from felops.api.main import app
 from felops.app.container import Container, init_container
 from felops.app.settings import IngestionFetchSettings, IngestionSettings, Settings
 from felops.services.ingestion import IngestionPipeline
+from felops.services.retrieval.dense import DenseRetriever
+
+
+def _capture_graph_build(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    captured: dict[str, object] = {}
+    original_build_graph = container_module.build_graph
+
+    def capture_build_graph(**kwargs: object) -> CompiledStateGraph:
+        captured.update(kwargs)
+        return original_build_graph(**kwargs)
+
+    monkeypatch.setattr(container_module, "build_graph", capture_build_graph)
+    return captured
 
 
 def test_init_container(monkeypatch: pytest.MonkeyPatch):
@@ -28,6 +42,75 @@ def test_init_container(monkeypatch: pytest.MonkeyPatch):
     assert container.embedding is None
     assert container.vector_store is None
     assert container.ingestion is None
+
+
+def test_init_container_auto_wires_dense_retriever_from_resolved_adapters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("EMBEDDING_URL", raising=False)
+    monkeypatch.delenv("QDRANT_URL", raising=False)
+    embedding = object()
+    vector_store = object()
+    captured = _capture_graph_build(monkeypatch)
+
+    init_container(
+        settings=Settings(_env_file=None),
+        embedding=embedding,
+        vector_store=vector_store,
+    )
+
+    retriever = captured["retriever"]
+    assert isinstance(retriever, DenseRetriever)
+    assert retriever.embedding_model is embedding
+    assert retriever.vector_store is vector_store
+
+
+@pytest.mark.parametrize(
+    ("embedding", "vector_store"),
+    [(object(), None), (None, object())],
+)
+def test_init_container_does_not_auto_wire_retriever_without_both_adapters(
+    monkeypatch: pytest.MonkeyPatch,
+    embedding: object | None,
+    vector_store: object | None,
+) -> None:
+    monkeypatch.delenv("EMBEDDING_URL", raising=False)
+    monkeypatch.delenv("QDRANT_URL", raising=False)
+    captured = _capture_graph_build(monkeypatch)
+
+    init_container(
+        settings=Settings(_env_file=None),
+        embedding=embedding,
+        vector_store=vector_store,
+    )
+
+    assert captured["retriever"] is None
+
+
+def test_init_container_explicit_adapters_override_auto_retriever_and_reach_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("EMBEDDING_URL", raising=False)
+    monkeypatch.delenv("QDRANT_URL", raising=False)
+    embedding = object()
+    vector_store = object()
+    explicit_retriever = object()
+    llm = object()
+    prompt_store = object()
+    captured = _capture_graph_build(monkeypatch)
+
+    init_container(
+        settings=Settings(_env_file=None),
+        embedding=embedding,
+        vector_store=vector_store,
+        retriever=explicit_retriever,
+        llm=llm,
+        prompt_store=prompt_store,
+    )
+
+    assert captured["retriever"] is explicit_retriever
+    assert captured["llm"] is llm
+    assert captured["prompt_store"] is prompt_store
 
 
 @pytest.mark.parametrize(

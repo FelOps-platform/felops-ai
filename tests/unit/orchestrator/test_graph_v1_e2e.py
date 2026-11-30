@@ -9,7 +9,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from felops.adapters.prompts.file_store import FilePromptStore
-from felops.domain.chunk import Chunk
+from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentConfig, AgentInstructions, AgentState
 from felops.orchestrator.graph import build_graph, make_thread_config
 from tests.fakes.llm import StubLLMProvider
@@ -51,9 +51,19 @@ def _state(text: str, *, thread: str) -> tuple[AgentState, dict]:
     ],
 )
 async def test_grounded_question_emits_retrieval_and_final_events(text, source_text):
-    retriever = FakeRetriever(
-        [Chunk(chunk_id="delivery-1", source_id="shipping-delivery", content=source_text,
-               score=0.95, metadata={"source_name": "Shipping and delivery"})]
+    retriever = FakeRetriever()
+    retriever.seed(
+        [
+            RetrievedChunk(
+                chunk_id="delivery-1",
+                source_id="shipping-delivery",
+                content=source_text,
+                score=0.95,
+                metadata={"source_name": "Shipping and delivery"},
+            )
+        ],
+        workspace_id="ws-e2e",
+        agent_id="agent-e2e",
     )
     graph = build_graph(
         llm=JsonAnswerLLM(),
@@ -65,12 +75,18 @@ async def test_grounded_question_emits_retrieval_and_final_events(text, source_t
         name="Test", instructions=AgentInstructions(role="Be concise.")
     )
     result = await graph.ainvoke(state, config=config)
+    query, context = retriever.calls[0]
+    assert query.agent_id == state.agent_id
+    assert context.workspace_id == state.workspace_id
     traces = {event.event_type: event.data for event in result["execution_trace"]}
     assert traces["retrieval.completed"]["chunk_count"] == 1
     assert traces["retrieval.completed"]["sources"][0]["source_id"] == "shipping-delivery"
     final = traces["message.final"]
     assert final["text"]
-    assert final["citations"][0]["chunk_id"] == "delivery-1"
+    assert (final["citations"][0]["source_id"], final["citations"][0]["chunk_id"]) == (
+        result["retrieved_context"][0].source_id,
+        result["retrieved_context"][0].chunk_id,
+    )
     assert any(isinstance(message, AIMessage) for message in result["messages"])
 
 

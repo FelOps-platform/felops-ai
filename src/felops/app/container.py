@@ -19,6 +19,7 @@ from felops.ports.prompts import PromptStore
 from felops.ports.retrieval import RetrievalStrategy
 from felops.ports.vector import VectorStore
 from felops.services.ingestion.pipeline import IngestionPipeline
+from felops.services.retrieval.dense import DenseRetriever
 
 
 @dataclass
@@ -49,15 +50,6 @@ def init_container(
     """
     resolved_settings = settings if settings is not None else Settings()
 
-    graph = build_graph(
-        checkpointer=checkpointer,
-        llm=llm,
-        prompt_store=prompt_store,
-        retriever=retriever,
-    )
-    if graph.checkpointer is None:
-        raise RuntimeError("Graph was built without a checkpointer.")
-
     resolved_embedding = embedding
     if resolved_embedding is None and resolved_settings.embedding_url is not None:
         resolved_embedding = TeiEmbeddingModel(resolved_settings.to_tei_config())
@@ -65,6 +57,23 @@ def init_container(
     resolved_vector_store = vector_store
     if resolved_vector_store is None and resolved_settings.qdrant_url is not None:
         resolved_vector_store = QdrantVectorStore(resolved_settings.to_qdrant_config())
+
+    resolved_retriever = retriever
+    if (
+        resolved_retriever is None
+        and resolved_embedding is not None
+        and resolved_vector_store is not None
+    ):
+        resolved_retriever = DenseRetriever(resolved_embedding, resolved_vector_store)
+
+    graph = build_graph(
+        checkpointer=checkpointer,
+        llm=llm,
+        prompt_store=prompt_store,
+        retriever=resolved_retriever,
+    )
+    if graph.checkpointer is None:
+        raise RuntimeError("Graph was built without a checkpointer.")
 
     ingestion = None
     if resolved_embedding is not None and resolved_vector_store is not None:

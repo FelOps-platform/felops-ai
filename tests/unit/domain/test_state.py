@@ -138,6 +138,7 @@ class TestToolCall:
 
     def test_state_types_allowlist(self):
         assert ToolCall in STATE_TYPES
+        assert RetrievedChunk in STATE_TYPES
         assert len(STATE_TYPES) == 11
         assert all(t.__name__ != "SideEffectClass" for t in STATE_TYPES)
 
@@ -242,7 +243,8 @@ class TestApproval:
 
 
 class TestRetrievedChunk:
-    def test_msgpack_serializer_roundtrip(self):
+    def test_strict_msgpack_serializer_roundtrip(self, monkeypatch):
+        import langgraph.checkpoint.serde._msgpack as _msgpack
         from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
         chunk = RetrievedChunk(
@@ -253,6 +255,9 @@ class TestRetrievedChunk:
             metadata={"tags": ["résumé", "東京"], "details": {"page": 4, "kind": "paragraph"}},
         )
 
+        monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
+        monkeypatch.setattr(_msgpack, "STRICT_MSGPACK_ENABLED", True)
+        assert RetrievedChunk in STATE_TYPES
         serde = JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)
         restored = serde.loads_typed(serde.dumps_typed(chunk))
 
@@ -431,7 +436,7 @@ class TestAgentState:
             conversation_id="conv-1",
             messages=[HumanMessage(content="Where is my order?", id="msg-1")],
             retrieved_context=[
-                Chunk(
+                RetrievedChunk(
                     chunk_id="c-1",
                     source_id="src-1",
                     content="Orders ship in 2 days.",
@@ -478,7 +483,7 @@ class TestAgentState:
         ]
         assert restored["confidence"] == 0.87
         assert restored["handoff"] == HandoffReason.LOW_CONFIDENCE
-        assert isinstance(restored["retrieved_context"][0], Chunk)
+        assert isinstance(restored["retrieved_context"][0], RetrievedChunk)
         assert restored["retrieved_context"][0].metadata == {
             "source_name": "Shipping FAQ",
             "chunk_index": 0,

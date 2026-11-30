@@ -5,7 +5,8 @@ from __future__ import annotations
 from langchain_core.messages import AIMessage, HumanMessage
 
 from felops.domain.agent import HandoffReason
-from felops.domain.state import AgentState, Chunk
+from felops.domain.retrieval_types import RetrievedChunk
+from felops.domain.state import AgentState
 from felops.orchestrator.nodes.guardrails import (
     guardrails_in,
     make_guardrails_in_node,
@@ -53,7 +54,7 @@ class TestStaleStateReset:
             messages=[HumanMessage(content="next turn")],
             route="question",
             retrieved_context=[
-                Chunk(chunk_id="c1", source_id="s1", content="old chunk")
+                RetrievedChunk(chunk_id="c1", source_id="s1", content="old chunk")
             ],
             draft_answer="stale draft",
             citations=[{"source_id": "s1", "chunk_id": "c1"}],

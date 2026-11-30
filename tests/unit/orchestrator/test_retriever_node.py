@@ -8,7 +8,9 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from felops.domain.agent import HandoffReason
-from felops.domain.state import AgentState, Chunk
+from felops.domain.retrieval_types import Filter, Query, RetrievedChunk
+from felops.domain.state import AgentState
+from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.nodes.retriever import make_retriever_node
 from felops.orchestrator.nodes.retriever import retriever as default_retriever
 from tests.fakes.retriever import FakeRetriever
@@ -33,9 +35,9 @@ def _chunk(
     content: str = "chunk body",
     score: float = 0.0,
     source_name: str | None = None,
-) -> Chunk:
+) -> RetrievedChunk:
     metadata = {} if source_name is None else {"source_name": source_name}
-    return Chunk(
+    return RetrievedChunk(
         chunk_id=chunk_id,
         source_id=source_id,
         content=content,
@@ -55,10 +57,14 @@ class TestRetrievalCall:
 
         assert len(fake.calls) == 1
         query, ctx = fake.calls[0]
+        assert isinstance(query, Query)
         assert query.text == "how much is delivery"
+        assert query.agent_id == state.agent_id
         assert query.k == 5
-        assert ctx.workspace_id == "ws-a"
-        assert ctx.agent_id == "agent-b"
+        assert query.source_id is None
+        assert query.filter == Filter()
+        assert isinstance(ctx, WorkspaceContext)
+        assert ctx.workspace_id == state.workspace_id
 
     @pytest.mark.asyncio
     async def test_configured_k_is_forwarded_and_applied(self):

@@ -2,8 +2,8 @@
 
 Independent of PR #138's ``tests/fakes/retrieval.py`` (fake embedding and
 vector stores): this fake speaks the graph-facing ``RetrievalStrategy`` port
-and returns domain ``Chunk`` values directly, so retriever/reasoner node tests
-need no vector store, embedding model, or Qdrant.
+and returns domain ``RetrievedChunk`` values directly, so retriever/reasoner
+node tests need no vector store, embedding model, or Qdrant.
 
 Chunks can be seeded per ``(workspace_id, agent_id)`` scope or as unscoped
 defaults used when no scoped bucket exists.  Results are ordered by score
@@ -16,8 +16,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 
-from felops.domain.state import Chunk
-from felops.ports.retrieval import RetrievalContext, RetrievalQuery
+from felops.domain.retrieval_types import Query, RetrievedChunk
+from felops.domain.workspace import WorkspaceContext
 
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
@@ -46,16 +46,16 @@ class FakeRetriever:
 
     def __init__(
         self,
-        chunks: Sequence[Chunk] | None = None,
+        chunks: Sequence[RetrievedChunk] | None = None,
         *,
         keyword_matching: bool = False,
         forced_exception: Exception | None = None,
     ) -> None:
-        self._scoped: dict[Scope, list[Chunk]] = {}
-        self._default: list[Chunk] = list(chunks or [])
+        self._scoped: dict[Scope, list[RetrievedChunk]] = {}
+        self._default: list[RetrievedChunk] = list(chunks or [])
         self.keyword_matching = keyword_matching
         self.forced_exception = forced_exception
-        self.calls: list[tuple[RetrievalQuery, RetrievalContext]] = []
+        self.calls: list[tuple[Query, WorkspaceContext]] = []
 
     # ------------------------------------------------------------------
     # Seeding
@@ -63,7 +63,7 @@ class FakeRetriever:
 
     def seed(
         self,
-        chunks: Iterable[Chunk],
+        chunks: Iterable[RetrievedChunk],
         *,
         workspace_id: str | None = None,
         agent_id: str | None = None,
@@ -82,7 +82,7 @@ class FakeRetriever:
 
     def add(
         self,
-        chunk: Chunk,
+        chunk: RetrievedChunk,
         *,
         workspace_id: str | None = None,
         agent_id: str | None = None,
@@ -94,24 +94,42 @@ class FakeRetriever:
     # RetrievalStrategy
     # ------------------------------------------------------------------
 
-    async def retrieve(self, query: RetrievalQuery, ctx: RetrievalContext) -> list[Chunk]:
-        self.calls.append((query, ctx))
+    async def retrieve(self, q: Query, ctx: WorkspaceContext) -> list[RetrievedChunk]:
+        self.calls.append((q, ctx))
         if self.forced_exception is not None:
             raise self.forced_exception
 
-        pool = self._scoped.get((ctx.workspace_id, ctx.agent_id), self._default)
+        pool = self._scoped.get((ctx.workspace_id, q.agent_id), self._default)
         if not pool:
             return []
 
-        query_tokens = _tokens(query.text)
+        filtered = [chunk for chunk in pool if self._matches_query(chunk, q)]
+        query_tokens = _tokens(q.text)
         ranked = sorted(
-            enumerate(pool),
+            enumerate(filtered),
             key=lambda pair: self._rank_key(pair[0], pair[1], query_tokens),
         )
-        return [chunk for _, chunk in ranked[: query.k]]
+        return [chunk for _, chunk in ranked[: q.k]]
+
+    @staticmethod
+    def _matches_query(chunk: RetrievedChunk, q: Query) -> bool:
+        if q.source_id is not None and chunk.source_id != q.source_id:
+            return False
+
+        for condition in q.filter.must:
+            key = condition.get("key")
+            if key == "workspace_id":
+                # Workspace scope always comes from ctx and the scoped bucket.
+                continue
+            match = condition.get("match")
+            if not isinstance(key, str) or not isinstance(match, dict):
+                return False
+            if "value" not in match or chunk.metadata.get(key) != match["value"]:
+                return False
+        return True
 
     def _rank_key(
-        self, index: int, chunk: Chunk, query_tokens: set[str]
+        self, index: int, chunk: RetrievedChunk, query_tokens: set[str]
     ) -> tuple[float, float, int]:
         overlap = 0.0
         if self.keyword_matching and query_tokens:
