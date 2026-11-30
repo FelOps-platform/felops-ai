@@ -91,6 +91,8 @@ def _select_reply(
     llm_configured: bool,
 ) -> tuple[str, list[dict[str, Any]]]:
     human_text = latest_human_text(state, separator="\n")
+    # TODO(P2): fall back to draft_answer or prior human turns when the latest
+    # message is short/script-neutral (for example an order number or name).
     is_arabic = bool(_ARABIC_SCRIPT_RE.search(human_text))
 
     if state.guardrails_blocked:

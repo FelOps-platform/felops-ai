@@ -246,7 +246,7 @@ class AgentState(BaseModel):
     pending_approvals: list[Approval] = Field(default_factory=list)
 
     # Execution trace  operator.add appends TraceEvent items
-    # Note (DEFER to P4): execution_trace grows unboundedly across conversation turns.
+    # TODO(P4): execution_trace grows unboundedly across conversation turns.
     # Bounding/compaction strategy (windowing, summarization, or offloading to storage)
     # is deferred to P4 (observability & trace compaction).
     execution_trace: Annotated[list[TraceEvent], operator.add] = Field(default_factory=list)
