@@ -43,6 +43,34 @@ class NameSpace(BaseModel, frozen=True):
         return value
 
 
+def validate_namespace(ns: object, *, require_source: bool) -> None:
+    """Validate vector operation scope, including runtime or duck-typed values.
+
+    Reads require workspace and agent scope and may use ``source_id=None``
+    for agent-wide retrieval. Writes also require a nonblank source identifier.
+    """
+    for field in ("workspace_id", "agent_id"):
+        value = getattr(ns, field, None)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                f"namespace {field} is required; workspace scoping is derived from NameSpace"
+            )
+
+    source_id = getattr(ns, "source_id", None)
+    if source_id is None:
+        if require_source:
+            raise ValueError(
+                "namespace source_id is required for writes; "
+                "workspace scoping is derived from NameSpace"
+            )
+        return
+    if not isinstance(source_id, str) or not source_id.strip():
+        raise ValueError(
+            "namespace source_id must be a non-empty string when provided; "
+            "workspace scoping is derived from NameSpace"
+        )
+
+
 def coerce_domain_id(value: Any) -> str:
     """Normalize wire str or integer IDs at API ingress to canonical strings."""
     if isinstance(value, bool) or not isinstance(value, (str, int)):

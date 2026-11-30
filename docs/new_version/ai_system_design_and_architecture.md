@@ -239,11 +239,11 @@ class PromptStore(Protocol):          # versioned, per-workspace, per-agent, per
     def resolve(self, name: str, ctx: PromptContext) -> PromptVersion: ...   # ctx.agent_id, ctx.sub_agent_id
 
 class RetrievalStrategy(Protocol):    # dense | hybrid_rrf | hybrid_rerank | graph (later)
-    async def retrieve(self, q: Query, ctx: WorkspaceCtx) -> list[Chunk]: ...
+    async def retrieve(self, q: Query, ctx: WorkspaceContext) -> list[RetrievedChunk]: ...
 
 class Connector(Protocol):            # MCP server, REST connector, native SDK
-    async def list_tools(self, ctx: WorkspaceCtx) -> list[ToolSpec]: ...
-    async def call(self, tool: str, args: dict, ctx: WorkspaceCtx, idem_key: str) -> ToolResult: ...  # idem_key required for all calls
+    async def list_tools(self, ctx: WorkspaceContext) -> list[ToolSpec]: ...
+    async def call(self, tool: str, args: dict, ctx: WorkspaceContext, idem_key: str) -> ToolResult: ...  # idem_key required for all calls
 
 class MemoryStore(Protocol):          # postgres | redis | vector-backed
     async def read(self, scope: MemoryScope, q: str | None) -> list[MemoryItem]: ...
@@ -251,10 +251,10 @@ class MemoryStore(Protocol):          # postgres | redis | vector-backed
 
 class SubAgentRegistry(Protocol):     # file manifests (V1) | db-backed (later)
     def get(self, sub_agent_id: str) -> SubAgentSpec: ...   # sub_agent_id, audience, predefined_tool_ids, persona refs
-    def enabled(self, ctx: WorkspaceCtx) -> list[SubAgentSpec]: ...
+    def enabled(self, ctx: WorkspaceContext) -> list[SubAgentSpec]: ...
 
 class SubAgentResolver(Protocol):     # static (V1) | channel_audience (later)
-    def resolve(self, req: ResolveRequest, ctx: WorkspaceCtx) -> AgentRef: ...  # agent_id, channel, thread -> AgentRef
+    def resolve(self, req: ResolveRequest, ctx: WorkspaceContext) -> AgentRef: ...  # agent_id, channel, thread -> AgentRef
 ```
 
 ### 5.2 Selection by config
@@ -308,7 +308,7 @@ class AgentState(TypedDict):
     agent_config: AgentConfig             # run-scoped copy from the request
     messages: Annotated[list[Message], add_messages]
     plan: Plan | None                     # steps, deps, cursor
-    retrieved_context: list[Chunk]
+    retrieved_context: list[RetrievedChunk]
     tool_calls: list[ToolCall]            # proposed + executed, with params_hash; idem_key on every call
     pending_approvals: list[Approval]
     execution_trace: Annotated[list[TraceEvent], operator.add]

@@ -40,9 +40,15 @@ class StubEmbedding:
 class StubStore:
     """Records searches and returns configured hits."""
 
-    def __init__(self, hits: list[Hit] | None = None, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        hits: list[Hit] | None = None,
+        error: Exception | None = None,
+        hits_by_limit: dict[int, list[Hit]] | None = None,
+    ) -> None:
         self.hits = hits or []
         self.error = error
+        self.hits_by_limit = hits_by_limit or {}
         self.calls: list[tuple[NameSpace, HybridQuery, int]] = []
 
     async def upsert(self, ns: NameSpace, items: list[VectorItem]) -> None:  # pragma: no cover
@@ -52,7 +58,7 @@ class StubStore:
         self.calls.append((ns, q, k))
         if self.error is not None:
             raise self.error
-        return self.hits
+        return self.hits_by_limit.get(k, self.hits)
 
     async def delete(self, ns: NameSpace, flt: Filter) -> int:  # pragma: no cover
         raise NotImplementedError
@@ -80,6 +86,14 @@ def _retriever(
 ) -> tuple[DenseRetriever, StubEmbedding, StubStore]:
     embedding = StubEmbedding(error=embedding_error)
     store = StubStore(hits=hits, error=store_error)
+    return DenseRetriever(embedding, store), embedding, store
+
+
+def _retriever_with_pages(
+    hits_by_limit: dict[int, list[Hit]],
+) -> tuple[DenseRetriever, StubEmbedding, StubStore]:
+    embedding = StubEmbedding()
+    store = StubStore(hits_by_limit=hits_by_limit)
     return DenseRetriever(embedding, store), embedding, store
 
 
@@ -147,6 +161,58 @@ async def test_maps_hits_to_citations() -> None:
 
 
 @pytest.mark.asyncio
+async def test_citation_metadata_excludes_internal_and_content_fields() -> None:
+    hit = Hit(
+        id="chunk-1",
+        score=0.9,
+        payload={
+            "text": "body",
+            "source_id": "source-1",
+            "agent_id": "agent-1",
+            "workspace_id": "workspace-1",
+            "source_type": "document",
+            "source_name": "guide.txt",
+            "chunk_index": 3,
+            "total_chunks": 7,
+            "char_start": 120,
+            "char_end": 150,
+            "content_hash": "hash-1",
+            "model_id": "model-1",
+            "_felops_item_id": "item-1",
+        },
+    )
+    retriever, _, _ = _retriever(hits=[hit])
+
+    chunks = await retriever.retrieve(Query(text="q", agent_id="ag-1"), _CTX)
+
+    assert len(chunks) == 1
+    assert chunks[0].metadata == {
+        "source_name": "guide.txt",
+        "chunk_index": 3,
+        "total_chunks": 7,
+    }
+
+
+@pytest.mark.asyncio
+async def test_citation_metadata_allows_partial_or_empty_allowlisted_fields() -> None:
+    partial = Hit(
+        id="partial",
+        score=0.9,
+        payload={"text": "body", "source_id": "source-1", "chunk_index": 4},
+    )
+    empty = Hit(
+        id="empty",
+        score=0.8,
+        payload={"text": "body", "source_id": "source-2"},
+    )
+    retriever, _, _ = _retriever(hits=[partial, empty])
+
+    chunks = await retriever.retrieve(Query(text="q", agent_id="ag-1", k=2), _CTX)
+
+    assert [chunk.metadata for chunk in chunks] == [{"chunk_index": 4}, {}]
+
+
+@pytest.mark.asyncio
 async def test_falls_back_to_the_namespace_source_id() -> None:
     hit = Hit(id="c", score=1.0, payload={"text": "body"})
     retriever, _, _ = _retriever(hits=[hit])
@@ -207,6 +273,87 @@ async def test_store_errors_propagate() -> None:
 
     with pytest.raises(RuntimeError, match="qdrant down"):
         await retriever.retrieve(Query(text="q", agent_id="ag-1"), _CTX)
+
+
+@pytest.mark.asyncio
+async def test_backfills_unciteable_hits_from_expanded_snapshot() -> None:
+    missing = Hit(id="missing", score=1.0, payload={"text": "body"})
+    blank = Hit(id="blank", score=0.9, payload={"text": "body", "source_id": "  "})
+    retriever, _, store = _retriever_with_pages(
+        {
+            2: [missing, blank],
+            4: [missing, blank, _hit("citeable-1", 0.8), _hit("citeable-2", 0.7)],
+        }
+    )
+
+    chunks = await retriever.retrieve(Query(text="q", agent_id="ag-1", k=2), _CTX)
+
+    assert [chunk.chunk_id for chunk in chunks] == ["citeable-1", "citeable-2"]
+    assert [call[2] for call in store.calls] == [2, 4]
+
+
+@pytest.mark.asyncio
+async def test_short_initial_response_signals_exhaustion() -> None:
+    retriever, _, store = _retriever(
+        hits=[_hit("available", 0.8), Hit(id="unciteable", score=0.7, payload={})]
+    )
+
+    chunks = await retriever.retrieve(Query(text="q", agent_id="ag-1", k=3), _CTX)
+
+    assert [chunk.chunk_id for chunk in chunks] == ["available"]
+    assert [call[2] for call in store.calls] == [3]
+
+
+@pytest.mark.asyncio
+async def test_all_citeable_initial_page_uses_one_search() -> None:
+    retriever, _, store = _retriever(hits=[_hit("one", 0.9), _hit("two", 0.8)])
+
+    chunks = await retriever.retrieve(Query(text="q", agent_id="ag-1", k=2), _CTX)
+
+    assert [chunk.chunk_id for chunk in chunks] == ["one", "two"]
+    assert [call[2] for call in store.calls] == [2]
+
+
+@pytest.mark.asyncio
+async def test_expanded_snapshot_deduplicates_overlapping_ids() -> None:
+    retriever, _, store = _retriever_with_pages(
+        {
+            2: [_hit("first", 0.9), Hit(id="unciteable", score=0.8, payload={})],
+            4: [
+                _hit("first", 0.9),
+                Hit(id="unciteable", score=0.8, payload={}),
+                _hit("second", 0.7),
+                _hit("second", 0.6),
+            ],
+            8: [
+                _hit("first", 0.9),
+                Hit(id="unciteable", score=0.8, payload={}),
+                _hit("second", 0.7),
+                _hit("second", 0.6),
+                _hit("third", 0.5),
+            ],
+        }
+    )
+
+    chunks = await retriever.retrieve(Query(text="q", agent_id="ag-1", k=2), _CTX)
+
+    assert [chunk.chunk_id for chunk in chunks] == ["first", "second"]
+    assert len({chunk.chunk_id for chunk in chunks}) == len(chunks)
+    assert [call[2] for call in store.calls] == [2, 4]
+
+
+@pytest.mark.asyncio
+async def test_stops_when_store_ignores_expanded_limit() -> None:
+    fixed_hits = [_hit("only-citeable", 0.9)] + [
+        Hit(id=f"unciteable-{index}", score=0.8 - index * 0.1, payload={})
+        for index in range(4)
+    ]
+    retriever, _, store = _retriever(hits=fixed_hits)
+
+    chunks = await retriever.retrieve(Query(text="q", agent_id="ag-1", k=2), _CTX)
+
+    assert [chunk.chunk_id for chunk in chunks] == ["only-citeable"]
+    assert [call[2] for call in store.calls] == [2, 4]
 
 
 def test_stubs_satisfy_their_ports() -> None:

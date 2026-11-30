@@ -7,7 +7,7 @@ import math
 from typing import Any
 
 from felops.domain.retrieval_types import Filter, Hit, HybridQuery, Vector, VectorItem
-from felops.domain.workspace import NameSpace
+from felops.domain.workspace import NameSpace, validate_namespace
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
 
@@ -115,6 +115,7 @@ class FakeVectorStore(VectorStore):
             raise self.forced_exception
 
     async def upsert(self, ns: NameSpace, items: list[VectorItem]) -> None:
+        validate_namespace(ns, require_source=True)
         self.upsert_calls += 1
         self._raise_if_forced()
         bucket = self._data.setdefault(self._ns_key(ns), {})
@@ -122,6 +123,7 @@ class FakeVectorStore(VectorStore):
             bucket[item.id] = item
 
     async def search(self, ns: NameSpace, q: HybridQuery, k: int) -> list[Hit]:
+        validate_namespace(ns, require_source=False)
         self.search_calls += 1
         self._raise_if_forced()
         query = q.vector.dense
@@ -141,6 +143,7 @@ class FakeVectorStore(VectorStore):
         return hits[: max(k, 0)]
 
     async def delete(self, ns: NameSpace, flt: Filter) -> int:
+        validate_namespace(ns, require_source=True)
         self.delete_calls += 1
         self._raise_if_forced()
         key = self._ns_key(ns)

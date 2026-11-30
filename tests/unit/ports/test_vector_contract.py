@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 
 from felops.domain.retrieval_types import Filter, Hit, HybridQuery, Vector, VectorItem
-from felops.domain.workspace import NameSpace
+from felops.domain.workspace import NameSpace, validate_namespace
 from felops.ports.vector import VectorStore
 
 # ---------------------------------------------------------------------------
@@ -78,12 +78,14 @@ class FakeVectorStore:
         ]
 
     async def upsert(self, ns: NameSpace, items: list[VectorItem]) -> None:
+        validate_namespace(ns, require_source=True)
         key = self._ns_key(ns)
         bucket = self._data.setdefault(key, {})
         for item in items:
             bucket[item.id] = item
 
     async def search(self, ns: NameSpace, q: HybridQuery, k: int) -> list[Hit]:
+        validate_namespace(ns, require_source=False)
         hits: list[Hit] = []
         for bucket in self._buckets(ns):
             for item in bucket.values():
@@ -95,6 +97,7 @@ class FakeVectorStore:
         return hits
 
     async def delete(self, ns: NameSpace, flt: Filter) -> int:
+        validate_namespace(ns, require_source=True)
         key = self._ns_key(ns)
         bucket = self._data.get(key)
         if not bucket:
@@ -189,6 +192,65 @@ class TestVectorStoreContract:
     async def test_search_empty_returns_empty(self, store: VectorStore) -> None:
         hits = await store.search(_NS, _query(), k=10)
         assert hits == []
+
+    @pytest.mark.asyncio
+    async def test_upsert_requires_source(self, store: VectorStore) -> None:
+        ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        with pytest.raises(ValueError, match="source_id"):
+            await store.upsert(ns, [_make_item()])
+
+    @pytest.mark.asyncio
+    async def test_delete_requires_source(self, store: VectorStore) -> None:
+        ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        with pytest.raises(ValueError, match="source_id"):
+            await store.delete(ns, Filter())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("workspace_id", "agent_id", "field"),
+        [("", "ag-1", "workspace_id"), ("ws-1", "", "agent_id")],
+    )
+    async def test_upsert_rejects_blank_constructed_scope(
+        self, store: VectorStore, workspace_id: str, agent_id: str, field: str
+    ) -> None:
+        ns = NameSpace.model_construct(
+            workspace_id=workspace_id, agent_id=agent_id, source_id="src-1"
+        )
+        with pytest.raises(ValueError, match=field):
+            await store.upsert(ns, [_make_item()])
+
+    @pytest.mark.asyncio
+    async def test_delete_rejects_blank_constructed_agent(self, store: VectorStore) -> None:
+        ns = NameSpace.model_construct(workspace_id="ws-1", agent_id=" ", source_id="src-1")
+        with pytest.raises(ValueError, match="agent_id"):
+            await store.delete(ns, Filter())
+
+    @pytest.mark.asyncio
+    async def test_search_without_source_accepts_empty_result(self, store: VectorStore) -> None:
+        ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        assert await store.search(ns, _query(), k=10) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("workspace_id", "agent_id", "field"),
+        [("", "ag-1", "workspace_id"), ("ws-1", "", "agent_id")],
+    )
+    async def test_search_rejects_blank_constructed_scope(
+        self, store: VectorStore, workspace_id: str, agent_id: str, field: str
+    ) -> None:
+        ns = NameSpace.model_construct(workspace_id=workspace_id, agent_id=agent_id, source_id=None)
+        with pytest.raises(ValueError, match=field):
+            await store.search(ns, _query(), k=10)
+
+    @pytest.mark.asyncio
+    async def test_upsert_rejects_duck_typed_namespace(self, store: VectorStore) -> None:
+        class DuckNamespace:
+            workspace_id = "ws-1"
+            agent_id = "ag-1"
+            source_id = "  "
+
+        with pytest.raises(ValueError, match="source_id"):
+            await store.upsert(DuckNamespace(), [_make_item()])  # type: ignore[arg-type]
 
     @pytest.mark.asyncio
     async def test_search_respects_k(self, store: VectorStore) -> None:

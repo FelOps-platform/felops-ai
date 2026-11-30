@@ -37,7 +37,8 @@ class VectorStore(Protocol):
     Methods
     -------
     `upsert`
-        Store (or replace) items under the given namespace.
+        Store (or replace) items under the given namespace. Requires nonblank
+        ``workspace_id``, ``agent_id``, and ``source_id``.
     `search`
         Hybrid search scoped to ``ns``, with payload filtering.  When
         ``ns.source_id`` is ``None``, search every source of that agent.
@@ -47,7 +48,11 @@ class VectorStore(Protocol):
         ``0`` when nothing matches, so repeated deletes are idempotent.
         It is best-effort under concurrent writes; stores that cannot count
         synchronously may run a follow-up query, and callers must not use the
-        value for exact accounting.
+        value for exact accounting. Requires nonblank ``workspace_id``,
+        ``agent_id``, and ``source_id``.
+
+    ``search`` requires nonblank ``workspace_id`` and ``agent_id``; its
+    ``source_id`` may be ``None`` to search every source of that agent.
     """
 
     async def upsert(self, ns: NameSpace, items: list[VectorItem]) -> None: ...

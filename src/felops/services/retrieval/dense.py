@@ -17,6 +17,8 @@ from felops.domain.workspace import NameSpace, WorkspaceContext
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
 
+_CITATION_METADATA_FIELDS = ("source_name", "chunk_index", "total_chunks")
+
 
 def _to_chunk(hit: Hit, ns: NameSpace) -> RetrievedChunk | None:
     """Build a citation from a hit, or ``None`` when it cannot be cited.
@@ -25,6 +27,8 @@ def _to_chunk(hit: Hit, ns: NameSpace) -> RetrievedChunk | None:
     ``message.final`` citation need.  Ingestion writes both into the payload;
     the namespace source id is the fallback for stores that omit it.  A hit
     without either is dropped instead of producing an unciteable chunk.
+    Citation metadata is restricted to the allowlisted source name and chunk
+    position fields, with total chunk count included when available.
     """
     payload = hit.payload
     text = payload.get("text")
@@ -36,7 +40,7 @@ def _to_chunk(hit: Hit, ns: NameSpace) -> RetrievedChunk | None:
         return None
 
     metadata = {
-        key: value for key, value in payload.items() if key not in ("text", "source_id")
+        key: value for key, value in payload.items() if key in _CITATION_METADATA_FIELDS
     }
     return RetrievedChunk(
         chunk_id=hit.id,
@@ -55,9 +59,11 @@ class DenseRetriever:
         self.vector_store = vector_store
 
     async def retrieve(self, q: Query, ctx: WorkspaceContext) -> list[RetrievedChunk]:
-        """Return the top ``q.k`` chunks for ``q.text`` as citations.
+        """Return up to ``q.k`` citeable chunks for ``q.text``.
 
-        The query is embedded once per call.  Chunks are ordered by descending
+        The query is embedded once per call. If returned hits are unciteable,
+        search with larger limits until enough citations are found or the store
+        is exhausted or makes no progress. Chunks are ordered by descending
         score; hits that cannot be cited (no text or source id) are skipped.
         """
         vector = await self.embedding_model.embed_query(q.text)
@@ -66,11 +72,29 @@ class DenseRetriever:
             agent_id=q.agent_id,
             source_id=q.source_id,
         )
-        hits = await self.vector_store.search(
-            ns,
-            HybridQuery(text=q.text, vector=vector, filter=q.filter),
-            q.k,
-        )
-        chunks = [chunk for hit in hits if (chunk := _to_chunk(hit, ns)) is not None]
+        query = HybridQuery(text=q.text, vector=vector, filter=q.filter)
+        limit = q.k
+        seen_ids: set[str] = set()
+        chunks: list[RetrievedChunk] = []
+
+        while True:
+            hits = await self.vector_store.search(ns, query, limit)
+            new_ids = 0
+            for hit in hits:
+                if hit.id in seen_ids:
+                    continue
+                seen_ids.add(hit.id)
+                new_ids += 1
+                chunk = _to_chunk(hit, ns)
+                if chunk is not None:
+                    chunks.append(chunk)
+
+            if len(chunks) >= q.k or len(hits) < limit or new_ids == 0:
+                break
+            next_limit = limit * 2
+            if next_limit <= limit:
+                break
+            limit = next_limit
+
         chunks.sort(key=lambda chunk: chunk.score, reverse=True)
         return chunks[: q.k]

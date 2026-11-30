@@ -9,6 +9,7 @@ from langgraph.graph.message import add_messages
 from pydantic import ValidationError
 
 from felops.domain.agent import HandoffReason
+from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import (
     STATE_TYPES,
     AgentConfig,
@@ -238,6 +239,25 @@ class TestApproval:
         assert isinstance(restored, Approval)
         with pytest.raises(TypeError):
             restored.params["nested"][0]["x"] = 2
+
+
+class TestRetrievedChunk:
+    def test_msgpack_serializer_roundtrip(self):
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+        chunk = RetrievedChunk(
+            chunk_id="chunk-42",
+            source_id="source-7",
+            content="Résumé des résultats — 東京のデータ",
+            score=0.73,
+            metadata={"tags": ["résumé", "東京"], "details": {"page": 4, "kind": "paragraph"}},
+        )
+
+        serde = JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)
+        restored = serde.loads_typed(serde.dumps_typed(chunk))
+
+        assert isinstance(restored, RetrievedChunk)
+        assert restored == chunk
 
 
 # TraceEvent

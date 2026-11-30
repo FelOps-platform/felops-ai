@@ -48,7 +48,7 @@ from qdrant_client import AsyncQdrantClient, models
 from qdrant_client.http.exceptions import ApiException, UnexpectedResponse
 
 from felops.domain.retrieval_types import Filter, Hit, HybridQuery, Vector, VectorItem
-from felops.domain.workspace import NameSpace
+from felops.domain.workspace import NameSpace, validate_namespace
 from felops.ports.vector import VectorStoreError
 
 _T = TypeVar("_T")
@@ -67,9 +67,6 @@ async def _remote_call(operation: Awaitable[_T]) -> _T:
 # Namespace fields are written after the caller payload, so a payload key with
 # the same name can never spoof another workspace.
 _NAMESPACE_FIELDS = ("workspace_id", "agent_id", "source_id")
-
-# Reads are agent-scoped; only writes also require the source.
-_READ_NAMESPACE_FIELDS = _NAMESPACE_FIELDS[:2]
 
 # Original `VectorItem.id` is kept here because Qdrant needs a UUID/int id.
 _ITEM_ID_KEY = "_felops_item_id"
@@ -110,38 +107,6 @@ class QdrantConfig:
 def _validate_name(value: str, label: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be a non-empty string")
-
-
-def _validate_namespace(ns: NameSpace, *, require_source: bool) -> None:
-    """Refuse an unscoped operation.
-
-    ``NameSpace`` already validates non-empty fields on construction, but
-    callers can build one with ``model_construct`` or pass a duck-typed object.
-    This check is the last line of defence before a read or delete.
-
-    ``source_id=None`` is valid for a search (agent-wide retrieval) but not for
-    a write, where ``require_source`` is True.
-    """
-    for field in _READ_NAMESPACE_FIELDS:
-        value = getattr(ns, field, None)
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(
-                f"namespace {field} is required; workspace scoping is derived from NameSpace"
-            )
-
-    source_id = getattr(ns, "source_id", None)
-    if source_id is None:
-        if require_source:
-            raise ValueError(
-                "namespace source_id is required for writes; "
-                "workspace scoping is derived from NameSpace"
-            )
-        return
-    if not isinstance(source_id, str) or not source_id.strip():
-        raise ValueError(
-            "namespace source_id must be a non-empty string when provided; "
-            "workspace scoping is derived from NameSpace"
-        )
 
 
 def _dense_values(vector: Vector) -> list[float]:
@@ -269,7 +234,7 @@ class QdrantVectorStore:
     # -- VectorStore -------------------------------------------------------
 
     async def upsert(self, ns: NameSpace, items: list[VectorItem]) -> None:
-        _validate_namespace(ns, require_source=True)
+        validate_namespace(ns, require_source=True)
         if not items:
             return
 
@@ -282,7 +247,7 @@ class QdrantVectorStore:
         ))
 
     async def search(self, ns: NameSpace, q: HybridQuery, k: int) -> list[Hit]:
-        _validate_namespace(ns, require_source=False)
+        validate_namespace(ns, require_source=False)
         if k <= 0:
             return []
         dense = _dense_values(q.vector)
@@ -301,7 +266,7 @@ class QdrantVectorStore:
         return [_to_hit(point) for point in response.points]
 
     async def delete(self, ns: NameSpace, flt: Filter) -> int:
-        _validate_namespace(ns, require_source=True)
+        validate_namespace(ns, require_source=True)
         query_filter = _payload_filter(ns, flt)
         if not await self._has_collection():
             return 0

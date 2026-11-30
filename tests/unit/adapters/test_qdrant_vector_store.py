@@ -186,6 +186,16 @@ class TestUnscopedCallsAreRejected:
         with pytest.raises(ValueError, match="source_id"):
             await store.delete(ns, Filter())
 
+    @pytest.mark.asyncio
+    async def test_upsert_rejects_duck_typed_namespace(self, store: QdrantVectorStore) -> None:
+        class DuckNamespace:
+            workspace_id = "ws-1"
+            agent_id = "ag-1"
+            source_id = " "
+
+        with pytest.raises(ValueError, match="source_id"):
+            await store.upsert(DuckNamespace(), [_item()])  # type: ignore[arg-type]
+
 
 class TestAgentWideSearch:
     """``source_id=None`` reads every source of one agent (§3.2)."""
