@@ -342,15 +342,19 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
                 ),
                 messages=[HumanMessage(content=qa["question"][locale])],
             )
+            request_start = len(llm.requests)
             result = await graph.ainvoke(
                 state,
                 config=make_thread_config(workspace_id, conversation_id),
             )
             _skip_if_rate_limited(llm, provider_name)
 
-            assert llm.requests
+            turn_requests = llm.requests[request_start:]
+            assert turn_requests
             reasoner_request = next(
-                request for request in llm.requests if request.metadata.get("node") == "reasoner"
+                request
+                for request in turn_requests
+                if request.metadata.get("node") == "reasoner"
             )
             system_prompt = reasoner_request.messages[0].content
             assert "You are the customer support sub-agent for this business" in system_prompt

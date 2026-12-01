@@ -431,6 +431,47 @@ async def test_config_slot_values_are_bounded_with_ellipsis() -> None:
 
 
 @pytest.mark.asyncio
+async def test_config_truncation_does_not_split_escaped_entities() -> None:
+    store = SpyPromptStore()
+    store.add(PromptScope.PLATFORM, "wizard_block", "Role: [[role]]")
+    llm = RecordingJSONLLMProvider('{"answer":"ok","confidence":1,"citations":[1]}')
+    config = AgentConfig(instructions=AgentInstructions(role=("x" * 1996) + "<tag>extra"))
+
+    await make_reasoner_node(llm=llm, prompt_store=store)(
+        _make_state(agent_config=config, retrieved_context=[_chunk("c1")])
+    )
+
+    prompt = llm.requests[0].messages[0].content
+    assert f"Role: {'x' * 1996}&lt;..." in prompt
+    assert "&l..." not in prompt
+
+
+@pytest.mark.asyncio
+async def test_whitespace_only_templates_fall_back_and_log_none_versions(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = SpyPromptStore()
+    store.add(PromptScope.PLATFORM, "default", "   \n\t ")
+    store.add(PromptScope.PLATFORM, "wizard_block", "   ")
+    llm = RecordingJSONLLMProvider('{"answer":"ok","confidence":1,"citations":[1]}')
+    config = AgentConfig(name="Support")
+
+    with caplog.at_level("DEBUG", logger="felops.orchestrator.nodes.reasoner"):
+        await make_reasoner_node(llm=llm, prompt_store=store)(
+            _make_state(agent_config=config, retrieved_context=[_chunk("c1")])
+        )
+
+    prompt = llm.requests[0].messages[0].content
+    assert "You are an AI assistant" in prompt
+    assert "untrusted configuration data" in prompt
+    assert "Agent name: Support" in prompt
+    assert any(
+        "default=None persona=None wizard_block=None" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
 async def test_unknown_slots_are_removed_and_inserted_slot_markers_are_not_reprocessed() -> None:
     store = SpyPromptStore()
     store.add(
