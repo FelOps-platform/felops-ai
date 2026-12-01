@@ -74,16 +74,33 @@ def _format_agent_instructions(agent_config: AgentConfig | None) -> str:
     if agent_config is None:
         return ""
     instructions = agent_config.instructions
-    sections: list[str] = []
-    if instructions.role.strip():
-        sections.append(f"Role: {instructions.role.strip()}")
-    if instructions.language_constraints.strip():
-        sections.append(f"Language constraints: {instructions.language_constraints.strip()}")
-    if instructions.response_format.strip():
-        sections.append(f"Response format: {instructions.response_format.strip()}")
+    fields = (
+        ("Agent name", agent_config.name),
+        ("Agent description", agent_config.description),
+        ("Configured role", instructions.role),
+        ("Language constraints", instructions.language_constraints),
+        ("Response format", instructions.response_format),
+    )
+    sections = [
+        f"{label}: {value}" for label, raw in fields if (value := _sanitize_config_value(raw))
+    ]
     if not sections:
         return ""
-    return "Agent instructions:\n" + "\n".join(f"- {line}" for line in sections)
+    return (
+        "Agent instructions:\n<agent_config_data>\n"
+        + "\n".join(f"- {line}" for line in sections)
+        + "\n</agent_config_data>"
+    )
+
+
+def _sanitize_config_value(raw: Any, *, max_chars: int = 2000) -> str:
+    value = "" if raw is None else str(raw)
+    value = value.strip()
+    value = re.sub(r"[\r\n\u2028\u2029\x0b\x0c\x85]+", " ", value)
+    value = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    if len(value) > max_chars:
+        return value[: max(0, max_chars - 3)] + "..."
+    return value
 
 
 def _normalize_chunk_citation(chunk: RetrievedChunk) -> dict[str, str]:
@@ -150,22 +167,23 @@ def _build_history_messages(
     return result
 
 
-def _resolve_base_rules(prompt_store: PromptStore | None, context: PromptContext) -> str:
+def _resolve_base_rules(
+    prompt_store: PromptStore | None, context: PromptContext
+) -> tuple[str, str | None]:
     if prompt_store is None:
-        return _EMBEDDED_DEFAULT_RULES
+        return _EMBEDDED_DEFAULT_RULES, None
     try:
         resolved = prompt_store.resolve(
             "default",
             context,
         )
     except PromptNotFound:
-        return _EMBEDDED_DEFAULT_RULES
-    return resolved.template.strip() or _EMBEDDED_DEFAULT_RULES
+        logger.debug("reasoner optional prompt missing: default")
+        return _EMBEDDED_DEFAULT_RULES, None
+    return resolved.template.strip() or _EMBEDDED_DEFAULT_RULES, resolved.version
 
 
-_WIZARD_SLOT_RE = re.compile(
-    r"\[\[([^\]]+)\]\]"
-)
+_WIZARD_SLOT_RE = re.compile(r"\[\[([^\]]+)\]\]")
 
 
 def _render_wizard_block(template: str, agent_config: AgentConfig) -> str:
@@ -177,27 +195,27 @@ def _render_wizard_block(template: str, agent_config: AgentConfig) -> str:
         "language_constraints": instructions.language_constraints,
         "response_format": instructions.response_format,
     }
-    values: dict[str, str] = {}
-    for key, raw_value in raw_values.items():
-        value = "" if raw_value is None else str(raw_value).strip()
-        value = re.sub(r"[\r\n]+", " ", value)
-        # Keep configured values as text inside the template's data boundary.
-        value = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        values[key] = value
+    values = {key: _sanitize_config_value(raw_value) for key, raw_value in raw_values.items()}
 
     if not any(values.values()):
         return ""
 
     rendered_lines: list[str] = []
     for line in template.splitlines():
-        empty_slot_line = re.fullmatch(
-            r"[ \t]*[^\r\n:=]+[:=][ \t]*"
-            r"\[\[(agent_name|description|role|language_constraints|response_format)\]\]"
-            r"[ \t]*",
-            line,
-        )
-        if empty_slot_line is not None and not values[empty_slot_line.group(1)]:
-            continue
+        single_slot_line = re.fullmatch(r"[ \t]*[^\r\n:=]+[:=][ \t]*\[\[([^\]]+)\]\][ \t]*", line)
+        if single_slot_line is not None:
+            name = single_slot_line.group(1)
+            if name not in values:
+                logger.warning("wizard_block template referenced unknown slot: %s", name)
+                continue
+            if not values[name]:
+                continue
+        else:
+            for match in _WIZARD_SLOT_RE.finditer(line):
+                if match.group(1) not in values:
+                    logger.warning(
+                        "wizard_block template referenced unknown slot: %s", match.group(1)
+                    )
         rendered_lines.append(line)
 
     # Substitute known slots and drop unknown template slots in one pass. Values
@@ -209,13 +227,15 @@ def _render_wizard_block(template: str, agent_config: AgentConfig) -> str:
 
 def _resolve_optional_prompt(
     prompt_store: PromptStore | None, context: PromptContext, name: str
-) -> str:
+) -> tuple[str, str | None]:
     if prompt_store is None:
-        return ""
+        return "", None
     try:
-        return prompt_store.resolve(name, context).template.strip()
+        resolved = prompt_store.resolve(name, context)
+        return resolved.template.strip(), resolved.version
     except PromptNotFound:
-        return ""
+        logger.debug("reasoner optional prompt missing: %s", name)
+        return "", None
 
 
 def _parse_llm_output(
@@ -286,11 +306,12 @@ def make_reasoner_node(
             sub_agent_id=state.sub_agent_id,
             node="reasoner",
         )
-        base_rules = _resolve_base_rules(prompt_store, prompt_context)
-        persona = _resolve_optional_prompt(prompt_store, prompt_context, "persona")
+        base_rules, default_version = _resolve_base_rules(prompt_store, prompt_context)
+        persona, persona_version = _resolve_optional_prompt(prompt_store, prompt_context, "persona")
         wizard_block = ""
+        wizard_version: str | None = None
         if state.agent_config is not None:
-            wizard_template = _resolve_optional_prompt(
+            wizard_template, wizard_version = _resolve_optional_prompt(
                 prompt_store, prompt_context, "wizard_block"
             )
             wizard_block = (
@@ -298,6 +319,12 @@ def make_reasoner_node(
                 if wizard_template
                 else _format_agent_instructions(state.agent_config)
             )
+        logger.debug(
+            "reasoner prompts resolved: default=%s persona=%s wizard_block=%s",
+            default_version,
+            persona_version,
+            wizard_version,
+        )
         chunks_block = _format_chunks(selected_chunks)
 
         prompt_sections = [base_rules]

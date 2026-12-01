@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -112,6 +113,17 @@ def test_shipped_platform_templates_resolve(name: str) -> None:
     pv = FilePromptStore(REPO_PROMPTS).resolve(name, _ctx())
     assert pv.scope is PromptScope.PLATFORM
     assert pv.template.strip()
+
+
+def test_shipped_wizard_block_uses_exact_supported_slot_set() -> None:
+    template = (REPO_PROMPTS / "platform" / "wizard_block.md").read_text(encoding="utf-8")
+    assert set(re.findall(r"\[\[([^\]]+)\]\]", template)) == {
+        "agent_name",
+        "description",
+        "role",
+        "language_constraints",
+        "response_format",
+    }
 
 
 def test_shipped_customer_support_persona_resolves() -> None:

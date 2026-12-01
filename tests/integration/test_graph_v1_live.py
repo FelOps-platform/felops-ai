@@ -349,7 +349,10 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
             _skip_if_rate_limited(llm, provider_name)
 
             assert llm.requests
-            system_prompt = llm.requests[-1].messages[0].content
+            reasoner_request = next(
+                request for request in llm.requests if request.metadata.get("node") == "reasoner"
+            )
+            system_prompt = reasoner_request.messages[0].content
             assert "You are the customer support sub-agent for this business" in system_prompt
             rendered_fields = (
                 "Agent name: Mina Shipping Support",
@@ -363,8 +366,7 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
             field_positions = [system_prompt.index(field) for field in rendered_fields]
             assert field_positions == sorted(field_positions)
             assert (
-                system_prompt.index("You are the customer support sub-agent")
-                < field_positions[0]
+                system_prompt.index("You are the customer support sub-agent") < field_positions[0]
             )
             assert field_positions[-1] < system_prompt.index("Answer the customer")
             assert system_prompt.index("Answer the customer") < system_prompt.index("[1] chunk_id=")
@@ -384,9 +386,7 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
             if locale == "ar":
                 assert arabic_characters.search(answer)
 
-            context_citations = {
-                (chunk.source_id, chunk.chunk_id) for chunk in retrieved_context
-            }
+            context_citations = {(chunk.source_id, chunk.chunk_id) for chunk in retrieved_context}
             citations = final_event.data["citations"]
             assert citations
             assert all(
