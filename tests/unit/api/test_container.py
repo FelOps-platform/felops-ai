@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.state import CompiledStateGraph
 
@@ -16,6 +17,8 @@ from felops.api.deps import get_embedding_model, get_graph, get_vector_store
 from felops.api.main import app
 from felops.app.container import Container, init_container
 from felops.app.settings import IngestionFetchSettings, IngestionSettings, Settings
+from felops.orchestrator.graph import make_thread_config
+from felops.ports.prompts import PromptContext, PromptScope
 from felops.services.ingestion import IngestionPipeline
 from felops.services.retrieval.dense import DenseRetriever
 
@@ -83,6 +86,54 @@ def test_init_container_without_api_key_keeps_llm_none_and_wires_file_prompts(
     assert captured["llm"] is None
     assert isinstance(captured["prompt_store"], FilePromptStore)
     assert isinstance(container.graph, CompiledStateGraph)
+
+
+def test_init_container_file_prompt_store_resolves_shipped_persona_and_wizard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompts_root = Path(__file__).resolve().parents[3] / "prompts"
+    monkeypatch.setenv("PROMPTS__ROOT", str(prompts_root))
+    settings = _unconfigured_settings(monkeypatch)
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=settings)
+
+    store = captured["prompt_store"]
+    assert isinstance(store, FilePromptStore)
+    assert settings.resolve_prompts_root() == prompts_root.resolve()
+    context = PromptContext(
+        workspace_id="ws-test", agent_id="agent-test", sub_agent_id="customer_support"
+    )
+    persona = store.resolve("persona", context)
+    wizard = store.resolve("wizard_block", context)
+    assert persona.scope is PromptScope.PLATFORM_SUB_AGENT
+    assert "customer support sub-agent" in persona.template.lower()
+    assert wizard.scope is PromptScope.PLATFORM
+    assert "[[agent_name]]" in wizard.template
+    assert isinstance(container.graph, CompiledStateGraph)
+
+
+@pytest.mark.asyncio
+async def test_init_container_missing_prompt_root_keeps_graph_operational(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("PROMPTS__ROOT", str(tmp_path / "missing-prompts"))
+    settings = _unconfigured_settings(monkeypatch)
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=settings)
+
+    assert captured["prompt_store"] is None
+    assert isinstance(container.graph, CompiledStateGraph)
+    result = await container.graph.ainvoke(
+        {
+            "workspace_id": "ws-fallback",
+            "agent_id": "agent-fallback",
+            "messages": [HumanMessage(content="Hello")],
+        },
+        config=make_thread_config("ws-fallback", "missing-prompts-thread"),
+    )
+    assert result["messages"][-1].content == "Hello! How can I help you today?"
 
 
 def test_init_container_auto_wires_litellm_and_file_prompts(

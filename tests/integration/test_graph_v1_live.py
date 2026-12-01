@@ -22,7 +22,7 @@ from felops.adapters.vector import QdrantConfig, QdrantVectorStore
 from felops.app.settings import Settings
 from felops.domain.ingestion import ChunkingConfig, IngestionSource, IngestionStatus, SourceType
 from felops.domain.retrieval_types import Query, RetrievedChunk
-from felops.domain.state import AgentState
+from felops.domain.state import AgentConfig, AgentInstructions, AgentState
 from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.graph import build_graph, make_thread_config
 from felops.ports.llm import LLMError, LLMRequest, ProviderCaps
@@ -109,8 +109,10 @@ class _ObservedLLM:
         self._provider = provider
         self.capabilities = provider.capabilities
         self.rate_limit_error: LLMError | None = None
+        self.requests: list[LLMRequest] = []
 
     async def complete(self, request: LLMRequest) -> Any:
+        self.requests.append(request)
         try:
             return await self._provider.complete(request)
         except LLMError as exc:
@@ -328,6 +330,16 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
                 workspace_id=workspace_id,
                 agent_id=agent_id,
                 conversation_id=conversation_id,
+                sub_agent_id="customer_support",
+                agent_config=AgentConfig(
+                    name="Mina Shipping Support",
+                    description="Helps customers understand delivery options and costs.",
+                    instructions=AgentInstructions(
+                        role="Answer shipping questions from verified business knowledge.",
+                        language_constraints="Reply in English or Arabic to match the customer.",
+                        response_format="Give a concise answer with a clear citation.",
+                    ),
+                ),
                 messages=[HumanMessage(content=qa["question"][locale])],
             )
             result = await graph.ainvoke(
@@ -335,6 +347,27 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
                 config=make_thread_config(workspace_id, conversation_id),
             )
             _skip_if_rate_limited(llm, provider_name)
+
+            assert llm.requests
+            system_prompt = llm.requests[-1].messages[0].content
+            assert "You are the customer support sub-agent for this business" in system_prompt
+            rendered_fields = (
+                "Agent name: Mina Shipping Support",
+                "Agent description: Helps customers understand delivery options and costs.",
+                "Configured role: Answer shipping questions from verified business knowledge.",
+                "Language constraints: Reply in English or Arabic to match the customer.",
+                "Response format: Give a concise answer with a clear citation.",
+            )
+            assert "<agent_config_data>" in system_prompt
+            assert "</agent_config_data>" in system_prompt
+            field_positions = [system_prompt.index(field) for field in rendered_fields]
+            assert field_positions == sorted(field_positions)
+            assert (
+                system_prompt.index("You are the customer support sub-agent")
+                < field_positions[0]
+            )
+            assert field_positions[-1] < system_prompt.index("Answer the customer")
+            assert system_prompt.index("Answer the customer") < system_prompt.index("[1] chunk_id=")
 
             retrieved_context = result["retrieved_context"]
             assert retrieved_context

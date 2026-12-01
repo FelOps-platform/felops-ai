@@ -13,6 +13,7 @@ from felops.domain.agent import HandoffReason
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentConfig, AgentInstructions, AgentState
 from felops.orchestrator.graph import build_graph, make_thread_config
+from felops.ports.llm import LLMRequest
 from tests.fakes.llm import StubLLMProvider
 from tests.fakes.retriever import FakeRetriever
 
@@ -21,6 +22,14 @@ ROOT = Path(__file__).resolve().parents[3]
 
 class JsonAnswerLLM(StubLLMProvider):
     """Test provider returning a structured answer citing the first chunk."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[LLMRequest] = []
+
+    async def complete(self, req: LLMRequest):
+        self.requests.append(req)
+        return await super().complete(req)
 
     @staticmethod
     def _reply(req):
@@ -66,16 +75,40 @@ async def test_grounded_question_emits_retrieval_and_final_events(text, source_t
         workspace_id="ws-e2e",
         agent_id="agent-e2e",
     )
+    llm = JsonAnswerLLM()
     graph = build_graph(
-        llm=JsonAnswerLLM(),
+        llm=llm,
         prompt_store=FilePromptStore(ROOT / "prompts"),
         retriever=retriever,
     )
     state, config = _state(text, thread="grounded")
     state.agent_config = AgentConfig(
-        name="Test", instructions=AgentInstructions(role="Be concise.")
+        name="Mina Support",
+        description="Helps customers with delivery questions.",
+        instructions=AgentInstructions(
+            role="Answer delivery questions using verified policy.",
+            language_constraints="Match the customer's language in English or Arabic.",
+            response_format="Use one concise sentence.",
+        ),
     )
     result = await graph.ainvoke(state, config=config)
+    assert len(llm.requests) == 1
+    system_prompt = llm.requests[0].messages[0].content
+    assert "You are the customer support sub-agent for this business" in system_prompt
+    config_values = (
+        "Agent name: Mina Support",
+        "Agent description: Helps customers with delivery questions.",
+        "Configured role: Answer delivery questions using verified policy.",
+        "Language constraints: Match the customer's language in English or Arabic.",
+        "Response format: Use one concise sentence.",
+    )
+    assert "<agent_config_data>" in system_prompt
+    assert "</agent_config_data>" in system_prompt
+    positions = [system_prompt.index(value) for value in config_values]
+    assert positions == sorted(positions)
+    assert system_prompt.index("You are the customer support sub-agent") < positions[0]
+    assert positions[-1] < system_prompt.index("Answer the customer")
+    assert system_prompt.index("Answer the customer") < system_prompt.index("[1] chunk_id=")
     query, context = retriever.calls[0]
     assert query.agent_id == state.agent_id
     assert context.workspace_id == state.workspace_id
