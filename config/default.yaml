@@ -8,3 +8,14 @@ embedding:
 vector:
   collection_name: felops_knowledge
   timeout: 60
+
+llm:
+  provider: groq
+  timeout: 30.0
+  tools: true
+  json_mode: true
+  max_ctx: 131072
+
+prompts:
+  source: file
+  root: prompts

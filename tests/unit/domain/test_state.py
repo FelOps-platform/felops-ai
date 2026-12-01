@@ -138,6 +138,7 @@ class TestToolCall:
 
     def test_state_types_allowlist(self):
         assert ToolCall in STATE_TYPES
+        assert RetrievedChunk in STATE_TYPES
         assert len(STATE_TYPES) == 11
         assert all(t.__name__ != "SideEffectClass" for t in STATE_TYPES)
 
@@ -242,7 +243,8 @@ class TestApproval:
 
 
 class TestRetrievedChunk:
-    def test_msgpack_serializer_roundtrip(self):
+    def test_strict_msgpack_serializer_roundtrip(self, monkeypatch):
+        import langgraph.checkpoint.serde._msgpack as _msgpack
         from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
         chunk = RetrievedChunk(
@@ -253,6 +255,9 @@ class TestRetrievedChunk:
             metadata={"tags": ["résumé", "東京"], "details": {"page": 4, "kind": "paragraph"}},
         )
 
+        monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
+        monkeypatch.setattr(_msgpack, "STRICT_MSGPACK_ENABLED", True)
+        assert RetrievedChunk in STATE_TYPES
         serde = JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)
         restored = serde.loads_typed(serde.dumps_typed(chunk))
 
@@ -358,6 +363,132 @@ class TestAgentState:
     def test_confidence_default(self):
         state = AgentState(workspace_id="ws-1", agent_id="ag-1")
         assert state.confidence == 0.0
+
+    def test_p1_channel_defaults(self):
+        state = AgentState(workspace_id="ws-1", agent_id="ag-1")
+        assert state.route is None
+        assert state.conversation_mode == "active"
+        assert state.guardrails_blocked is False
+        assert state.draft_answer is None
+        assert state.citations == []
+
+    def test_p1_channels_accept_values(self):
+        state = AgentState(
+            workspace_id="ws-1",
+            agent_id="ag-1",
+            route="question",
+            conversation_mode="assistance_requested",
+            guardrails_blocked=True,
+            draft_answer="Grounded answer",
+            citations=[{"source_id": "src-1", "source_name": "FAQ", "chunk_id": "c-1"}],
+        )
+        assert state.route == "question"
+        assert state.conversation_mode == "assistance_requested"
+        assert state.guardrails_blocked is True
+        assert state.draft_answer == "Grounded answer"
+        assert state.citations == [
+            {"source_id": "src-1", "source_name": "FAQ", "chunk_id": "c-1"}
+        ]
+
+    @pytest.mark.parametrize(
+        "route", ["question", "task", "greeting", "human_control", None]
+    )
+    def test_valid_routes_accepted(self, route):
+        state = AgentState(workspace_id="ws-1", agent_id="ag-1", route=route)
+        assert state.route == route
+
+    def test_invalid_route_rejected(self):
+        with pytest.raises(ValidationError):
+            AgentState(workspace_id="ws-1", agent_id="ag-1", route="chit_chat")  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "mode", ["active", "assistance_requested", "human_control", "closed"]
+    )
+    def test_valid_conversation_modes_accepted(self, mode):
+        state = AgentState(workspace_id="ws-1", agent_id="ag-1", conversation_mode=mode)
+        assert state.conversation_mode == mode
+
+    def test_invalid_conversation_mode_rejected(self):
+        with pytest.raises(ValidationError):
+            AgentState(
+                workspace_id="ws-1",
+                agent_id="ag-1",
+                conversation_mode="ai",  # type: ignore[arg-type]
+            )
+
+    @pytest.mark.parametrize("confidence", [0.0, 0.5, 1.0])
+    def test_confidence_within_bounds_accepted(self, confidence):
+        state = AgentState(workspace_id="ws-1", agent_id="ag-1", confidence=confidence)
+        assert state.confidence == confidence
+
+    @pytest.mark.parametrize("confidence", [-0.01, 1.01, 2.0])
+    def test_confidence_out_of_bounds_rejected(self, confidence):
+        with pytest.raises(ValidationError):
+            AgentState(workspace_id="ws-1", agent_id="ag-1", confidence=confidence)
+
+    def test_p1_fields_strict_msgpack_roundtrip(self, monkeypatch):
+        import langgraph.checkpoint.serde._msgpack as _msgpack
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+        state = AgentState(
+            workspace_id="ws-1",
+            agent_id="ag-1",
+            conversation_id="conv-1",
+            messages=[HumanMessage(content="Where is my order?", id="msg-1")],
+            retrieved_context=[
+                RetrievedChunk(
+                    chunk_id="c-1",
+                    source_id="src-1",
+                    content="Orders ship in 2 days.",
+                    score=0.9,
+                    metadata={"source_name": "Shipping FAQ", "chunk_index": 0},
+                )
+            ],
+            route="question",
+            conversation_mode="active",
+            guardrails_blocked=False,
+            draft_answer="Orders ship in 2 days.",
+            citations=[
+                {"source_id": "src-1", "source_name": "Shipping FAQ", "chunk_id": "c-1"}
+            ],
+            confidence=0.87,
+            handoff=HandoffReason.LOW_CONFIDENCE,
+        )
+
+        monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
+        monkeypatch.setattr(_msgpack, "STRICT_MSGPACK_ENABLED", True)
+        serde = JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)
+
+        # Checkpoints persist channel values, not the AgentState object itself,
+        # so round-trip the fields as LangGraph would see them.
+        payload = {
+            "messages": state.messages,
+            "retrieved_context": state.retrieved_context,
+            "route": state.route,
+            "conversation_mode": state.conversation_mode,
+            "guardrails_blocked": state.guardrails_blocked,
+            "draft_answer": state.draft_answer,
+            "citations": state.citations,
+            "confidence": state.confidence,
+            "handoff": state.handoff,
+        }
+        restored = serde.loads_typed(serde.dumps_typed(payload))
+
+        assert restored["route"] == "question"
+        assert restored["conversation_mode"] == "active"
+        assert restored["guardrails_blocked"] is False
+        assert restored["draft_answer"] == "Orders ship in 2 days."
+        assert restored["citations"] == [
+            {"source_id": "src-1", "source_name": "Shipping FAQ", "chunk_id": "c-1"}
+        ]
+        assert restored["confidence"] == 0.87
+        assert restored["handoff"] == HandoffReason.LOW_CONFIDENCE
+        assert isinstance(restored["retrieved_context"][0], RetrievedChunk)
+        assert restored["retrieved_context"][0].metadata == {
+            "source_name": "Shipping FAQ",
+            "chunk_index": 0,
+        }
+        assert restored["messages"][0].content == "Where is my order?"
 
     def test_messages_accepts_base_messages(self):
         state = AgentState(workspace_id="ws-1", agent_id="ag-1")

@@ -226,18 +226,33 @@ class AgentState(BaseModel):
     # Retrieval (Retriever)
     retrieved_context: list[RetrievedChunk] = Field(default_factory=list)
 
+    # Graph v1 routing and response channels (P1)
+    # route is the router classification consumed by the graph edge.
+    route: Literal["question", "task", "greeting", "human_control"] | None = None
+    # conversation_mode can be set at ingress to suppress AI replies; the
+    # human_control route takes precedence over content-based routing.
+    conversation_mode: Literal[
+        "active", "assistance_requested", "human_control", "closed"
+    ] = "active"
+    # guardrails_blocked is the input-guardrails stub output.
+    guardrails_blocked: bool = False
+    # draft_answer is the reasoner draft before the responder finalizes it.
+    draft_answer: str | None = None
+    # citations are JSON-safe citation records passed to the final event.
+    citations: list[dict[str, Any]] = Field(default_factory=list)
+
     # Tool execution (Executor)
     tool_calls: list[ToolCall] = Field(default_factory=list)
     pending_approvals: list[Approval] = Field(default_factory=list)
 
     # Execution trace  operator.add appends TraceEvent items
-    # Note (DEFER to P4): execution_trace grows unboundedly across conversation turns.
+    # TODO(P4): execution_trace grows unboundedly across conversation turns.
     # Bounding/compaction strategy (windowing, summarization, or offloading to storage)
     # is deferred to P4 (observability & trace compaction).
     execution_trace: Annotated[list[TraceEvent], operator.add] = Field(default_factory=list)
 
     # Confidence & handoff
-    confidence: float = 0.0
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     handoff: HandoffReason | None = None
 
 

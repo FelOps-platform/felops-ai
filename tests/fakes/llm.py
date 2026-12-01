@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 
 from felops.ports.llm import (
@@ -26,6 +27,10 @@ class StubLLMProvider:
     @staticmethod
     def _reply(req: LLMRequest) -> str:
         last_user = next((m.content for m in reversed(req.messages) if m.role == "user"), "")
+        if req.json_mode:
+            return json.dumps(
+                {"answer": f"stub: {last_user}", "confidence": 0.9, "citations": [1]}
+            )
         return f"stub: {last_user}"
 
     async def complete(self, req: LLMRequest) -> LLMResponse:
