@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
@@ -178,10 +179,19 @@ def _parse_llm_output(
     if not stripped:
         return None, 0.0, []
 
+    fenced = re.fullmatch(
+        r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```",
+        stripped,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if fenced is not None:
+        stripped = fenced.group(1).strip()
+
     try:
         parsed = json.loads(stripped)
     except json.JSONDecodeError:
-        return stripped, top_chunk_score, _dedupe_chunk_citations(chunks)
+        logger.warning("reasoner failed to parse JSON output")
+        return None, 0.0, []
 
     if not isinstance(parsed, dict):
         return None, 0.0, []
@@ -266,12 +276,29 @@ def make_reasoner_node(
                 "handoff": HandoffReason.LOW_CONFIDENCE,
             }
 
+        if response.finish_reason != "stop":
+            logger.warning("LLM response finish_reason=%s", response.finish_reason)
+            return {
+                "draft_answer": None,
+                "citations": [],
+                "confidence": 0.0,
+                "handoff": HandoffReason.LOW_CONFIDENCE,
+            }
+
         top_chunk_score = _clamp_unit(max((c.score for c in selected_chunks), default=0.0))
         draft_answer, confidence, citations = _parse_llm_output(
             response.text,
             selected_chunks,
             top_chunk_score,
         )
+
+        if not citations:
+            return {
+                "draft_answer": None,
+                "citations": [],
+                "confidence": 0.0,
+                "handoff": HandoffReason.LOW_CONFIDENCE,
+            }
 
         if draft_answer is None or not draft_answer.strip() or confidence < confidence_threshold:
             return {

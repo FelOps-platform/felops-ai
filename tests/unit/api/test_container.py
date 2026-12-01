@@ -1,5 +1,7 @@
 """Unit tests for app/container.py and api/deps.py dependencies."""
 
+from pathlib import Path
+
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
@@ -8,6 +10,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 import felops.app.container as container_module
 from felops.adapters.embedding import TeiEmbeddingModel
+from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
 from felops.api.deps import get_embedding_model, get_graph, get_vector_store
 from felops.api.main import app
@@ -15,6 +18,24 @@ from felops.app.container import Container, init_container
 from felops.app.settings import IngestionFetchSettings, IngestionSettings, Settings
 from felops.services.ingestion import IngestionPipeline
 from felops.services.retrieval.dense import DenseRetriever
+
+
+@pytest.fixture(autouse=True)
+def _isolate_developer_dotenv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in (
+        "FELOPS_CONFIG_PATH",
+        "API_KEY",
+        "LLM_PROVIDER",
+        "LLM_MODEL",
+        "LLM__PROVIDER",
+        "LLM__MODEL",
+        "PROMPTS__SOURCE",
+        "PROMPTS__ROOT",
+    ):
+        monkeypatch.delenv(key, raising=False)
 
 
 def _capture_graph_build(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
@@ -29,10 +50,17 @@ def _capture_graph_build(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
     return captured
 
 
+def _unconfigured_settings(monkeypatch: pytest.MonkeyPatch) -> Settings:
+    monkeypatch.delenv("API_KEY", raising=False)
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    return Settings(_env_file=None)
+
+
 def test_init_container(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("EMBEDDING_URL", raising=False)
     monkeypatch.delenv("QDRANT_URL", raising=False)
-    settings = Settings(_env_file=None)
+    settings = _unconfigured_settings(monkeypatch)
     container = init_container(settings=settings)
     assert isinstance(container, Container)
     assert container.settings is settings
@@ -42,6 +70,44 @@ def test_init_container(monkeypatch: pytest.MonkeyPatch):
     assert container.embedding is None
     assert container.vector_store is None
     assert container.ingestion is None
+
+
+def test_init_container_without_api_key_keeps_llm_none_and_wires_file_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _unconfigured_settings(monkeypatch)
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=settings)
+
+    assert captured["llm"] is None
+    assert isinstance(captured["prompt_store"], FilePromptStore)
+    assert isinstance(container.graph, CompiledStateGraph)
+
+
+def test_init_container_auto_wires_litellm_and_file_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("API_KEY", "test-api-key")
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("LLM_MODEL", "gpt-4o-mini")
+    settings = Settings(_env_file=None)
+    captured = _capture_graph_build(monkeypatch)
+
+    init_container(settings=settings)
+
+    from felops.adapters.llm.litellm import LiteLLMProvider
+
+    llm = captured["llm"]
+    assert isinstance(llm, LiteLLMProvider)
+    assert llm.provider == "openai"
+    assert llm.capabilities.json_mode is True
+    assert llm.capabilities.tools is True
+    assert llm.capabilities.max_ctx == 131_072
+    assert llm._default_model == "gpt-4o-mini"
+    assert llm._api_key == "test-api-key"
+    assert llm._timeout == 30.0
+    assert isinstance(captured["prompt_store"], FilePromptStore)
 
 
 def test_init_container_auto_wires_dense_retriever_from_resolved_adapters(
@@ -97,6 +163,8 @@ def test_init_container_explicit_adapters_override_auto_retriever_and_reach_grap
     explicit_retriever = object()
     llm = object()
     prompt_store = object()
+    monkeypatch.setenv("API_KEY", "test-api-key")
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
     captured = _capture_graph_build(monkeypatch)
 
     init_container(
@@ -131,7 +199,7 @@ def test_init_container_leaves_ingestion_unconfigured_without_both_urls(
     else:
         monkeypatch.setenv("QDRANT_URL", qdrant_url)
 
-    assert init_container(settings=Settings(_env_file=None)).ingestion is None
+    assert init_container(settings=_unconfigured_settings(monkeypatch)).ingestion is None
 
 
 def test_init_container_wires_ingestion_with_configured_fetch_settings(
@@ -168,7 +236,7 @@ def test_init_container_wires_ingestion_with_configured_fetch_settings(
 
 def test_init_container_wires_tei_when_embedding_url_set(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("EMBEDDING_URL", "http://tei:80")
-    container = init_container()
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
     assert isinstance(container.embedding, TeiEmbeddingModel)
     assert container.embedding.model_id == "BAAI/bge-m3"
     assert container.embedding.dim == 1024
@@ -176,12 +244,14 @@ def test_init_container_wires_tei_when_embedding_url_set(monkeypatch: pytest.Mon
 
 def test_init_container_wires_qdrant_when_qdrant_url_set(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("QDRANT_URL", "http://qdrant:6333")
-    container = init_container()
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
     assert isinstance(container.vector_store, QdrantVectorStore)
 
 
-def test_get_graph_dependency(monkeypatch: pytest.MonkeyPatch):
+def test_get_graph_dependency(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.delenv("EMBEDDING_URL", raising=False)
+    monkeypatch.delenv("API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
     with TestClient(app):
         req = Request({"type": "http", "app": app})
         g = get_graph(req)
@@ -205,10 +275,12 @@ def test_get_vector_store_dependency(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_lifespan_shutdown_closes_embedding_and_vector_store(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
     monkeypatch.setenv("EMBEDDING_URL", "http://tei:80")
     monkeypatch.setenv("QDRANT_URL", "http://qdrant:6333")
+    monkeypatch.delenv("API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
 
     closed: list[str] = []
     orig_emb_close = TeiEmbeddingModel.close

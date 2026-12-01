@@ -10,6 +10,7 @@ from langgraph.graph.state import CompiledStateGraph
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.ingestion.chunker import FixedSizeChunker
 from felops.adapters.ingestion.fetcher import HttpTextFetcher
+from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
 from felops.app.settings import Settings
 from felops.orchestrator.graph import build_graph
@@ -50,6 +51,27 @@ def init_container(
     """
     resolved_settings = settings if settings is not None else Settings()
 
+    resolved_prompt_store = prompt_store
+    if (
+        resolved_prompt_store is None
+        and resolved_settings.prompts.source == "file"
+        and resolved_settings.resolve_prompts_root().is_dir()
+    ):
+        resolved_prompt_store = FilePromptStore(resolved_settings.resolve_prompts_root())
+
+    resolved_llm = llm
+    if resolved_llm is None:
+        try:
+            llm_config = resolved_settings.to_litellm_config()
+        except ValueError:
+            llm_config = None
+        if llm_config is not None:
+            # Keep LiteLLM and its vendor dependencies off the API import path
+            # when no usable API key/provider configuration is available.
+            from felops.adapters.llm.litellm import LiteLLMProvider
+
+            resolved_llm = LiteLLMProvider(**llm_config)
+
     resolved_embedding = embedding
     if resolved_embedding is None and resolved_settings.embedding_url is not None:
         resolved_embedding = TeiEmbeddingModel(resolved_settings.to_tei_config())
@@ -68,8 +90,8 @@ def init_container(
 
     graph = build_graph(
         checkpointer=checkpointer,
-        llm=llm,
-        prompt_store=prompt_store,
+        llm=resolved_llm,
+        prompt_store=resolved_prompt_store,
         retriever=resolved_retriever,
     )
     if graph.checkpointer is None:

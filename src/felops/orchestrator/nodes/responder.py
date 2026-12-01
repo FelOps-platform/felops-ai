@@ -67,12 +67,12 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     "task_fallback": {
         "en": (
-            "I can't perform that action automatically yet, "
-            "but a human team member can help you complete it."
+            "I can't perform that action automatically yet. "
+            "Please contact support if you need help completing it."
         ),
         "ar": (
-            "لا يمكنني تنفيذ هذا الإجراء تلقائيًا في الوقت الحالي، "
-            "ولكن يمكن لأحد أعضاء فريق الدعم البشري مساعدتك في إتمامه."
+            "لا يمكنني تنفيذ هذا الإجراء تلقائيًا في الوقت الحالي. "
+            "يُرجى التواصل مع الدعم إذا كنت بحاجة إلى مساعدة."
         ),
     },
     "clarification": {

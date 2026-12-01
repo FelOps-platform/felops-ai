@@ -32,10 +32,12 @@ class RecordingJSONLLMProvider:
         response_text: str,
         *,
         json_mode: bool = True,
+        finish_reason: str = "stop",
         error: Exception | None = None,
     ) -> None:
         self.capabilities = ProviderCaps(tools=False, json_mode=json_mode, max_ctx=8192)
         self.response_text = response_text
+        self.finish_reason = finish_reason
         self.error = error
         self.requests: list[LLMRequest] = []
 
@@ -43,7 +45,11 @@ class RecordingJSONLLMProvider:
         self.requests.append(req)
         if self.error is not None:
             raise self.error
-        return LLMResponse(text=self.response_text, model="fake-json")
+        return LLMResponse(
+            text=self.response_text,
+            model="fake-json",
+            finish_reason=self.finish_reason,
+        )
 
     async def stream(self, req: LLMRequest) -> AsyncIterator[LLMChunk]:
         yield LLMChunk(delta=self.response_text, finish_reason="stop")
@@ -258,7 +264,7 @@ async def test_json_missing_or_invalid_confidence_falls_back_to_top_chunk_score(
 
 
 @pytest.mark.asyncio
-async def test_plain_text_stub_llm_uses_top_chunk_score_and_selected_citations() -> None:
+async def test_plain_text_stub_llm_is_rejected_to_low_confidence() -> None:
     llm = StubLLMProvider(capabilities=ProviderCaps(tools=False, json_mode=False, max_ctx=4096))
     node = make_reasoner_node(llm=llm, confidence_threshold=0.55)
     state = _make_state(
@@ -270,18 +276,19 @@ async def test_plain_text_stub_llm_uses_top_chunk_score_and_selected_citations()
 
     result = await node(state)
 
-    assert result["draft_answer"] == "stub: How long does shipping take?"
-    assert result["confidence"] == pytest.approx(0.81)
-    assert result["handoff"] is None
-    assert result["citations"] == [
-        {"chunk_id": "c1", "source_id": "src-1", "source_name": "Guide.md"},
-        {"chunk_id": "c2", "source_id": "src-2", "source_name": "FAQ.md"},
-    ]
+    assert result == {
+        "draft_answer": None,
+        "citations": [],
+        "confidence": 0.0,
+        "handoff": HandoffReason.LOW_CONFIDENCE,
+    }
 
 
 @pytest.mark.asyncio
-async def test_low_retrieval_score_in_plain_text_mode_triggers_low_confidence() -> None:
-    llm = StubLLMProvider()
+async def test_low_retrieval_score_fallback_in_json_mode_triggers_low_confidence() -> None:
+    llm = RecordingJSONLLMProvider(
+        json.dumps({"answer": "Maybe 5 days.", "citations": [1]})
+    )
     node = make_reasoner_node(llm=llm, confidence_threshold=0.55)
     state = _make_state(retrieved_context=[_chunk("c1", score=0.35)])
 
@@ -293,6 +300,105 @@ async def test_low_retrieval_score_in_plain_text_mode_triggers_low_confidence() 
         "confidence": pytest.approx(0.35),
         "handoff": HandoffReason.LOW_CONFIDENCE,
     }
+
+
+@pytest.mark.asyncio
+async def test_whole_response_fenced_json_is_unwrapped_and_accepted() -> None:
+    llm = RecordingJSONLLMProvider(
+        '```json\n{"answer": "Three days.", "confidence": 0.9, "citations": [1]}\n```'
+    )
+    node = make_reasoner_node(llm=llm)
+    state = _make_state(retrieved_context=[_chunk("c1")])
+
+    result = await node(state)
+
+    assert result["draft_answer"] == "Three days."
+    assert result["confidence"] == pytest.approx(0.9)
+    assert result["citations"] == [
+        {"chunk_id": "c1", "source_id": "src-1", "source_name": "FAQ.pdf"}
+    ]
+    assert result["handoff"] is None
+
+
+@pytest.mark.asyncio
+async def test_truncated_json_is_rejected_to_low_confidence(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    llm = RecordingJSONLLMProvider('{"answer": "It takes 3 days", "conf')
+    node = make_reasoner_node(llm=llm)
+    state = _make_state(retrieved_context=[_chunk("c1")])
+
+    result = await node(state)
+
+    assert result == {
+        "draft_answer": None,
+        "citations": [],
+        "confidence": 0.0,
+        "handoff": HandoffReason.LOW_CONFIDENCE,
+    }
+    assert "reasoner failed to parse JSON output" in caplog.text
+    assert "It takes 3 days" not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_non_stop_finish_reason_is_rejected_before_json_parsing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    llm = RecordingJSONLLMProvider(
+        json.dumps({"answer": "Three days.", "confidence": 0.95, "citations": [1]}),
+        finish_reason="length",
+    )
+    node = make_reasoner_node(llm=llm)
+    state = _make_state(retrieved_context=[_chunk("c1")])
+
+    result = await node(state)
+
+    assert result == {
+        "draft_answer": None,
+        "citations": [],
+        "confidence": 0.0,
+        "handoff": HandoffReason.LOW_CONFIDENCE,
+    }
+    assert "LLM response finish_reason=length" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("citations", [[], ["fake-999"]])
+async def test_json_without_valid_citations_is_rejected_to_low_confidence(citations) -> None:
+    llm = RecordingJSONLLMProvider(
+        json.dumps({"answer": "Three days.", "confidence": 0.95, "citations": citations})
+    )
+    node = make_reasoner_node(llm=llm)
+    state = _make_state(retrieved_context=[_chunk("c1")])
+
+    result = await node(state)
+
+    assert result == {
+        "draft_answer": None,
+        "citations": [],
+        "confidence": 0.0,
+        "handoff": HandoffReason.LOW_CONFIDENCE,
+    }
+
+
+@pytest.mark.asyncio
+async def test_mixed_valid_and_invalid_json_citations_keep_only_valid_citation() -> None:
+    llm = RecordingJSONLLMProvider(
+        json.dumps(
+            {"answer": "Three days.", "confidence": 0.95, "citations": [1, "fake-999"]}
+        )
+    )
+    node = make_reasoner_node(llm=llm)
+    state = _make_state(retrieved_context=[_chunk("c1")])
+
+    result = await node(state)
+
+    assert result["draft_answer"] == "Three days."
+    assert result["citations"] == [
+        {"chunk_id": "c1", "source_id": "src-1", "source_name": "FAQ.pdf"}
+    ]
+    assert result["confidence"] == pytest.approx(0.95)
+    assert result["handoff"] is None
 
 
 @pytest.mark.asyncio

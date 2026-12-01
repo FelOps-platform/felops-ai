@@ -184,18 +184,24 @@ def test_priority_5_task_route_fallback_en_and_ar() -> None:
         route="task",
         draft_answer="Order cancelled!",
     )
-    en_text, en_citations = _assert_contract(node(en_state))
+    en_result = node(en_state)
+    en_text, en_citations = _assert_contract(en_result)
     assert "can't perform" in en_text.lower()
+    assert "human team member" not in en_text.lower()
     assert "Order cancelled" not in en_text
     assert en_citations == []
+    _assert_no_handoff_event(en_result)
 
     ar_state = _state(
         messages=[HumanMessage(content="ألغ طلبي رقم ١٢٣")],
         route="task",
     )
-    ar_text, ar_citations = _assert_contract(node(ar_state))
+    ar_result = node(ar_state)
+    ar_text, ar_citations = _assert_contract(ar_result)
     assert "لا يمكنني تنفيذ" in ar_text
+    assert "فريق الدعم البشري" not in ar_text
     assert ar_citations == []
+    _assert_no_handoff_event(ar_result)
 
 
 def test_priority_6_greeting_and_empty_clarification_en_and_ar() -> None:
