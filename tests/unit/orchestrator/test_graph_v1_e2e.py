@@ -84,7 +84,6 @@ async def test_grounded_question_emits_retrieval_and_final_events(text, source_t
     state, config = _state(text, thread="grounded")
     state.agent_config = AgentConfig(
         name="Mina Support",
-        description="Helps customers with delivery questions.",
         instructions=AgentInstructions(
             role="Answer delivery questions using verified policy.",
             language_constraints="Match the customer's language in English or Arabic.",
@@ -97,7 +96,6 @@ async def test_grounded_question_emits_retrieval_and_final_events(text, source_t
     assert "You are the customer support sub-agent for this business" in system_prompt
     config_values = (
         "Agent name: Mina Support",
-        "Agent description: Helps customers with delivery questions.",
         "Configured role: Answer delivery questions using verified policy.",
         "Language constraints: Match the customer's language in English or Arabic.",
         "Response format: Use one concise sentence.",

@@ -76,7 +76,6 @@ def _format_agent_instructions(agent_config: AgentConfig | None) -> str:
     instructions = agent_config.instructions
     fields = (
         ("Agent name", agent_config.name),
-        ("Agent description", agent_config.description),
         ("Configured role", instructions.role),
         ("Language constraints", instructions.language_constraints),
         ("Response format", instructions.response_format),
@@ -195,7 +194,6 @@ def _render_wizard_block(template: str, agent_config: AgentConfig) -> str:
     instructions = agent_config.instructions
     raw_values = {
         "agent_name": agent_config.name,
-        "description": agent_config.description,
         "role": instructions.role,
         "language_constraints": instructions.language_constraints,
         "response_format": instructions.response_format,

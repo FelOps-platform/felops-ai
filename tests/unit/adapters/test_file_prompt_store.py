@@ -119,7 +119,6 @@ def test_shipped_wizard_block_uses_exact_supported_slot_set() -> None:
     template = (REPO_PROMPTS / "platform" / "wizard_block.md").read_text(encoding="utf-8")
     assert set(re.findall(r"\[\[([^\]]+)\]\]", template)) == {
         "agent_name",
-        "description",
         "role",
         "language_constraints",
         "response_format",
@@ -133,9 +132,10 @@ def test_shipped_customer_support_persona_resolves() -> None:
     assert "customer support" in pv.template.lower()
 
 
-def test_unshipped_sub_agent_persona_raises_prompt_not_found() -> None:
+def test_unshipped_sub_agent_persona_raises_prompt_not_found(root: Path) -> None:
+    (root / "customer_support" / "persona.md").write_text("support persona", encoding="utf-8")
     with pytest.raises(PromptNotFound):
-        FilePromptStore(REPO_PROMPTS).resolve("persona", _ctx(sub_agent="billing"))
+        FilePromptStore(root).resolve("persona", _ctx(sub_agent="billing"))
 
 
 def test_new_sub_agent_persona_file_resolves_independently(root: Path) -> None:
@@ -163,7 +163,6 @@ def test_shipped_wizard_block_resolves_with_literal_slots(sub_agent: str) -> Non
     assert pv.scope is PromptScope.PLATFORM
     for marker in (
         "[[agent_name]]",
-        "[[description]]",
         "[[role]]",
         "[[language_constraints]]",
         "[[response_format]]",

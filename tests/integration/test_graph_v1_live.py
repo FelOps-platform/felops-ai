@@ -333,7 +333,6 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
                 sub_agent_id="customer_support",
                 agent_config=AgentConfig(
                     name="Mina Shipping Support",
-                    description="Helps customers understand delivery options and costs.",
                     instructions=AgentInstructions(
                         role="Answer shipping questions from verified business knowledge.",
                         language_constraints="Reply in English or Arabic to match the customer.",
@@ -360,7 +359,6 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
             assert "You are the customer support sub-agent for this business" in system_prompt
             rendered_fields = (
                 "Agent name: Mina Shipping Support",
-                "Agent description: Helps customers understand delivery options and costs.",
                 "Configured role: Answer shipping questions from verified business knowledge.",
                 "Language constraints: Reply in English or Arabic to match the customer.",
                 "Response format: Give a concise answer with a clear citation.",

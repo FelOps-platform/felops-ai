@@ -12,7 +12,7 @@ felops-ai/
 │   └── subagents/            # SubAgentSpec manifests — P2 support, P9 billing, P10 sales
 │
 ├── prompts/                  # file PromptStore source (§5.2, dev). Prompt edits without code.
-│   ├── platform/             # P0·0.7 — default, router, responder, wizard_block templates (§2.3 platform default)
+│   ├── platform/             # P0·0.7 default/router/responder · P1·1.6 wizard_block (§2.3 platform default)
 │   └── customer_support/     # P1·1.6 persona · P9/P10 new sub-agents
 │
 ├── fixtures/                 # P0·0.10 — AR+EN docs, 20 Q&A, 6 action specs. Fixed seed data.
