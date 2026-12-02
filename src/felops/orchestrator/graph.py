@@ -12,6 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from felops.domain.state import STATE_TYPES, AgentState
+from felops.domain.workspace import make_thread_id
 from felops.orchestrator.nodes import (
     make_guardrails_in_node,
     make_reasoner_node,
@@ -78,5 +79,5 @@ def build_graph(
 
 def make_thread_config(workspace_id: str, conversation_id: str) -> RunnableConfig:
     """Return the canonical ``workspace_id:conversation_id`` thread config."""
-    thread_id = f"{workspace_id}:{conversation_id}"
+    thread_id = make_thread_id(workspace_id, conversation_id)
     return {"configurable": {"thread_id": thread_id}}

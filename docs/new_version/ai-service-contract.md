@@ -92,6 +92,7 @@ Idempotency-Key: <key>
 - The Backend rechecks the grant and connection at execution time.
 - The AI Service stores the incoming message and turn state in its checkpoint; the Backend does not send prior messages.
 - A repeated `Idempotency-Key` returns the stored job.
+- If another job is already active on the same `conversation_id`, the AI Service returns `409 Conflict` with the running `job_id`. The Backend retries after that job finishes.
 
 **Response `202`:**
 

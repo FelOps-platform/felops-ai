@@ -1,6 +1,7 @@
 """Unit tests for app/container.py and api/deps.py dependencies."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, Request
@@ -13,13 +14,14 @@ import felops.app.container as container_module
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
-from felops.api.deps import get_embedding_model, get_graph, get_vector_store
+from felops.api.deps import get_embedding_model, get_graph, get_message_service, get_vector_store
 from felops.api.main import app
 from felops.app.container import Container, init_container
 from felops.app.settings import IngestionFetchSettings, IngestionSettings, Settings
 from felops.orchestrator.graph import make_thread_config
 from felops.ports.prompts import PromptContext, PromptScope
 from felops.services.ingestion import IngestionPipeline
+from felops.services.message_service import MessageService
 from felops.services.retrieval.dense import DenseRetriever
 
 
@@ -70,6 +72,7 @@ def test_init_container(monkeypatch: pytest.MonkeyPatch):
     assert isinstance(container.checkpointer, InMemorySaver)
     assert isinstance(container.graph, CompiledStateGraph)
     assert container.graph.checkpointer is container.checkpointer
+    assert isinstance(container.message_service, MessageService)
     assert container.embedding is None
     assert container.vector_store is None
     assert container.ingestion is None
@@ -378,3 +381,23 @@ def test_get_vector_store_uninitialized_raises():
     req = Request({"type": "http", "app": empty_app})
     with pytest.raises(RuntimeError, match="VectorStore has not been initialized"):
         get_vector_store(req)
+
+
+def test_get_message_service_dependency():
+    with TestClient(app):
+        req = Request({"type": "http", "app": app})
+        assert isinstance(get_message_service(req), MessageService)
+
+
+def test_get_message_service_uninitialized_container_raises():
+    req = Request({"type": "http", "app": FastAPI()})
+    with pytest.raises(RuntimeError, match="Container has not been initialized"):
+        get_message_service(req)
+
+
+def test_get_message_service_missing_service_raises():
+    partial_app = FastAPI()
+    partial_app.state.container = SimpleNamespace(message_service=None)
+    req = Request({"type": "http", "app": partial_app})
+    with pytest.raises(RuntimeError, match="MessageService has not been initialized"):
+        get_message_service(req)

@@ -3,7 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
-from felops.domain.workspace import NameSpace, WorkspaceContext
+from felops.domain.workspace import NameSpace, WorkspaceContext, make_thread_id
 
 # WorkspaceContext
 
@@ -123,3 +123,26 @@ class TestIngressId:
 
         with pytest.raises(ValidationError):
             TypeAdapter(IngressId).validate_python(value)
+
+
+class TestWorkspaceIdRules:
+    @pytest.mark.parametrize("value", ["a:b", ":", "  ", " : "])
+    def test_rejects_blank_or_colon(self, value):
+        with pytest.raises(ValidationError):
+            WorkspaceContext(workspace_id=value)
+
+    def test_strips_whitespace(self):
+        assert WorkspaceContext(workspace_id=" ws-1 ").workspace_id == "ws-1"
+
+    def test_thread_ids_cannot_collide(self):
+        # ("ws", "1:conv") and ("ws:1", "conv") used to both give "ws:1:conv".
+        with pytest.raises(ValidationError):
+            WorkspaceContext(workspace_id="ws:1")
+        assert make_thread_id("ws", "1:conv") == "ws:1:conv"
+
+    def test_ingress_id_is_stripped(self):
+        from pydantic import TypeAdapter
+
+        from felops.domain.workspace import IngressId
+
+        assert TypeAdapter(IngressId).validate_python("  12  ") == "12"
