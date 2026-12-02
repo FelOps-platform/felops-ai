@@ -16,8 +16,12 @@ Every point stores the three namespace fields as payload:
 Every `search` and `delete` ANDs those fields into the Qdrant filter, built
 from the `NameSpace` argument.  `Filter` is payload-only: a ``workspace_id``
 condition inside it is ignored, never trusted.  The adapter refuses a
-namespace whose workspace (or agent/source) id is missing or blank, so an
-unscoped read or delete cannot be issued by accident.
+namespace whose workspace or agent id is missing or blank, so an unscoped
+read or delete cannot be issued by accident.
+
+`search` accepts ``source_id=None`` and then filters only by workspace and
+agent, which is how chat retrieval is scoped (§3.2).  Writes (`upsert`,
+`delete`) still require a source id: a source is the unit of ownership.
 
 Point ids
 ---------
@@ -34,15 +38,31 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from collections.abc import Awaitable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
+import httpx
 from pydantic import ValidationError
 from qdrant_client import AsyncQdrantClient, models
-from qdrant_client.http.exceptions import UnexpectedResponse
+from qdrant_client.http.exceptions import ApiException, UnexpectedResponse
 
 from felops.domain.retrieval_types import Filter, Hit, HybridQuery, Vector, VectorItem
-from felops.domain.workspace import NameSpace
+from felops.domain.workspace import NameSpace, validate_namespace
+from felops.ports.vector import VectorStoreError
+
+_T = TypeVar("_T")
+
+
+async def _remote_call(operation: Awaitable[_T]) -> _T:
+    """Translate Qdrant and HTTP transport failures into the port error."""
+    try:
+        return await operation
+    except UnexpectedResponse as exc:
+        retryable = exc.status_code >= 500 or exc.status_code in (408, 429)
+        raise VectorStoreError(str(exc) or "Qdrant request failed", retryable=retryable) from exc
+    except (ApiException, httpx.HTTPError) as exc:
+        raise VectorStoreError(str(exc) or "Qdrant request failed", retryable=True) from exc
 
 # Namespace fields are written after the caller payload, so a payload key with
 # the same name can never spoof another workspace.
@@ -87,21 +107,6 @@ class QdrantConfig:
 def _validate_name(value: str, label: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be a non-empty string")
-
-
-def _validate_namespace(ns: NameSpace) -> None:
-    """Refuse an unscoped operation.
-
-    ``NameSpace`` already validates non-empty fields on construction, but
-    callers can build one with ``model_construct`` or pass a duck-typed object.
-    This check is the last line of defence before a read or delete.
-    """
-    for field in _NAMESPACE_FIELDS:
-        value = getattr(ns, field, None)
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(
-                f"namespace {field} is required; workspace scoping is derived from NameSpace"
-            )
 
 
 def _dense_values(vector: Vector) -> list[float]:
@@ -165,7 +170,9 @@ def _payload_filter(ns: NameSpace, flt: Filter) -> models.Filter:
             conditions.append(parsed)
 
     namespace_conditions = [
-        {"key": field, "match": {"value": getattr(ns, field)}} for field in _NAMESPACE_FIELDS
+        {"key": field, "match": {"value": getattr(ns, field)}}
+        for field in _NAMESPACE_FIELDS
+        if field != "source_id" or ns.source_id is not None
     ]
     try:
         return models.Filter(must=[*namespace_conditions, *conditions])
@@ -227,20 +234,20 @@ class QdrantVectorStore:
     # -- VectorStore -------------------------------------------------------
 
     async def upsert(self, ns: NameSpace, items: list[VectorItem]) -> None:
-        _validate_namespace(ns)
+        validate_namespace(ns, require_source=True)
         if not items:
             return
 
         dim = self._validated_dim(items)
         await self._ensure_collection(dim)
-        await self._client.upsert(
+        await _remote_call(self._client.upsert(
             collection_name=self.collection_name,
             points=[self._point(ns, item) for item in items],
             wait=True,
-        )
+        ))
 
     async def search(self, ns: NameSpace, q: HybridQuery, k: int) -> list[Hit]:
-        _validate_namespace(ns)
+        validate_namespace(ns, require_source=False)
         if k <= 0:
             return []
         dense = _dense_values(q.vector)
@@ -248,27 +255,27 @@ class QdrantVectorStore:
         if not await self._has_collection():
             return []
 
-        response = await self._client.query_points(
+        response = await _remote_call(self._client.query_points(
             collection_name=self.collection_name,
             query=dense,
             query_filter=query_filter,
             limit=k,
             with_payload=True,
             with_vectors=False,
-        )
+        ))
         return [_to_hit(point) for point in response.points]
 
     async def delete(self, ns: NameSpace, flt: Filter) -> int:
-        _validate_namespace(ns)
+        validate_namespace(ns, require_source=True)
         query_filter = _payload_filter(ns, flt)
         if not await self._has_collection():
             return 0
 
-        count = await self._client.count(
+        count = await _remote_call(self._client.count(
             collection_name=self.collection_name,
             count_filter=query_filter,
             exact=True,
-        )
+        ))
         removed = int(count.count)
         if removed == 0:
             return 0
@@ -276,11 +283,11 @@ class QdrantVectorStore:
         # Qdrant does not return the number of deleted points, so count first.
         # Concurrent writes can make this a best-effort number, as the port
         # allows.
-        await self._client.delete(
+        await _remote_call(self._client.delete(
             collection_name=self.collection_name,
             points_selector=query_filter,
             wait=True,
-        )
+        ))
         return removed
 
     # -- collection lifecycle ---------------------------------------------
@@ -309,7 +316,9 @@ class QdrantVectorStore:
     async def _has_collection(self) -> bool:
         if self._exists:
             return True
-        self._exists = await self._client.collection_exists(self.collection_name)
+        self._exists = await _remote_call(
+            self._client.collection_exists(self.collection_name)
+        )
         return self._exists
 
     async def _ensure_collection(self, dim: int) -> None:
@@ -318,21 +327,17 @@ class QdrantVectorStore:
         async with self._lock:
             if self._exists:
                 return
-            exists = await self._client.collection_exists(self.collection_name)
+            exists = await _remote_call(
+                self._client.collection_exists(self.collection_name)
+            )
             if not exists:
-                try:
-                    await self._client.create_collection(
+                await _remote_call(self._client.create_collection(
                         collection_name=self.collection_name,
                         vectors_config=models.VectorParams(
                             size=dim,
                             distance=self._distance,
                         ),
-                    )
-                except (ValueError, UnexpectedResponse):
-                    # Another process may have created the collection between
-                    # the existence check and this call.
-                    if not await self._client.collection_exists(self.collection_name):
-                        raise
+                    ))
             # Create the indexes on every fresh process, not only when this
             # process created the collection.  Qdrant ignores an index that
             # already exists, so this is idempotent.
@@ -341,8 +346,8 @@ class QdrantVectorStore:
 
     async def _create_namespace_indexes(self) -> None:
         for field in _NAMESPACE_FIELDS:
-            await self._client.create_payload_index(
+            await _remote_call(self._client.create_payload_index(
                 collection_name=self.collection_name,
                 field_name=field,
                 field_schema=models.PayloadSchemaType.KEYWORD,
-            )
+            ))

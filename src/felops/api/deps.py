@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hmac
 import os
-from typing import TYPE_CHECKING, Annotated
+from typing import Annotated
 
 from fastapi import Depends, HTTPException, Path, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -11,9 +11,8 @@ from langgraph.graph.state import CompiledStateGraph
 from felops.domain.workspace import WorkspaceContext, workspace_ctx_var
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
-
-if TYPE_CHECKING:
-    from felops.services.message_service import MessageService
+from felops.services.knowledge_sources import KnowledgeSourceService
+from felops.services.message_service import MessageService
 
 security = HTTPBearer(auto_error=False)
 
@@ -98,13 +97,21 @@ def get_vector_store(request: Request) -> VectorStore:
     return vector_store
 
 
-def get_message_service(request: Request) -> MessageService:
-    from felops.services.message_service import MessageService
+def get_knowledge_sources(request: Request) -> KnowledgeSourceService:
+    service = getattr(request.app.state, "knowledge_sources", None)
+    if service is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="ingestion_not_configured",
+        )
+    return service
 
+
+def get_message_service(request: Request) -> MessageService:
     container = getattr(request.app.state, "container", None)
     if container is None:
         raise RuntimeError("Container has not been initialized on app.state.")
     svc = getattr(container, "message_service", None)
-    if svc is None or not isinstance(svc, MessageService):
+    if svc is None:
         raise RuntimeError("MessageService has not been initialized in the container.")
     return svc

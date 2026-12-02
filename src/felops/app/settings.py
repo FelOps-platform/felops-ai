@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import (
@@ -22,6 +23,7 @@ from pydantic_settings import (
 
 from felops.adapters.embedding import TeiConfig
 from felops.adapters.vector import QdrantConfig
+from felops.ports.llm import ProviderCaps
 
 
 def resolve_config_path() -> Path:
@@ -54,11 +56,62 @@ class VectorSettings(BaseModel):
     timeout: int = Field(gt=0)
 
 
+class IngestionFetchSettings(BaseModel):
+    """Safety and resource limits for fetching ingestion URLs."""
+
+    timeout_seconds: float = Field(default=15.0, gt=0)
+    max_bytes: int = Field(default=1_048_576, gt=0)
+    require_https: bool = True
+    allowed_hosts: list[str] = Field(default_factory=list)
+    allow_private_hosts: list[str] = Field(default_factory=list)
+    allowed_content_types: list[str] = Field(default_factory=list)
+
+
+class IngestionSettings(BaseModel):
+    fetch: IngestionFetchSettings = Field(default_factory=IngestionFetchSettings)
+
+
+class LLMSettings(BaseModel):
+    provider: str | None = None
+    model: str | None = None
+    timeout: float = Field(default=30.0, gt=0)
+    tools: bool = True
+    json_mode: bool = True
+    max_ctx: int = Field(default=131_072, gt=0)
+
+
+class PromptSettings(BaseModel):
+    source: Literal["file"] = "file"
+    root: str = "prompts"
+
+
 def _blank_to_none(value: str | None) -> str | None:
     if value is None:
         return None
     stripped = value.strip()
     return stripped or None
+
+
+def _is_placeholder(value: str | None) -> bool:
+    if value is None:
+        return True
+    normalized = value.strip().casefold().replace("-", "_").replace(" ", "_")
+    normalized = normalized.strip("<>[]{}")
+    return (
+        not normalized
+        or normalized in {
+            "api_key",
+            "provider",
+            "placeholder",
+            "changeme",
+            "change_me",
+            "none",
+            "null",
+        }
+        or normalized.startswith(
+            ("your_", "replace_", "insert_", "example_", "placeholder", "changeme")
+        )
+    )
 
 
 class Settings(BaseSettings):
@@ -70,6 +123,9 @@ class Settings(BaseSettings):
 
     embedding: EmbeddingSettings
     vector: VectorSettings
+    ingestion: IngestionSettings = Field(default_factory=IngestionSettings)
+    llm: LLMSettings = Field(default_factory=LLMSettings)
+    prompts: PromptSettings = Field(default_factory=PromptSettings)
 
     embedding_url: str | None = None
     embedding_model_id: str | None = None
@@ -77,6 +133,9 @@ class Settings(BaseSettings):
 
     qdrant_url: str | None = None
     qdrant_api_key: str | None = None
+    api_key: str | None = None
+    llm_provider: str | None = None
+    llm_model: str | None = None
 
     @classmethod
     def settings_customise_sources(
@@ -98,12 +157,46 @@ class Settings(BaseSettings):
         self.embedding_model_id = _blank_to_none(self.embedding_model_id)
         self.qdrant_url = _blank_to_none(self.qdrant_url)
         self.qdrant_api_key = _blank_to_none(self.qdrant_api_key)
+        self.api_key = _blank_to_none(self.api_key)
+        self.llm_provider = _blank_to_none(self.llm_provider)
+        self.llm_model = _blank_to_none(self.llm_model)
+        self.llm.provider = _blank_to_none(self.llm.provider)
+        self.llm.model = _blank_to_none(self.llm.model)
 
         if self.embedding_model_id is not None:
             self.embedding.model_id = self.embedding_model_id
         if self.embedding_dim is not None:
             self.embedding.dim = self.embedding_dim
+        if self.llm_provider is not None:
+            self.llm.provider = self.llm_provider
+        if self.llm_model is not None:
+            self.llm.model = self.llm_model
         return self
+
+    def to_litellm_config(self) -> dict[str, Any]:
+        """Build keyword arguments for the configured LiteLLM adapter."""
+        if _is_placeholder(self.api_key):
+            raise ValueError("API_KEY is missing or contains a placeholder")
+        if _is_placeholder(self.llm.provider):
+            raise ValueError("llm.provider is missing or contains a placeholder")
+        return {
+            "provider": self.llm.provider,
+            "capabilities": ProviderCaps(
+                tools=self.llm.tools,
+                json_mode=self.llm.json_mode,
+                max_ctx=self.llm.max_ctx,
+            ),
+            "default_model": self.llm.model,
+            "api_key": self.api_key,
+            "timeout": self.llm.timeout,
+        }
+
+    def resolve_prompts_root(self) -> Path:
+        """Resolve the prompt root relative to the repository when needed."""
+        root = Path(self.prompts.root).expanduser()
+        if not root.is_absolute():
+            root = resolve_config_path().parents[1] / root
+        return root.resolve()
 
     def to_tei_config(self) -> TeiConfig:
         """Build `TeiConfig` from centralized YAML + env settings."""

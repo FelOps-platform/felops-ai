@@ -63,6 +63,12 @@ layers = [
 ]
 
 [[tool.importlinter.contracts]]
+name = "Services do not import adapters"
+type = "forbidden"
+source_modules = ["felops.services"]
+forbidden_modules = ["felops.adapters", "httpx"]
+
+[[tool.importlinter.contracts]]
 name = "Orchestrator depends only on ports and domain"
 type = "forbidden"
 source_modules = ["felops.orchestrator"]

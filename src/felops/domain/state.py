@@ -27,6 +27,7 @@ from felops.domain.agent import (
     DEFAULT_SUB_AGENT_ID,
     HandoffReason,
 )
+from felops.domain.retrieval_types import RetrievedChunk
 
 # Supporting value objects
 
@@ -52,16 +53,6 @@ class Plan(BaseModel):
 
     steps: list[PlanStep] = Field(default_factory=list)
     cursor: int = 0
-
-
-class Chunk(BaseModel, frozen=True):
-    """A retrieved knowledge chunk with citation"""
-
-    chunk_id: str
-    source_id: str
-    content: str
-    score: float = 0.0
-    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class AgentInstructions(BaseModel):
@@ -240,20 +231,35 @@ class AgentState(BaseModel):
     plan: Plan | None = None
 
     # Retrieval (Retriever)
-    retrieved_context: list[Chunk] = Field(default_factory=list)
+    retrieved_context: list[RetrievedChunk] = Field(default_factory=list)
+
+    # Graph v1 routing and response channels (P1)
+    # route is the router classification consumed by the graph edge.
+    route: Literal["question", "task", "greeting", "human_control"] | None = None
+    # conversation_mode can be set at ingress to suppress AI replies; the
+    # human_control route takes precedence over content-based routing.
+    conversation_mode: Literal[
+        "active", "assistance_requested", "human_control", "closed"
+    ] = "active"
+    # guardrails_blocked is the input-guardrails stub output.
+    guardrails_blocked: bool = False
+    # draft_answer is the reasoner draft before the responder finalizes it.
+    draft_answer: str | None = None
+    # citations are JSON-safe citation records passed to the final event.
+    citations: list[dict[str, Any]] = Field(default_factory=list)
 
     # Tool execution (Executor)
     tool_calls: list[ToolCall] = Field(default_factory=list)
     pending_approvals: list[Approval] = Field(default_factory=list)
 
     # Execution trace  operator.add appends TraceEvent items
-    # Note (DEFER to P4): execution_trace grows unboundedly across conversation turns.
+    # TODO(P4): execution_trace grows unboundedly across conversation turns.
     # Bounding/compaction strategy (windowing, summarization, or offloading to storage)
     # is deferred to P4 (observability & trace compaction).
     execution_trace: Annotated[list[TraceEvent], operator.add] = Field(default_factory=list)
 
     # Confidence & handoff
-    confidence: float = 0.0
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     handoff: HandoffReason | None = None
 
 
@@ -264,7 +270,7 @@ STATE_TYPES: tuple[type, ...] = (
     # Pydantic value objects flowing through state channels
     PlanStep,
     Plan,
-    Chunk,
+    RetrievedChunk,
     AgentInstructions,
     AgentToolConfig,
     AgentConfig,

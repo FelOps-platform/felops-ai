@@ -1,40 +1,45 @@
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI
 
+from felops.api.knowledge_sources import router as knowledge_sources_router
 from felops.api.routes.messages import router as messages_router
 from felops.app.container import init_container
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     container = init_container()
     app.state.container = container
     app.state.graph = container.graph
     app.state.embedding = container.embedding
     app.state.vector_store = container.vector_store
+    app.state.knowledge_sources = container.knowledge_sources
+
     try:
-        yield
-    finally:
-        await container.message_service.shutdown()  # cancel in-flight jobs first
-        # Shutdown: release adapters and P3 resources here.
-        try:
-            close_fn = getattr(container.embedding, "close", None)
-            if callable(close_fn):
-                await close_fn()
-        finally:
-            try:
-                close_fn = getattr(container.vector_store, "close", None)
+        async with AsyncExitStack() as stack:
+            # AsyncExitStack runs callbacks LIFO: message_service shuts down first
+            # (cancels in-flight jobs), then knowledge_sources (stops background
+            # ingestion), then embedding, then vector_store.
+            for adapter in reversed(
+                (container.knowledge_sources, container.embedding, container.vector_store)
+            ):
+                close_fn = getattr(adapter, "close", None)
                 if callable(close_fn):
-                    await close_fn()
-            finally:
-                app.state.container = None
-                app.state.graph = None
-                app.state.embedding = None
-                app.state.vector_store = None
+                    stack.push_async_callback(close_fn)
+            stack.push_async_callback(container.message_service.shutdown)
+            yield
+    finally:
+        app.state.container = None
+        app.state.graph = None
+        app.state.embedding = None
+        app.state.vector_store = None
+        app.state.knowledge_sources = None
 
 
 app = FastAPI(title="Felops AI", lifespan=lifespan)
+app.include_router(knowledge_sources_router)
 app.include_router(messages_router)
 
 
