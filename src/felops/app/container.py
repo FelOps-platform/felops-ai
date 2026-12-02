@@ -20,6 +20,7 @@ from felops.ports.prompts import PromptStore
 from felops.ports.retrieval import RetrievalStrategy
 from felops.ports.vector import VectorStore
 from felops.services.ingestion.pipeline import IngestionPipeline
+from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
 from felops.services.retrieval.dense import DenseRetriever
 
 
@@ -31,6 +32,7 @@ class Container:
     embedding: EmbeddingModel | None = None
     vector_store: VectorStore | None = None
     ingestion: IngestionPipeline | None = None
+    knowledge_sources: KnowledgeSourceService | None = None
 
 
 def init_container(
@@ -115,6 +117,10 @@ def init_container(
             max_bytes=fetch_settings.max_bytes,
         )
 
+    knowledge_sources = None
+    if ingestion is not None:
+        knowledge_sources = KnowledgeSourceService(store=InMemorySourceStore(), pipeline=ingestion)
+
     return Container(
         settings=resolved_settings,
         checkpointer=graph.checkpointer,
@@ -122,4 +128,5 @@ def init_container(
         embedding=resolved_embedding,
         vector_store=resolved_vector_store,
         ingestion=ingestion,
+        knowledge_sources=knowledge_sources,
     )
