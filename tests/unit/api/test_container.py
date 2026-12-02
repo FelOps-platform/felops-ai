@@ -33,9 +33,7 @@ from felops.services.retrieval.dense import DenseRetriever
 
 
 @pytest.fixture(autouse=True)
-def _isolate_developer_dotenv(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def _isolate_developer_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     for key in (
         "FELOPS_CONFIG_PATH",

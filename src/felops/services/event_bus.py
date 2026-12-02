@@ -21,9 +21,7 @@ class EventBus:
         self._max_history_per_conversation = max_history_per_conversation
         self._seq: dict[tuple[str, str], int] = {}
         self._history: dict[tuple[str, str], deque[EventEnvelope]] = {}
-        self._subscribers: dict[
-            tuple[str, str], set[asyncio.Queue[EventEnvelope | None]]
-        ] = {}
+        self._subscribers: dict[tuple[str, str], set[asyncio.Queue[EventEnvelope | None]]] = {}
         self._closed = False
 
     def publish(

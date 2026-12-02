@@ -235,8 +235,9 @@ async def test_widget_live_sse_stream_emits_deltas_then_final(client: AsyncClien
     assert delta_events
     assert len(final_events) == 1
     assert events[-1] is final_events[0]
-    assert "".join(event["data"]["data"]["text"] for event in delta_events) == (
-        final_events[0]["data"]["data"]["text"]
+    assert (
+        "".join(event["data"]["data"]["text"] for event in delta_events)
+        == (final_events[0]["data"]["data"]["text"])
     )
     expected_keys = {
         "event_id",
