@@ -22,7 +22,7 @@ from felops.adapters.vector import QdrantConfig, QdrantVectorStore
 from felops.app.settings import Settings
 from felops.domain.ingestion import ChunkingConfig, IngestionSource, IngestionStatus, SourceType
 from felops.domain.retrieval_types import Query, RetrievedChunk
-from felops.domain.state import AgentState
+from felops.domain.state import AgentConfig, AgentInstructions, AgentState
 from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.graph import build_graph, make_thread_config
 from felops.ports.llm import LLMError, LLMRequest, ProviderCaps
@@ -109,8 +109,10 @@ class _ObservedLLM:
         self._provider = provider
         self.capabilities = provider.capabilities
         self.rate_limit_error: LLMError | None = None
+        self.requests: list[LLMRequest] = []
 
     async def complete(self, request: LLMRequest) -> Any:
+        self.requests.append(request)
         try:
             return await self._provider.complete(request)
         except LLMError as exc:
@@ -328,13 +330,48 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
                 workspace_id=workspace_id,
                 agent_id=agent_id,
                 conversation_id=conversation_id,
+                sub_agent_id="customer_support",
+                agent_config=AgentConfig(
+                    name="Mina Shipping Support",
+                    instructions=AgentInstructions(
+                        role="Answer shipping questions from verified business knowledge.",
+                        language_constraints="Reply in English or Arabic to match the customer.",
+                        response_format="Give a concise answer with a clear citation.",
+                    ),
+                ),
                 messages=[HumanMessage(content=qa["question"][locale])],
             )
+            request_start = len(llm.requests)
             result = await graph.ainvoke(
                 state,
                 config=make_thread_config(workspace_id, conversation_id),
             )
             _skip_if_rate_limited(llm, provider_name)
+
+            turn_requests = llm.requests[request_start:]
+            assert turn_requests
+            reasoner_request = next(
+                request
+                for request in turn_requests
+                if request.metadata.get("node") == "reasoner"
+            )
+            system_prompt = reasoner_request.messages[0].content
+            assert "You are the customer support sub-agent for this business" in system_prompt
+            rendered_fields = (
+                "Agent name: Mina Shipping Support",
+                "Configured role: Answer shipping questions from verified business knowledge.",
+                "Language constraints: Reply in English or Arabic to match the customer.",
+                "Response format: Give a concise answer with a clear citation.",
+            )
+            assert "<agent_config_data>" in system_prompt
+            assert "</agent_config_data>" in system_prompt
+            field_positions = [system_prompt.index(field) for field in rendered_fields]
+            assert field_positions == sorted(field_positions)
+            assert (
+                system_prompt.index("You are the customer support sub-agent") < field_positions[0]
+            )
+            assert field_positions[-1] < system_prompt.index("Answer the customer")
+            assert system_prompt.index("Answer the customer") < system_prompt.index("[1] chunk_id=")
 
             retrieved_context = result["retrieved_context"]
             assert retrieved_context
@@ -351,9 +388,7 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
             if locale == "ar":
                 assert arabic_characters.search(answer)
 
-            context_citations = {
-                (chunk.source_id, chunk.chunk_id) for chunk in retrieved_context
-            }
+            context_citations = {(chunk.source_id, chunk.chunk_id) for chunk in retrieved_context}
             citations = final_event.data["citations"]
             assert citations
             assert all(
