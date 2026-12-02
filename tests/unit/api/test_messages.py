@@ -97,7 +97,7 @@ def test_submit_message_requires_idempotency_key(client: TestClient) -> None:
         headers={"Authorization": "Bearer test-backend-token"},
         json=_valid_payload(),
     )
-    assert resp.status_code == 422
+    assert resp.status_code == 400
 
 
 def test_submit_message_empty_content_returns_422(client: TestClient) -> None:
@@ -222,6 +222,7 @@ def test_integer_agent_id_is_accepted(client: TestClient) -> None:
     [
         {"channel": "sms"},
         {"content": "   "},
+        {"content": "x" * 32_001},
         {"locale": "  "},
         {"sender": {"id": "  ", "name": "x"}},
         {"agent_config": {}},
@@ -253,6 +254,23 @@ def test_invalid_path_ids_return_400(client: TestClient, url: str) -> None:
     assert resp.status_code == 400
 
 
+def test_input_length_bounds_return_422(client: TestClient) -> None:
+    long_id = "c" * 256
+    r_conv = client.post(
+        f"/workspaces/ws-1/conversations/{long_id}/messages",
+        headers=_headers("key-long-conv"),
+        json=_valid_payload(),
+    )
+    assert r_conv.status_code == 422
+
+    r_idem = client.post(
+        _URL,
+        headers=_headers("k" * 256),
+        json=_valid_payload(),
+    )
+    assert r_idem.status_code == 422
+
+
 def test_second_turn_keeps_checkpointed_history(client: TestClient) -> None:
     import time
 
@@ -261,10 +279,10 @@ def test_second_turn_keeps_checkpointed_history(client: TestClient) -> None:
     for key in ("turn-1", "turn-2"):
         job_id = client.post(url, headers=_headers(key), json=_valid_payload()).json()["job_id"]
         for _ in range(200):  # wait up to ~2s for the stub graph to finish
-            if service.get_job(job_id).status == "done":
+            if service.get_job("ws-turns", job_id).status == "done":
                 break
             time.sleep(0.01)
-        assert service.get_job(job_id).status == "done"
+        assert service.get_job("ws-turns", job_id).status == "done"
     config = {"configurable": {"thread_id": "ws-turns:conv-turns"}}
     messages = app.state.graph.get_state(config).values["messages"]
     assert len(messages) == 4  # human, ai, human, ai

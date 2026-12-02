@@ -97,7 +97,16 @@ async def test_submit_returns_job_id_in_response() -> None:
 async def test_submit_stores_job_retrievable_by_id() -> None:
     service, graph = _make_service_graph()
     job = await _submit(service, graph)
-    assert service.get_job(job.job_id) is job
+    assert service.get_job(job.workspace_id, job.job_id) is job
+    await _drain_tasks(service)
+
+
+@pytest.mark.asyncio
+async def test_get_job_is_workspace_scoped() -> None:
+    service, graph = _make_service_graph()
+    job = await _submit(service, graph, workspace=WorkspaceContext(workspace_id="ws-1"))
+    assert service.get_job("ws-1", job.job_id) is job
+    assert service.get_job("ws-2", job.job_id) is None
     await _drain_tasks(service)
 
 
@@ -313,6 +322,23 @@ async def test_shutdown_cancels_running_job_and_frees_slot() -> None:
     assert job.error == ERROR_CANCELLED
     assert job.finished_at is not None
     assert not service._active_jobs
+
+
+@pytest.mark.asyncio
+async def test_shutdown_before_task_starts_marks_failed_and_frees_slot() -> None:
+    async def _forever(*_args, **_kwargs):
+        await asyncio.sleep(30)
+
+    service, graph = _make_service_graph(_forever)
+    job = await _submit(service, graph, idempotency_key="k-prestart-1")
+    await service.shutdown()
+    assert job.status == JobStatus.FAILED
+    assert job.error == ERROR_CANCELLED
+    assert job.finished_at is not None
+    assert not service._active_jobs
+    resubmitted = await _submit(service, graph, idempotency_key="k-prestart-2")
+    assert resubmitted.job_id != job.job_id
+    await service.shutdown()
 
 
 @pytest.mark.asyncio

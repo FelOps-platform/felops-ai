@@ -40,9 +40,16 @@ def _clean_id(value: str, name: str) -> str:
 async def _build_submit_command(
     body: SubmitMessageRequest,
     workspace: Annotated[WorkspaceContext, Depends(get_workspace_context)],
-    conversation_id: Annotated[str, Path(description="Conversation identifier", min_length=1)],
-    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1)],
+    conversation_id: Annotated[
+        str, Path(description="Conversation identifier", min_length=1, max_length=255)
+    ],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", max_length=255)] = None,
 ) -> SubmitMessageCommand:
+    if idempotency_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Idempotency-Key is required.",
+        )
     return SubmitMessageCommand(
         workspace=workspace,
         conversation_id=_clean_id(conversation_id, "conversation_id"),

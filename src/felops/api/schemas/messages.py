@@ -11,6 +11,7 @@ from felops.domain.workspace import IngressId
 
 Channel = Literal["whatsapp", "widget", "hosted", "api"]
 NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+MessageContent = Annotated[str, StringConstraints(strip_whitespace=False, max_length=32_000)]
 
 
 class Sender(BaseModel):
@@ -29,7 +30,7 @@ class SubmitMessageRequest(BaseModel):
     agent_id: IngressId
     channel: Channel
     sender: Sender
-    content: str
+    content: MessageContent
     locale: NonBlankStr = "en"
     agent_config: StrictAgentConfig
 

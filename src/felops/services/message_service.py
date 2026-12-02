@@ -89,7 +89,7 @@ class MessageService:
         _idempotency_ledger: (workspace_id, idempotency_key) → Job. In-memory for P1.
         _active_jobs:        (workspace_id, conversation_id) → Job for non-terminal
                              jobs only (one-job-per-conversation).
-        _jobs:               job_id → Job for status lookup (task 3.5).
+        _jobs:               (workspace_id, job_id) → Job for status lookup (task 3.5).
         _tasks:              Strong refs to running background tasks.
     """
 
@@ -97,12 +97,12 @@ class MessageService:
         self._graph = graph
         self._idempotency_ledger: dict[tuple[str, str], Job] = {}
         self._active_jobs: dict[tuple[str, str], Job] = {}
-        self._jobs: dict[str, Job] = {}
+        self._jobs: dict[tuple[str, str], Job] = {}
         self._tasks: set[asyncio.Task[None]] = set()
 
-    def get_job(self, job_id: str) -> Job | None:
-        """Look up a job by id. Used by GET /jobs/{id} (task 3.5)."""
-        return self._jobs.get(job_id)
+    def get_job(self, workspace_id: str, job_id: str) -> Job | None:
+        """Look up a job by workspace and id. Used by GET /jobs/{id} (task 3.5)."""
+        return self._jobs.get((workspace_id, job_id))
 
     async def submit_message(self, command: SubmitMessageCommand) -> Job:
         """Submit a new message for processing.
@@ -157,7 +157,7 @@ class MessageService:
         #    always gets a task that will release its slot.
         self._idempotency_ledger[ledger_key] = job
         self._active_jobs[conv_key] = job
-        self._jobs[job.job_id] = job
+        self._jobs[(job.workspace_id, job.job_id)] = job
         task = asyncio.create_task(
             self._run_graph(job, turn_input, thread_config),
             name=f"job-{job.job_id}",
@@ -173,6 +173,8 @@ class MessageService:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        for job in list(self._active_jobs.values()):
+            self._finish(job, JobStatus.FAILED, ERROR_CANCELLED)
 
     def _finish(self, job: Job, status: JobStatus, error: str | None = None) -> None:
         """Move a job to a terminal state and free its conversation slot."""
