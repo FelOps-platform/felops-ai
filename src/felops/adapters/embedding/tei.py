@@ -107,7 +107,9 @@ async def _post_embed(
             f"TEI request timed out: {type(exc).__name__}", retryable=True
         ) from exc
     except httpx.TransportError as exc:
-        raise EmbeddingError(f"TEI transport error: {type(exc).__name__}", retryable=True) from exc
+        raise EmbeddingError(
+            f"TEI transport error: {type(exc).__name__}", retryable=True
+        ) from exc
 
 
 class TeiEmbeddingModel:
@@ -125,7 +127,9 @@ class TeiEmbeddingModel:
 
         if client is None:
             if config.url is None or not config.url.strip():
-                raise ValueError("TeiConfig.url is required when no httpx.AsyncClient is provided")
+                raise ValueError(
+                    "TeiConfig.url is required when no httpx.AsyncClient is provided"
+                )
             self._base_url: str | None = config.url.strip().rstrip("/")
         else:
             self._base_url = None

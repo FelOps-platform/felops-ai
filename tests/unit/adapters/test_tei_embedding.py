@@ -52,7 +52,8 @@ def _deterministic_handler(dim: int = 4) -> Callable[[httpx.Request], httpx.Resp
         body = json.loads(request.content)
         inputs = body["inputs"]
         vectors = [
-            [float(idx + 1) / (pos + 1) for pos in range(dim)] for idx, _ in enumerate(inputs)
+            [float(idx + 1) / (pos + 1) for pos in range(dim)]
+            for idx, _ in enumerate(inputs)
         ]
         return httpx.Response(200, json=vectors)
 

@@ -118,7 +118,10 @@ class Settings(BaseSettings):
     """Single source of truth for runtime configuration and adapter configs."""
 
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", env_nested_delimiter="__", extra="ignore"
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_nested_delimiter="__",
+        extra="ignore"
     )
 
     embedding: EmbeddingSettings
