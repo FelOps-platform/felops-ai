@@ -12,6 +12,7 @@ from langgraph.graph.state import CompiledStateGraph
 from felops.domain.workspace import WorkspaceContext
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
+from felops.services.knowledge_sources import KnowledgeSourceService
 
 _workspace_ctx_var: ContextVar[WorkspaceContext | None] = ContextVar(
     "workspace_context", default=None
@@ -97,3 +98,13 @@ def get_vector_store(request: Request) -> VectorStore:
     if vector_store is None:
         raise RuntimeError("VectorStore has not been initialized on app.state.")
     return vector_store
+
+
+def get_knowledge_sources(request: Request) -> KnowledgeSourceService:
+    service = getattr(request.app.state, "knowledge_sources", None)
+    if service is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="ingestion_not_configured",
+        )
+    return service
