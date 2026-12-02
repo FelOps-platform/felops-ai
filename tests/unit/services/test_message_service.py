@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from langchain_core.messages import HumanMessage
 
 from felops.domain.agent import DEFAULT_AUDIENCE, DEFAULT_SUB_AGENT_ID
+from felops.domain.events import EventEnvelope, EventType
 from felops.domain.job import JobSender, JobStatus
-from felops.domain.state import AgentConfig, AgentInstructions
+from felops.domain.state import AgentConfig, AgentInstructions, TraceEvent
 from felops.domain.workspace import WorkspaceContext, make_thread_id, workspace_ctx_var
+from felops.services.event_bus import EventBus
 from felops.services.message_service import (
     ERROR_CANCELLED,
     ERROR_INTERNAL,
@@ -19,17 +21,33 @@ from felops.services.message_service import (
     DuplicateIdempotencyKey,
     MessageService,
     SubmitMessageCommand,
+    _iter_text_deltas,
 )
 
 
-def _make_graph(ainvoke_impl=None) -> MagicMock:
+def _make_graph(astream_impl=None) -> MagicMock:
     graph = MagicMock()
-    graph.ainvoke = AsyncMock(side_effect=ainvoke_impl)
+
+    async def _astream(*args, **kwargs):
+        if astream_impl is None:
+            if False:
+                yield {}
+            return
+        if isinstance(astream_impl, BaseException):
+            raise astream_impl
+        result = astream_impl(*args, **kwargs)
+        if hasattr(result, "__aiter__"):
+            async for update in result:
+                yield update
+        else:
+            await result
+
+    graph.astream = MagicMock(side_effect=_astream)
     return graph
 
 
-def _make_service_graph(ainvoke_impl=None) -> tuple[MessageService, MagicMock]:
-    graph = _make_graph(ainvoke_impl)
+def _make_service_graph(astream_impl=None) -> tuple[MessageService, MagicMock]:
+    graph = _make_graph(astream_impl)
     return MessageService(graph), graph
 
 
@@ -67,6 +85,22 @@ def _make_config() -> AgentConfig:
 async def _drain_tasks(service: MessageService) -> None:
     if service._tasks:
         await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+
+async def _collect_events(bus: EventBus, count: int) -> list[EventEnvelope]:
+    subscription = bus.subscribe("ws-1", "conv-1")
+    try:
+        return [await anext(subscription) for _ in range(count)]
+    finally:
+        await subscription.aclose()
+
+
+def _stream_updates(*updates: dict[str, object]):
+    async def _astream(*args, **kwargs):
+        for update in updates:
+            yield update
+
+    return _astream
 
 
 @pytest.mark.asyncio
@@ -123,7 +157,8 @@ async def test_duplicate_idempotency_key_raises() -> None:
         )
     assert exc_info.value.existing_job is first
     await _drain_tasks(service)
-    assert graph.ainvoke.await_count == 1
+    assert graph.astream.call_count == 1
+    assert graph.astream.call_args.kwargs["stream_mode"] == "updates"
 
 
 @pytest.mark.asyncio
@@ -175,7 +210,7 @@ async def test_graph_runs_in_background() -> None:
     service, graph = _make_service_graph()
     await _submit(service, graph)
     await _drain_tasks(service)
-    assert graph.ainvoke.await_count == 1
+    assert graph.astream.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -213,7 +248,7 @@ async def test_initial_state_has_correct_fields() -> None:
         agent_config=cfg,
     )
     await _drain_tasks(service)
-    turn_input = graph.ainvoke.call_args.args[0]
+    turn_input = graph.astream.call_args.args[0]
     assert turn_input["workspace_id"] == "ws-42"
     assert turn_input["agent_id"] == "agent-7"
     assert turn_input["sub_agent_id"] == DEFAULT_SUB_AGENT_ID
@@ -232,7 +267,7 @@ async def test_turn_input_only_has_this_turns_fields() -> None:
     service, graph = _make_service_graph()
     await _submit(service, graph)
     await _drain_tasks(service)
-    turn_input = graph.ainvoke.call_args.args[0]
+    turn_input = graph.astream.call_args.args[0]
     assert set(turn_input) == {
         "workspace_id",
         "agent_id",
@@ -257,7 +292,7 @@ async def test_thread_config_uses_canonical_thread_id() -> None:
         content="Hi",
     )
     await _drain_tasks(service)
-    thread_cfg = graph.ainvoke.call_args.kwargs["config"]
+    thread_cfg = graph.astream.call_args.kwargs["config"]
     assert thread_cfg == {"configurable": {"thread_id": make_thread_id("ws-42", "conv-99")}}
 
 
@@ -357,3 +392,165 @@ async def test_background_run_has_workspace_context() -> None:
 def test_service_requires_a_graph() -> None:
     with pytest.raises(TypeError):
         MessageService()  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("text", ["Hello, world!", "مرحبا بالعالم!", ""])
+def test_iter_text_deltas_preserves_text(text: str) -> None:
+    assert "".join(_iter_text_deltas(text)) == text
+
+
+@pytest.mark.asyncio
+async def test_widget_stream_emits_retrieval_deltas_and_full_final_envelope() -> None:
+    text = "Hello, world! مرحبا بك."
+    retrieval = TraceEvent(
+        event_type=EventType.RETRIEVAL_COMPLETED.value,
+        data={"sources": [], "chunk_count": 0},
+    )
+    final = TraceEvent(
+        event_type=EventType.MESSAGE_FINAL.value,
+        data={"message_id": "message-1", "text": text, "citations": []},
+    )
+    chunks = list(_iter_text_deltas(text))
+    service, graph = _make_service_graph(
+        _stream_updates(
+            {"retriever": {"execution_trace": [retrieval]}},
+            {"responder": {"execution_trace": [final]}},
+        )
+    )
+    events_task = asyncio.create_task(_collect_events(service.event_bus, 2 + len(chunks)))
+    await asyncio.sleep(0)
+
+    job = await _submit(service, graph)
+    await _drain_tasks(service)
+    events = await events_task
+
+    assert [event.type for event in events] == [
+        EventType.RETRIEVAL_COMPLETED,
+        *([EventType.MESSAGE_DELTA] * len(chunks)),
+        EventType.MESSAGE_FINAL,
+    ]
+    assert "".join(event.data["text"] for event in events[1:-1]) == text
+    final_envelope = events[-1]
+    assert final_envelope.data == final.data
+    assert final_envelope.workspace_id == job.workspace_id
+    assert final_envelope.agent_id == job.agent_id
+    assert final_envelope.conversation_id == job.conversation_id
+    assert final_envelope.job_id == job.job_id
+    assert final_envelope.sub_agent_id == DEFAULT_SUB_AGENT_ID
+    assert final_envelope.seq == len(events)
+    assert final_envelope.event_id
+    assert final_envelope.ts is not None
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_stream_does_not_emit_message_deltas() -> None:
+    retrieval = TraceEvent(event_type=EventType.RETRIEVAL_COMPLETED.value)
+    final = TraceEvent(
+        event_type=EventType.MESSAGE_FINAL.value,
+        data={"text": "No deltas for WhatsApp."},
+    )
+    service, graph = _make_service_graph(
+        _stream_updates(
+            {"retriever": {"execution_trace": [retrieval]}},
+            {"responder": {"execution_trace": [final]}},
+        )
+    )
+    events_task = asyncio.create_task(_collect_events(service.event_bus, 2))
+    await asyncio.sleep(0)
+
+    await _submit(service, graph, channel="whatsapp")
+    await _drain_tasks(service)
+    events = await events_task
+
+    assert [event.type for event in events] == [
+        EventType.RETRIEVAL_COMPLETED,
+        EventType.MESSAGE_FINAL,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_handoff_event_precedes_final_and_its_deltas() -> None:
+    handoff = TraceEvent(
+        event_type=EventType.HANDOFF_REQUESTED.value,
+        data={"reason": "assistance_requested"},
+    )
+    final = TraceEvent(
+        event_type=EventType.MESSAGE_FINAL.value,
+        data={"text": "A human will help."},
+    )
+    chunks = list(_iter_text_deltas(final.data["text"]))
+    service, graph = _make_service_graph(
+        _stream_updates(
+            {"responder": {"execution_trace": [handoff, final]}},
+        )
+    )
+    events_task = asyncio.create_task(_collect_events(service.event_bus, 2 + len(chunks)))
+    await asyncio.sleep(0)
+
+    await _submit(service, graph)
+    await _drain_tasks(service)
+    events = await events_task
+
+    assert [event.type for event in events] == [
+        EventType.HANDOFF_REQUESTED,
+        *([EventType.MESSAGE_DELTA] * len(chunks)),
+        EventType.MESSAGE_FINAL,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_multiple_turns_emit_only_their_own_events() -> None:
+    texts = ("First turn.", "Second turn.")
+    responses = iter(texts)
+
+    async def stream_turns(*args, **kwargs):
+        text = next(responses)
+        yield {
+            "responder": {
+                "execution_trace": [
+                    TraceEvent(
+                        event_type=EventType.MESSAGE_FINAL.value,
+                        data={"text": text},
+                    )
+                ]
+            }
+        }
+
+    expected_count = sum(1 + len(list(_iter_text_deltas(text))) for text in texts)
+    service, graph = _make_service_graph(stream_turns)
+    events_task = asyncio.create_task(_collect_events(service.event_bus, expected_count))
+    await asyncio.sleep(0)
+
+    first_job = await _submit(service, graph, idempotency_key="turn-1")
+    await _drain_tasks(service)
+    second_job = await _submit(service, graph, idempotency_key="turn-2")
+    await _drain_tasks(service)
+    events = await events_task
+
+    final_texts = [
+        event.data.get("text") for event in events if event.type is EventType.MESSAGE_FINAL
+    ]
+    assert final_texts == ["First turn.", "Second turn."]
+    first_event_count = 1 + len(list(_iter_text_deltas(texts[0])))
+    assert all(event.job_id == first_job.job_id for event in events[:first_event_count])
+    assert all(event.job_id == second_job.job_id for event in events[first_event_count:])
+
+
+@pytest.mark.asyncio
+async def test_graph_failure_emits_sanitized_error_event() -> None:
+    service, graph = _make_service_graph(RuntimeError("sensitive exception detail"))
+    events_task = asyncio.create_task(_collect_events(service.event_bus, 1))
+    await asyncio.sleep(0)
+
+    job = await _submit(service, graph)
+    await _drain_tasks(service)
+    (event,) = await events_task
+
+    assert job.status is JobStatus.FAILED
+    assert event.type is EventType.ERROR
+    assert event.data == {
+        "code": ERROR_INTERNAL,
+        "retryable": False,
+        "message": "Internal error",
+    }
+    assert "sensitive exception detail" not in repr(event.data)
