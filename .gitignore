@@ -219,4 +219,5 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-AGENTS.md
+# Agent harness local state (see .agents/README.md)
+.agents/.state/
