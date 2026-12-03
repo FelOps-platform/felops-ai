@@ -29,4 +29,4 @@ jobs:
         run: pytest
 
       - name: Validate Docker Compose config
-        run: docker compose --env-file /dev/null config --quiet
+        run: docker compose -f docker/docker-compose.yml --env-file /dev/null config --quiet

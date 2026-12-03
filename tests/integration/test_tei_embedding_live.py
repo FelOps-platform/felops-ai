@@ -1,10 +1,10 @@
 """Live HuggingFace TEI contract test (task 1.2).
 
-Run with the TEI container from `docker compose`:
+Run with the TEI container from `make up`:
 
-    EMBEDDING_URL=http://localhost:8081 pytest tests/integration/test_tei_embedding_live.py -q
+    EMBEDDING__URL=http://localhost:8081 pytest tests/integration/test_tei_embedding_live.py -q
 
-Skipped when `EMBEDDING_URL` is unset, so the default offline suite stays green.
+Skipped when `EMBEDDING__URL` is unset, so the default offline suite stays green.
 """
 
 from __future__ import annotations
@@ -24,8 +24,8 @@ from tests.unit.ports.test_embedding_contract import (
 )
 
 pytestmark = pytest.mark.skipif(
-    not os.getenv("EMBEDDING_URL"),
-    reason="EMBEDDING_URL is not set; start TEI with `make up`",
+    not os.getenv("EMBEDDING__URL"),
+    reason="EMBEDDING__URL is not set; start TEI with `make up`",
 )
 
 
@@ -43,7 +43,7 @@ class TestTeiEmbeddingModelLive(_EmbeddingModelContract):
 
     @pytest_asyncio.fixture
     async def model(self) -> AsyncIterator[TeiEmbeddingModel]:
-        cfg = Settings().to_tei_config()
+        cfg = Settings().embedding.to_tei_config()
         assert cfg.url is not None
         await _skip_if_tei_unreachable(cfg.url)
 
@@ -56,7 +56,7 @@ class TestTeiEmbeddingModelLive(_EmbeddingModelContract):
 
 @pytest.mark.asyncio
 async def test_live_bge_m3_bilingual_and_non_blocking() -> None:
-    cfg = Settings().to_tei_config()
+    cfg = Settings().embedding.to_tei_config()
     assert cfg.url is not None
     await _skip_if_tei_unreachable(cfg.url)
 

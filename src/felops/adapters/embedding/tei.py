@@ -27,7 +27,7 @@ _RETRYABLE_STATUS = frozenset({408, 429})
 class TeiConfig:
     """Connection and model settings for `TeiEmbeddingModel`.
 
-    Constructed centrally by `felops.app.settings.Settings.to_tei_config()`
+    Constructed centrally by `felops.app.settings.Settings.embedding.to_tei_config()`
     (or directly in tests).
     """
 

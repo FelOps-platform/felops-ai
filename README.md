@@ -22,7 +22,8 @@ Not built yet (Phase 1+): `POST /workspaces/{workspace_id}/conversations/{conver
 ## Run it
 
 ```bash
-cp .env.example .env  # optional: Compose has local defaults; needed for API_KEY or custom credentials
+cp .env.example .env                # optional: app secrets (LLM__API_KEY) and host live-test URLs
+cp docker/.env.example docker/.env  # optional: customize Docker Compose ports/profiles/tags
 make up
 curl localhost:8000/health
 ```
@@ -38,10 +39,10 @@ Python 3.12. Tests run offline and need no containers.
 ```bash
 python -m venv .venv
 .venv/bin/pip install -e ".[dev]"   # or: uv sync --frozen --extra dev
-.venv/bin/pytest -m "not live"      # offline tests when .env has an API_KEY
+.venv/bin/pytest -m "not live"      # offline tests when .env has LLM__API_KEY
 .venv/bin/ruff check .
 .venv/bin/lint-imports
-docker compose --env-file /dev/null config --quiet
+docker compose -f docker/docker-compose.yml --env-file /dev/null config --quiet
 ```
 
 ## Layout
@@ -56,6 +57,7 @@ src/felops/
   app/            composition root
   api/            FastAPI transport
   observability/  tracing and metrics (Phase 0 placeholder)
+docker/           Dockerfile, docker-compose.yml and Docker env template
 config/           default settings and subagent config
 prompts/          platform and customer-support prompt templates
 fixtures/         KB, Q&A and catalog fixtures

@@ -1,10 +1,10 @@
 """Live Qdrant contract test (task 1.1).
 
-Run with a Qdrant instance from `docker compose`:
+Run with a Qdrant instance from `make up`:
 
-    QDRANT_URL=http://localhost:6333 .venv/bin/pytest tests/integration -q
+    VECTOR__URL=http://localhost:6333 .venv/bin/pytest tests/integration -q
 
-Skipped when `QDRANT_URL` is unset, so the default offline suite stays green.
+Skipped when `VECTOR__URL` is unset, so the default offline suite stays green.
 The fixture uses a throw-away collection and removes it afterwards.
 """
 
@@ -24,8 +24,8 @@ from tests.unit.ports.test_vector_contract import (
 )
 
 pytestmark = pytest.mark.skipif(
-    not os.getenv("QDRANT_URL"),
-    reason="QDRANT_URL is not set; start Qdrant with `docker compose up -d qdrant`",
+    not os.getenv("VECTOR__URL"),
+    reason="VECTOR__URL is not set; start Qdrant with `make up`",
 )
 
 
@@ -34,7 +34,7 @@ class TestQdrantVectorStoreLive(_VectorStoreContract):
 
     @pytest_asyncio.fixture
     async def store(self) -> AsyncIterator[QdrantVectorStore]:
-        url = os.environ["QDRANT_URL"]
+        url = os.environ["VECTOR__URL"]
         client = AsyncQdrantClient(url=url, timeout=10)
         try:
             await client.collection_exists("__felops_health__")

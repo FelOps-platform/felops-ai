@@ -214,19 +214,22 @@ pytestmark = pytest.mark.live
 
 @pytest.mark.asyncio
 async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> None:
-    api_key = os.getenv("API_KEY", "").strip()
+    api_key = os.getenv("LLM__API_KEY", "").strip()
     if not _valid_api_key(api_key):
-        pytest.skip("API_KEY is missing or is a placeholder")
+        pytest.skip("LLM__API_KEY is missing or is a placeholder")
 
-    embedding_url = os.getenv("EMBEDDING_URL", "http://localhost:8081").strip()
+    embedding_url = os.getenv("EMBEDDING__URL", "http://localhost:8081").strip()
     embedding_url = embedding_url or "http://localhost:8081"
-    qdrant_url = os.getenv("QDRANT_URL", "http://localhost:6333").strip()
+    qdrant_url = os.getenv("VECTOR__URL", "http://localhost:6333").strip()
     qdrant_url = qdrant_url or "http://localhost:6333"
-    settings = Settings(embedding_url=embedding_url, qdrant_url=qdrant_url)
+    settings = Settings(
+        embedding={"url": embedding_url},
+        vector={"url": qdrant_url},
+    )
 
     await _probe_qdrant(
         qdrant_url,
-        api_key=settings.qdrant_api_key,
+        api_key=settings.vector.api_key,
         timeout=settings.vector.timeout,
     )
     await _probe_tei(embedding_url)
@@ -249,8 +252,8 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
     collection_may_exist = False
 
     try:
-        embedding = TeiEmbeddingModel(settings.to_tei_config())
-        base_qdrant_config = settings.to_qdrant_config()
+        embedding = TeiEmbeddingModel(settings.embedding.to_tei_config())
+        base_qdrant_config = settings.vector.to_qdrant_config()
         vector_store = QdrantVectorStore(
             QdrantConfig(
                 url=qdrant_url,
@@ -262,7 +265,7 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
         )
         admin_client = AsyncQdrantClient(
             url=qdrant_url,
-            api_key=settings.qdrant_api_key,
+            api_key=settings.vector.api_key,
             timeout=settings.vector.timeout,
         )
         pipeline = IngestionPipeline(
@@ -306,7 +309,7 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
             assert all(chunk.content.strip() for chunk in direct_chunks)
             assert {chunk.chunk_id for chunk in direct_chunks} <= ingested_ids[locale]
 
-        provider_name = os.getenv("LLM_PROVIDER", "groq").strip() or "groq"
+        provider_name = os.getenv("LLM__PROVIDER", "groq").strip() or "groq"
         model = os.getenv("FELOPS_LIVE_LLM_MODEL", "openai/gpt-oss-20b").strip()
         model = model or "openai/gpt-oss-20b"
         llm = _ObservedLLM(

@@ -32,13 +32,14 @@ def _isolate_developer_dotenv(
     monkeypatch.chdir(tmp_path)
     for key in (
         "FELOPS_CONFIG_PATH",
-        "API_KEY",
-        "LLM_PROVIDER",
-        "LLM_MODEL",
+        "EMBEDDING__URL",
+        "VECTOR__URL",
+        "LLM__API_KEY",
         "LLM__PROVIDER",
         "LLM__MODEL",
         "PROMPTS__SOURCE",
         "PROMPTS__ROOT",
+        "AUTH__BACKEND_IDENTITY_TOKEN",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -56,15 +57,15 @@ def _capture_graph_build(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
 
 
 def _unconfigured_settings(monkeypatch: pytest.MonkeyPatch) -> Settings:
-    monkeypatch.delenv("API_KEY", raising=False)
-    monkeypatch.delenv("LLM_PROVIDER", raising=False)
-    monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.delenv("LLM__API_KEY", raising=False)
+    monkeypatch.delenv("LLM__PROVIDER", raising=False)
+    monkeypatch.delenv("LLM__MODEL", raising=False)
     return Settings(_env_file=None)
 
 
 def test_init_container(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("EMBEDDING_URL", raising=False)
-    monkeypatch.delenv("QDRANT_URL", raising=False)
+    monkeypatch.delenv("EMBEDDING__URL", raising=False)
+    monkeypatch.delenv("VECTOR__URL", raising=False)
     settings = _unconfigured_settings(monkeypatch)
     container = init_container(settings=settings)
     assert isinstance(container, Container)
@@ -103,7 +104,7 @@ def test_init_container_file_prompt_store_resolves_shipped_persona_and_wizard(
 
     store = captured["prompt_store"]
     assert isinstance(store, FilePromptStore)
-    assert settings.resolve_prompts_root() == prompts_root.resolve()
+    assert settings.prompts.resolve_root() == prompts_root.resolve()
     context = PromptContext(
         workspace_id="ws-test", agent_id="agent-test", sub_agent_id="customer_support"
     )
@@ -142,9 +143,9 @@ async def test_init_container_missing_prompt_root_keeps_graph_operational(
 def test_init_container_auto_wires_litellm_and_file_prompts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("API_KEY", "test-api-key")
-    monkeypatch.setenv("LLM_PROVIDER", "openai")
-    monkeypatch.setenv("LLM_MODEL", "gpt-4o-mini")
+    monkeypatch.setenv("LLM__API_KEY", "test-api-key")
+    monkeypatch.setenv("LLM__PROVIDER", "openai")
+    monkeypatch.setenv("LLM__MODEL", "gpt-4o-mini")
     settings = Settings(_env_file=None)
     captured = _capture_graph_build(monkeypatch)
 
@@ -167,8 +168,8 @@ def test_init_container_auto_wires_litellm_and_file_prompts(
 def test_init_container_auto_wires_dense_retriever_from_resolved_adapters(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("EMBEDDING_URL", raising=False)
-    monkeypatch.delenv("QDRANT_URL", raising=False)
+    monkeypatch.delenv("EMBEDDING__URL", raising=False)
+    monkeypatch.delenv("VECTOR__URL", raising=False)
     embedding = object()
     vector_store = object()
     captured = _capture_graph_build(monkeypatch)
@@ -194,8 +195,8 @@ def test_init_container_does_not_auto_wire_retriever_without_both_adapters(
     embedding: object | None,
     vector_store: object | None,
 ) -> None:
-    monkeypatch.delenv("EMBEDDING_URL", raising=False)
-    monkeypatch.delenv("QDRANT_URL", raising=False)
+    monkeypatch.delenv("EMBEDDING__URL", raising=False)
+    monkeypatch.delenv("VECTOR__URL", raising=False)
     captured = _capture_graph_build(monkeypatch)
 
     init_container(
@@ -210,15 +211,15 @@ def test_init_container_does_not_auto_wire_retriever_without_both_adapters(
 def test_init_container_explicit_adapters_override_auto_retriever_and_reach_graph(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("EMBEDDING_URL", raising=False)
-    monkeypatch.delenv("QDRANT_URL", raising=False)
+    monkeypatch.delenv("EMBEDDING__URL", raising=False)
+    monkeypatch.delenv("VECTOR__URL", raising=False)
     embedding = object()
     vector_store = object()
     explicit_retriever = object()
     llm = object()
     prompt_store = object()
-    monkeypatch.setenv("API_KEY", "test-api-key")
-    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("LLM__API_KEY", "test-api-key")
+    monkeypatch.setenv("LLM__PROVIDER", "openai")
     captured = _capture_graph_build(monkeypatch)
 
     init_container(
@@ -245,13 +246,13 @@ def test_init_container_leaves_ingestion_unconfigured_without_both_urls(
     qdrant_url: str | None,
 ) -> None:
     if embedding_url is None:
-        monkeypatch.delenv("EMBEDDING_URL", raising=False)
+        monkeypatch.delenv("EMBEDDING__URL", raising=False)
     else:
-        monkeypatch.setenv("EMBEDDING_URL", embedding_url)
+        monkeypatch.setenv("EMBEDDING__URL", embedding_url)
     if qdrant_url is None:
-        monkeypatch.delenv("QDRANT_URL", raising=False)
+        monkeypatch.delenv("VECTOR__URL", raising=False)
     else:
-        monkeypatch.setenv("QDRANT_URL", qdrant_url)
+        monkeypatch.setenv("VECTOR__URL", qdrant_url)
 
     assert init_container(settings=_unconfigured_settings(monkeypatch)).ingestion is None
 
@@ -259,8 +260,8 @@ def test_init_container_leaves_ingestion_unconfigured_without_both_urls(
 def test_init_container_wires_ingestion_with_configured_fetch_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("EMBEDDING_URL", "http://tei:80")
-    monkeypatch.setenv("QDRANT_URL", "http://qdrant:6333")
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
     settings = Settings(
         _env_file=None,
         ingestion=IngestionSettings(
@@ -289,7 +290,7 @@ def test_init_container_wires_ingestion_with_configured_fetch_settings(
 
 
 def test_init_container_wires_tei_when_embedding_url_set(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("EMBEDDING_URL", "http://tei:80")
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
     container = init_container(settings=_unconfigured_settings(monkeypatch))
     assert isinstance(container.embedding, TeiEmbeddingModel)
     assert container.embedding.model_id == "BAAI/bge-m3"
@@ -297,14 +298,14 @@ def test_init_container_wires_tei_when_embedding_url_set(monkeypatch: pytest.Mon
 
 
 def test_init_container_wires_qdrant_when_qdrant_url_set(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("QDRANT_URL", "http://qdrant:6333")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
     container = init_container(settings=_unconfigured_settings(monkeypatch))
     assert isinstance(container.vector_store, QdrantVectorStore)
 
 
 def test_get_graph_dependency(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    monkeypatch.delenv("EMBEDDING_URL", raising=False)
-    monkeypatch.delenv("API_KEY", raising=False)
+    monkeypatch.delenv("EMBEDDING__URL", raising=False)
+    monkeypatch.delenv("LLM__API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
     with TestClient(app):
         req = Request({"type": "http", "app": app})
@@ -313,7 +314,7 @@ def test_get_graph_dependency(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
 
 def test_get_embedding_model_dependency(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("EMBEDDING_URL", "http://tei:80")
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
     with TestClient(app):
         req = Request({"type": "http", "app": app})
         emb = get_embedding_model(req)
@@ -321,7 +322,7 @@ def test_get_embedding_model_dependency(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_get_vector_store_dependency(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("QDRANT_URL", "http://qdrant:6333")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
     with TestClient(app):
         req = Request({"type": "http", "app": app})
         vs = get_vector_store(req)
@@ -331,9 +332,9 @@ def test_get_vector_store_dependency(monkeypatch: pytest.MonkeyPatch):
 def test_lifespan_shutdown_closes_embedding_and_vector_store(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-    monkeypatch.setenv("EMBEDDING_URL", "http://tei:80")
-    monkeypatch.setenv("QDRANT_URL", "http://qdrant:6333")
-    monkeypatch.delenv("API_KEY", raising=False)
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    monkeypatch.delenv("LLM__API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
 
     closed: list[str] = []

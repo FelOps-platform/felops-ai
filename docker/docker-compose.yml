@@ -1,7 +1,7 @@
 x-tei-common: &tei-common
   command:
     - "--model-id"
-    - "${EMBEDDING_MODEL_ID:-BAAI/bge-m3}"
+    - "${TEI_MODEL_ID:-BAAI/bge-m3}"
     - "--pooling"
     - "cls"
     - "--auto-truncate"
@@ -62,7 +62,7 @@ services:
 
   mock-mcp:
     build:
-      context: .
+      context: ..
       dockerfile: mocks/mock_mcp/Dockerfile
     ports:
       - "9000:9000"
@@ -73,7 +73,7 @@ services:
 
   mock-backend:
     build:
-      context: .
+      context: ..
       dockerfile: mocks/mock_backend/Dockerfile
     environment:
       AI_SERVICE_URL: http://api:8000
@@ -87,24 +87,30 @@ services:
       retries: 10
 
   api:
-    build: .
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    env_file:
+      - path: ../.env
+        required: false
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-felops}:${POSTGRES_PASSWORD:-felops_dev}@postgres:5432/${POSTGRES_DB:-felops}}
-      QDRANT_URL: http://qdrant:6333
-      MOCK_MCP_URL: http://mock-mcp:9000
-      BACKEND_URL: http://mock-backend:8080
-      BACKEND_IDENTITY_TOKEN: ${BACKEND_IDENTITY_TOKEN:-dev_backend_token}
-      AI_IDENTITY_TOKEN: ${AI_IDENTITY_TOKEN:-dev_ai_token}
-      API_KEY: ${API_KEY:-}
-      LLM_PROVIDER: ${LLM_PROVIDER:-}
-      # Hardcoded container-internal URL; .env keeps the host-side
-      # http://localhost:8081 for live tests.
-      EMBEDDING_URL: http://tei:80
-      EMBEDDING_MODEL_ID: ${EMBEDDING_MODEL_ID:-BAAI/bge-m3}
+      - DATABASE_URL=${DATABASE_URL:-postgresql://${POSTGRES_USER:-felops}:${POSTGRES_PASSWORD:-felops_dev}@postgres:5432/${POSTGRES_DB:-felops}}
+      # Container-internal URLs override any localhost URLs from ../.env.
+      - VECTOR__URL=http://qdrant:6333
+      - EMBEDDING__URL=http://tei:80
+      - EMBEDDING__MODEL_ID=${TEI_MODEL_ID:-BAAI/bge-m3}
+      - MOCK_MCP_URL=http://mock-mcp:9000
+      - BACKEND_URL=http://mock-backend:8080
+      - AUTH__BACKEND_IDENTITY_TOKEN=${BACKEND_IDENTITY_TOKEN:-dev_backend_token}
+      - AI_IDENTITY_TOKEN=${AI_IDENTITY_TOKEN:-dev_ai_token}
+      # Pass host-shell LLM overrides through only when explicitly exported.
+      - LLM__API_KEY
+      - LLM__PROVIDER
+      - LLM__MODEL
       # Development ingestion fetch access for the local mock backend.
-      INGESTION__FETCH__REQUIRE_HTTPS: "false"
-      INGESTION__FETCH__ALLOWED_HOSTS: '["mock-backend"]'
-      INGESTION__FETCH__ALLOW_PRIVATE_HOSTS: '["mock-backend"]'
+      - INGESTION__FETCH__REQUIRE_HTTPS=false
+      - 'INGESTION__FETCH__ALLOWED_HOSTS=["mock-backend"]'
+      - 'INGESTION__FETCH__ALLOW_PRIVATE_HOSTS=["mock-backend"]'
     ports:
       - "8000:8000"
     depends_on:
