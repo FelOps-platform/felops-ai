@@ -7,7 +7,7 @@ description: "Use when preparing a pull request description from a finished chan
 
 Write the description in the shape the team's merged pull requests use:
 
-- **Title:** the Execution Plan task ID and a short name, for example `Retriever v0: dense top-k with citations (task 1.4)`.
+- **Title:** a conventional-commit type and scope, a short description, and the Execution Plan task ID, for example `feat(prompts): customer_support persona and wizard block templates (task 1.6)`.
 - **Summary:** what changes and why, with `closes #<issue>` when an issue exists.
 - **Changes:** the key changes, grouped by area. Add a Mermaid diagram when the graph or a flow changes.
 - **Verification:** exact commands and outcomes (ruff, lint-imports, pytest, Compose config, the

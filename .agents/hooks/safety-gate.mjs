@@ -26,9 +26,15 @@ const checks = [
     /\bdocker[\s-]+compose\b[^\n]*\bdown\b[^\n]*\s(?:-v|--volumes)\b/i,
     "Deleting Compose volumes (Postgres, Qdrant, model cache) requires explicit authorization.",
   ],
-  [/\bmake\s+reset\b/i, "make reset deletes the Compose volumes and requires explicit authorization."],
-  [/\bdocker\s+volume\s+(?:rm|prune)\b/i, "Deleting Docker volumes requires explicit authorization."],
-  [/\brm\s+-[rf]{1,2}\b/i, "Recursive deletion requires explicit authorization."],
+  [/\bmake\b[^\n]*\breset\b/i, "make reset deletes the Compose volumes and requires explicit authorization."],
+  [
+    /\bdocker\s+(?:volume\s+(?:rm|prune)|system\s+prune\b[^\n]*--volumes)\b/i,
+    "Deleting Docker volumes requires explicit authorization.",
+  ],
+  [
+    /\brm\b[^\n]*\s(?:-[a-z]*[rf][a-z]*|--recursive|--force)\b/i,
+    "Recursive or forced deletion requires explicit authorization.",
+  ],
   [/\bRemove-Item\b[^\n]*-Recurse\b/i, "Recursive deletion requires explicit authorization."],
   [/\bsudo\b/i, "Elevated privileges require explicit authorization."],
   [/\bdocker\s+push\b/i, "Publishing container images requires explicit authorization."],

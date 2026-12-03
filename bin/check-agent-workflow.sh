@@ -43,8 +43,9 @@ const field = (fm, key) => {
   return raw && raw.startsWith('"') && raw.endsWith('"') ? raw.slice(1, -1) : raw;
 };
 
-for (const file of ['.agents/lib/doc-reminder-rules.mjs', '.agents/hooks/doc-reminder.mjs', '.agents/hooks/safety-gate.mjs',
-  '.claude/hooks/doc-reminder.mjs', '.cursor/hooks/doc-reminder.mjs', '.opencode/plugins/doc-reminder/index.mjs']) {
+const hookFiles = ['.agents/lib/doc-reminder-rules.mjs', '.agents/hooks/doc-reminder.mjs', '.agents/hooks/safety-gate.mjs',
+  '.claude/hooks/doc-reminder.mjs', '.cursor/hooks/doc-reminder.mjs', '.opencode/plugins/doc-reminder/index.mjs'];
+for (const file of hookFiles) {
   execFileSync('node', ['--check', file]);
 }
 
@@ -157,7 +158,7 @@ for (const name of ocCommands) {
 const ocConfig = JSON.parse(read('opencode.json'));
 assert.equal(ocConfig.$schema, 'https://opencode.ai/config.json');
 const asks = new Set(ocConfig.permissions.filter((rule) => rule.effect === 'ask').map((rule) => rule.resource));
-for (const pattern of ['git push *', 'git merge *', 'git reset --hard *', 'gh pr merge *', '*compose*down*-v*', 'make reset*', 'uv publish*']) {
+for (const pattern of ['git push *', 'git merge *', 'git reset --hard *', 'gh pr merge *', '*compose*down*-v*', '*make*reset*', 'uv publish*']) {
   assert.ok(asks.has(pattern), `opencode.json: missing ask rule for ${pattern}`);
 }
 
@@ -195,5 +196,17 @@ for (const file of ['.agents/hooks/doc-reminder.mjs', '.claude/hooks/doc-reminde
   assert.ok(lineCount(file) <= 40, `${file}: keep hook adapters <= 40 lines`);
 }
 
-console.log('Agent harness: canonical layout, thin adapters and hook wiring passed.');
+// --- Harness files must be tracked by git, not merely present in this checkout
+// (the repo's Python .gitignore ignores every lib/ directory, for example).
+if (existsSync('.git')) {
+  const trackedFiles = new Set(execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' }).split('\0'));
+  const needed = ['AGENTS.md', 'CLAUDE.md', 'opencode.json', '.agents/README.md', '.agents/hooks.json', '.claude/settings.json',
+    '.cursor/hooks.json', ...hookFiles, ...skillFiles,
+    ...roles.flatMap((role) => ['.agents/roles', '.agents/agents', '.claude/agents', '.cursor/agents', '.opencode/agents'].map((dir) => `${dir}/${role}.md`)),
+    ...ocCommands.map((name) => `.opencode/commands/${name}.md`)];
+  const untracked = needed.filter((file) => !trackedFiles.has(file));
+  assert.deepEqual(untracked, [], `harness files are not tracked by git (check .gitignore): ${untracked.join(', ')}`);
+}
+
+console.log('Agent harness: canonical layout, thin adapters, hook wiring and tracked files passed.');
 NODE

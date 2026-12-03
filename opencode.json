@@ -28,7 +28,7 @@
     },
     {
       "action": "shell",
-      "resource": "make reset*",
+      "resource": "*make*reset*",
       "effect": "ask"
     },
     {
