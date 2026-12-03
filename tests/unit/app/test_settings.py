@@ -49,7 +49,7 @@ def test_loads_defaults_from_default_yaml() -> None:
     assert settings.vector.api_key is None
 
     assert settings.llm.provider == "groq"
-    assert settings.llm.model is None
+    assert settings.llm.model == "openai/gpt-oss-20b"
     assert settings.llm.api_key is None
     assert settings.llm.timeout == 30.0
     assert settings.llm.tools is True
