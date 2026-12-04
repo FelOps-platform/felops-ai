@@ -15,15 +15,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.graph = container.graph
     app.state.embedding = container.embedding
     app.state.vector_store = container.vector_store
+    app.state.connector = container.connector
     app.state.knowledge_sources = container.knowledge_sources
 
     try:
         async with AsyncExitStack() as stack:
             # AsyncExitStack runs callbacks LIFO: message_service shuts down first
             # (cancels in-flight jobs), then knowledge_sources (stops background
-            # ingestion), then embedding, then vector_store.
+            # ingestion), then embedding, vector_store, and connector.
             for adapter in reversed(
-                (container.knowledge_sources, container.embedding, container.vector_store)
+                (
+                    container.knowledge_sources,
+                    container.embedding,
+                    container.vector_store,
+                    container.connector,
+                )
             ):
                 close_fn = getattr(adapter, "close", None)
                 if callable(close_fn):
@@ -35,6 +41,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.graph = None
         app.state.embedding = None
         app.state.vector_store = None
+        app.state.connector = None
         app.state.knowledge_sources = None
 
 
