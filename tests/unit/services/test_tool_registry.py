@@ -336,3 +336,19 @@ def test_duplicate_sub_agent_manifests_are_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="duplicate sub_agent_id"):
         load_subagent_specs(tmp_path)
+
+
+def test_agent_and_manifest_ids_reject_blank_whitespace() -> None:
+    with pytest.raises(ValidationError):
+        AgentRef(agent_id="   ")
+    with pytest.raises(ValidationError):
+        AgentRef(agent_id="agent-1", sub_agent_id="  ")
+    with pytest.raises(ValidationError):
+        SubAgentSpec(sub_agent_id="  ", predefined_tool_ids=("lookup_order",))
+    with pytest.raises(ValidationError):
+        SubAgentSpec(sub_agent_id="customer_support", predefined_tool_ids=("   ",))
+    with pytest.raises(ValidationError, match="duplicate predefined tool_id"):
+        SubAgentSpec(
+            sub_agent_id="customer_support",
+            predefined_tool_ids=("lookup_order", " lookup_order "),
+        )

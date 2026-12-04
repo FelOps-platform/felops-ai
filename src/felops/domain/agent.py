@@ -11,9 +11,11 @@ V1 constants:
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+_NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 # V1 constants
 
@@ -34,8 +36,8 @@ class AgentRef(BaseModel, frozen=True):
     The type is future-proof for multi-sub-agent without a schema change.
     """
 
-    agent_id: str = Field(min_length=1)
-    sub_agent_id: str = Field(default=DEFAULT_SUB_AGENT_ID, min_length=1)
+    agent_id: _NonEmptyStr
+    sub_agent_id: _NonEmptyStr = DEFAULT_SUB_AGENT_ID
     audience: Literal["external", "internal"] = Field(default=DEFAULT_AUDIENCE)
 
 
@@ -53,16 +55,14 @@ class SubAgentSpec(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    sub_agent_id: str = Field(min_length=1)
+    sub_agent_id: _NonEmptyStr
     audience: Literal["external", "internal"] = Field(default=DEFAULT_AUDIENCE)
-    predefined_tool_ids: tuple[str, ...]
+    predefined_tool_ids: tuple[_NonEmptyStr, ...]
 
     @model_validator(mode="after")
     def _check_predefined_tool_ids(self) -> SubAgentSpec:
         seen: set[str] = set()
         for tool_id in self.predefined_tool_ids:
-            if not tool_id:
-                raise ValueError("predefined_tool_ids must not contain empty ids")
             if tool_id in seen:
                 raise ValueError(f"duplicate predefined tool_id: {tool_id}")
             seen.add(tool_id)
