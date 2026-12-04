@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.12.*"
 
 [[package]]
@@ -249,6 +249,7 @@ source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "httpx" },
+    { name = "jsonschema" },
     { name = "langchain-core" },
     { name = "langgraph" },
     { name = "litellm" },
@@ -274,6 +275,7 @@ requires-dist = [
     { name = "httpx", specifier = "==0.28.1" },
     { name = "httpx2", marker = "extra == 'dev'", specifier = "==2.15.1" },
     { name = "import-linter", marker = "extra == 'dev'", specifier = "==2.15" },
+    { name = "jsonschema", specifier = "==4.26.0" },
     { name = "langchain-core", specifier = "==1.6.12" },
     { name = "langgraph", specifier = "==1.2.16" },
     { name = "litellm", specifier = "==1.106.4" },
