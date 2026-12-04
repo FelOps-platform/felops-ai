@@ -1,56 +1,184 @@
-"""Responder node — P0 stub (§6.2, §6.3).
+"""Responder node — P1 final response formatting and P0 stub compatibility (§6.2, §6.3).
 
-In P0 returns a canned AIMessage so the walking skeleton has an
-observable output without a live LLM.
+In P0 (``llm_configured=False`` and no draft/handoff/route override), returns
+``CANNED_REPLY`` so the walking skeleton remains observable without a live LLM.
 
-In P1 (task 1.5/1.6) this node calls:
-  - PromptStore.resolve("responder", ctx)  to get the persona template
-  - LLMProvider.complete(req)              to generate the real reply
-  - emits message.delta + message.final events
+In P1 (``llm_configured=True``), formats the finalized ``AIMessage`` and
+``message.final`` trace event from the deterministic priority chain over
+guardrails, handoff state, route fallbacks, and the reasoner's grounded draft.
 
-Import rule: only felops.domain and felops.ports are imported here.
-The LLMProvider and PromptStore ports are injected by the container (P0: app/container.py)
-and passed through graph config — NOT imported directly.
+Event emission (§7.2):
+  - ``handoff.requested`` with ``{reason}`` is emitted **before** ``message.final``
+    whenever ``state.handoff`` is set.  Guardrails-blocked and task-fallback
+    branches carry no ``handoff`` in state and therefore do not emit this event.
+  - ``message.final`` with ``{message_id, text, citations}`` is always emitted.
+
+Import rule: only ``felops.domain`` and ``felops.ports`` (plus ``langchain_core``,
+``langgraph``, and stdlib) may be imported here.
 """
 
 from __future__ import annotations
 
+import re
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from langchain_core.messages import AIMessage
 
+from felops.domain.agent import HandoffReason
 from felops.domain.events import EventType
 from felops.domain.state import AgentState, TraceEvent
+from felops.orchestrator.nodes._message_utils import latest_human_text
 
-# P0 canned reply — replaced by a real LLM call in P1.
+# P0 canned reply — preserved when LLM is not configured and no draft/fallback applies.
 CANNED_REPLY = "I received your message. (stub reply — LLM not wired yet)"
 
+_ARABIC_SCRIPT_RE = re.compile(r"[\u0600-\u06FF]")
 
-def responder(state: AgentState) -> dict[str, Any]:
-    """Append a canned AIMessage and record a trace event.
+_MESSAGES: dict[str, dict[str, str]] = {
+    "blocked": {
+        "en": (
+            "I cannot process that request as written. "
+            "Please rephrase your question or ask to speak with a human agent."
+        ),
+        "ar": (
+            "لا يمكنني معالجة هذا الطلب بصيغته الحالية. "
+            "يرجى إعادة صياغة سؤالك أو طلب التحدث مع أحد موظفي الدعم."
+        ),
+    },
+    "assistance_requested": {
+        "en": "I'll connect you with a human support specialist who can assist you further.",
+        "ar": "سأقوم بتحويلك إلى أحد ممثلي خدمة العملاء لمساعدتك بشكل أفضل.",
+    },
+    "low_confidence": {
+        "en": (
+            "I don't have enough verified information to answer that accurately. "
+            "A human specialist can help you with this."
+        ),
+        "ar": (
+            "لا تتوفر لدي معلومات مؤكدة كافية للإجابة عن ذلك بدقة. "
+            "يمكن لأحد موظفي الدعم مساعدتك في هذا الأمر."
+        ),
+    },
+    "handoff_generic": {
+        "en": "I'm handing this conversation over to a human specialist to assist you.",
+        "ar": "سأقوم بتحويل هذه المحادثة إلى أحد المختصين لمساعدتك.",
+    },
+    "task_fallback": {
+        "en": (
+            "I can't perform that action automatically yet. "
+            "Please contact support if you need help completing it."
+        ),
+        "ar": (
+            "لا يمكنني تنفيذ هذا الإجراء تلقائيًا في الوقت الحالي. "
+            "يُرجى التواصل مع الدعم إذا كنت بحاجة إلى مساعدة."
+        ),
+    },
+    "clarification": {
+        "en": "Could you please share what you need help with today?",
+        "ar": "هل يمكنك توضيح كيف يمكنني مساعدتك اليوم؟",
+    },
+    "greeting": {
+        "en": "Hello! How can I help you today?",
+        "ar": "مرحبًا! كيف يمكنني مساعدتك اليوم؟",
+    },
+}
 
-    The ``message.final`` TraceEvent data follows §7.2 of the new
-    architecture and ``ai-service-contract.md``: ``message_id`` identifies
-    the message, ``text`` contains its rendered content, and ``citations``
-    contains citation metadata. Envelope-level identity fields such as
-    workspace, agent, and sub-agent IDs are not included in this data.
 
-    Writes to:
-      messages         (add_messages reducer appends the new AIMessage)
-      execution_trace  (operator.add reducer appends the TraceEvent)
-    """
-    message_id = str(uuid.uuid4())
-    reply = AIMessage(content=CANNED_REPLY, id=message_id)
-    trace = TraceEvent(
-        event_type=EventType.MESSAGE_FINAL.value,
-        data={
-            "message_id": message_id,
-            "text": CANNED_REPLY,
-            "citations": [],
-        },
-    )
-    return {
-        "messages": [reply],
-        "execution_trace": [trace],
-    }
+def _localized(key: str, *, is_arabic: bool) -> str:
+    lang = "ar" if is_arabic else "en"
+    return _MESSAGES[key][lang]
+
+
+def _select_reply(
+    state: AgentState,
+    *,
+    llm_configured: bool,
+) -> tuple[str, list[dict[str, Any]]]:
+    human_text = latest_human_text(state, separator="\n")
+    # TODO(P2): fall back to draft_answer or prior human turns when the latest
+    # message is short/script-neutral (for example an order number or name).
+    is_arabic = bool(_ARABIC_SCRIPT_RE.search(human_text))
+
+    if state.guardrails_blocked:
+        return _localized("blocked", is_arabic=is_arabic), []
+
+    if state.handoff == HandoffReason.ASSISTANCE_REQUESTED:
+        return _localized("assistance_requested", is_arabic=is_arabic), []
+
+    if state.handoff == HandoffReason.LOW_CONFIDENCE:
+        return _localized("low_confidence", is_arabic=is_arabic), []
+
+    if state.handoff is not None:
+        return _localized("handoff_generic", is_arabic=is_arabic), []
+
+    if state.route == "task":
+        return _localized("task_fallback", is_arabic=is_arabic), []
+
+    if state.route == "greeting":
+        if not human_text.strip():
+            return _localized("clarification", is_arabic=is_arabic), []
+        return _localized("greeting", is_arabic=is_arabic), []
+
+    if isinstance(state.draft_answer, str) and state.draft_answer.strip():
+        return state.draft_answer, list(state.citations)
+
+    if not llm_configured:
+        return CANNED_REPLY, []
+
+    return _localized("low_confidence", is_arabic=is_arabic), []
+
+
+def make_responder_node(
+    *,
+    llm_configured: bool = False,
+) -> Callable[[AgentState], dict[str, Any]]:
+    """Create a responder node with P0 stub or P1 fallback behavior."""
+
+    def responder_node(state: AgentState) -> dict[str, Any]:
+        """Append a finalized AIMessage and record trace events.
+
+        Trace events (in order, §7.2):
+          1. ``handoff.requested`` with ``{reason}`` — only when ``state.handoff``
+             is set (i.e. any branch that hands off to a human specialist).
+          2. ``message.final`` with ``{message_id, text, citations}`` — always.
+
+        Guardrails-blocked and task-fallback branches carry no ``handoff`` in
+        state and therefore emit only ``message.final``.
+        """
+        text, citations = _select_reply(state, llm_configured=llm_configured)
+        message_id = str(uuid.uuid4())
+        reply = AIMessage(content=text, id=message_id)
+
+        trace_events: list[TraceEvent] = []
+
+        # §7.2: emit handoff.requested before message.final on any human handoff.
+        if state.handoff is not None:
+            trace_events.append(
+                TraceEvent(
+                    event_type=EventType.HANDOFF_REQUESTED.value,
+                    data={"reason": state.handoff.value},
+                )
+            )
+
+        trace_events.append(
+            TraceEvent(
+                event_type=EventType.MESSAGE_FINAL.value,
+                data={
+                    "message_id": message_id,
+                    "text": text,
+                    "citations": citations,
+                },
+            )
+        )
+
+        return {
+            "messages": [reply],
+            "execution_trace": trace_events,
+        }
+
+    return responder_node
+
+
+responder = make_responder_node(llm_configured=False)

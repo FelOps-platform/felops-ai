@@ -1,19 +1,16 @@
-"""File-backed `PromptStore` (dev source, `prompts.source: file`, §5.2).
+"""File-backed `PromptStore` (`prompts/` directory, §5.2).
 
 Layout under the prompts root (the repo's `prompts/` directory):
 
-    prompts/<sub_agent_id>/<name>.md   -> PromptScope.PLATFORM_SUB_AGENT
+    prompts/<sub_agent_id>/<name>.md   -> PromptScope.SUB_AGENT
     prompts/platform/<name>.md         -> PromptScope.PLATFORM
 
-Resolution is the platform half of the §2.3 order: the platform sub-agent
-default wins over the platform default. The two workspace-level scopes belong
-to the Postgres store (P4), where per-workspace overrides live. This store
-holds none, so it cannot return another workspace's override: `workspace_id`
-never selects a file here.
+Resolution checks the sub-agent template first and falls back to the platform
+default (§2.3).
 
 Files are read on every call, so editing a template needs no restart or deploy.
 The version is a content hash, so it is stable, changes whenever the text
-changes, and can be recorded in `config_version`.
+changes, and can be recorded in run traces.
 """
 
 from __future__ import annotations
@@ -23,7 +20,6 @@ import re
 from pathlib import Path
 
 from felops.ports.prompts import (
-    PromptContext,
     PromptNotFound,
     PromptScope,
     PromptVersion,
@@ -49,7 +45,7 @@ def _candidate_paths(
     if sub_agent is not None and sub_agent.casefold() != PLATFORM_DIR:
         candidates.append(
             (
-                PromptScope.PLATFORM_SUB_AGENT,
+                PromptScope.SUB_AGENT,
                 root / sub_agent / f"{name}{TEMPLATE_SUFFIX}",
             )
         )
@@ -87,16 +83,17 @@ class FilePromptStore:
     def __init__(self, root: str | Path) -> None:
         self._root = Path(root)
 
-    def resolve(self, name: str, ctx: PromptContext) -> PromptVersion:
+    def resolve(self, name: str, sub_agent_id: str | None = None) -> PromptVersion:
         _validate_id(name, "prompt name")
 
-        sub_agent = ctx.sub_agent_id
-        if sub_agent is not None:
-            _validate_id(sub_agent, "sub-agent id")
+        if sub_agent_id is not None:
+            _validate_id(sub_agent_id, "sub-agent id")
 
         root = self._root.resolve()
-        for scope, path in _candidate_paths(root, name, sub_agent):
+        for scope, path in _candidate_paths(root, name, sub_agent_id):
             template = _read_template(path, root, name)
             if template is not None:
                 return _build_version(name, template, scope)
-        raise PromptNotFound(f"no prompt template named {name!r} for sub-agent {sub_agent!r}")
+        raise PromptNotFound(
+            f"no prompt template named {name!r} for sub-agent {sub_agent_id!r}"
+        )

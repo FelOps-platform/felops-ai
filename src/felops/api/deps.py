@@ -1,30 +1,20 @@
 from __future__ import annotations
 
 import hmac
-import os
-from contextvars import ContextVar
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Path, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langgraph.graph.state import CompiledStateGraph
 
-from felops.domain.workspace import WorkspaceContext
-
-_workspace_ctx_var: ContextVar[WorkspaceContext | None] = ContextVar(
-    "workspace_context", default=None
-)
+from felops.app.settings import Settings
+from felops.domain.workspace import WorkspaceContext, workspace_ctx_var
+from felops.ports.embedding import EmbeddingModel
+from felops.ports.vector import VectorStore
+from felops.services.knowledge_sources import KnowledgeSourceService
+from felops.services.message_service import MessageService
 
 security = HTTPBearer(auto_error=False)
-
-
-def _read_configured_token(env_var: str) -> str | None:
-    token = os.getenv(env_var)
-    if token is None:
-        return None
-    if not token.strip():
-        return None
-    return token
 
 
 def _matches_bearer_token(
@@ -39,20 +29,29 @@ def _matches_bearer_token(
 
 
 def get_current_workspace_context() -> WorkspaceContext:
-    ctx = _workspace_ctx_var.get()
+    ctx = workspace_ctx_var.get()
     if ctx is None:
         raise RuntimeError("WorkspaceContext has not been initialized for this request.")
     return ctx
 
 
+def get_settings(request: Request) -> Settings:
+    container = getattr(request.app.state, "container", None)
+    if container is not None and getattr(container, "settings", None) is not None:
+        return container.settings
+    return Settings(_env_file=None)
+
+
 async def verify_backend_identity(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Security(security)],
+    settings: Annotated[Settings | None, Depends(get_settings)] = None,
 ) -> None:
-    expected_token = _read_configured_token("BACKEND_IDENTITY_TOKEN")
+    resolved_settings = settings if settings is not None else Settings(_env_file=None)
+    expected_token = resolved_settings.auth.backend_identity_token
     if expected_token is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="BACKEND_IDENTITY_TOKEN is not configured.",
+            detail="AUTH__BACKEND_IDENTITY_TOKEN is not configured.",
         )
     if not _matches_bearer_token(credentials, expected_token):
         raise HTTPException(
@@ -66,13 +65,14 @@ async def get_workspace_context(
     workspace_id: Annotated[str, Path(description="Workspace identifier from path")],
     _: Annotated[None, Depends(verify_backend_identity)],
 ) -> WorkspaceContext:
-    if not workspace_id or not workspace_id.strip():
+    try:
+        ctx = WorkspaceContext(workspace_id=workspace_id)
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="workspace_id path parameter cannot be empty.",
-        )
-    ctx = WorkspaceContext(workspace_id=workspace_id)
-    _workspace_ctx_var.set(ctx)
+            detail="workspace_id must be non-blank and must not contain ':'.",
+        ) from exc
+    workspace_ctx_var.set(ctx)
     return ctx
 
 
@@ -81,3 +81,37 @@ def get_graph(request: Request) -> CompiledStateGraph:
     if graph is None:
         raise RuntimeError("Graph has not been initialized on app.state.")
     return graph
+
+
+def get_embedding_model(request: Request) -> EmbeddingModel:
+    embedding = getattr(request.app.state, "embedding", None)
+    if embedding is None:
+        raise RuntimeError("EmbeddingModel has not been initialized on app.state.")
+    return embedding
+
+
+def get_vector_store(request: Request) -> VectorStore:
+    vector_store = getattr(request.app.state, "vector_store", None)
+    if vector_store is None:
+        raise RuntimeError("VectorStore has not been initialized on app.state.")
+    return vector_store
+
+
+def get_knowledge_sources(request: Request) -> KnowledgeSourceService:
+    service = getattr(request.app.state, "knowledge_sources", None)
+    if service is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="ingestion_not_configured",
+        )
+    return service
+
+
+def get_message_service(request: Request) -> MessageService:
+    container = getattr(request.app.state, "container", None)
+    if container is None:
+        raise RuntimeError("Container has not been initialized on app.state.")
+    svc = getattr(container, "message_service", None)
+    if svc is None:
+        raise RuntimeError("MessageService has not been initialized in the container.")
+    return svc

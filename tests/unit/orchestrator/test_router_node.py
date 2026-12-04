@@ -1,0 +1,298 @@
+"""Unit tests for the deterministic AR+EN router node (task 1.5)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+
+from felops.domain.agent import HandoffReason
+from felops.domain.state import AgentState
+from felops.orchestrator.nodes.router import router
+
+_QA_SEED = Path(__file__).resolve().parents[3] / "fixtures" / "qa" / "qa_seed.jsonl"
+
+
+def _state(
+    *texts: str,
+    conversation_mode: str = "active",
+) -> AgentState:
+    return AgentState(
+        workspace_id="ws-test",
+        agent_id="agent-test",
+        conversation_mode=conversation_mode,
+        messages=[HumanMessage(content=text) for text in texts],
+    )
+
+
+def _load_qa_questions() -> list[tuple[str, str]]:
+    cases: list[tuple[str, str]] = []
+    with _QA_SEED.open(encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            record = json.loads(line)
+            cases.append((f"{record['id']}-en", record["question"]["en"]))
+            cases.append((f"{record['id']}-ar", record["question"]["ar"]))
+    return cases
+
+
+class TestHumanControl:
+    def test_human_control_mode_wins_over_content(self):
+        result = router(_state("How much is delivery?", conversation_mode="human_control"))
+        assert result == {"route": "human_control"}
+
+    def test_human_control_mode_has_no_handoff(self):
+        result = router(_state("hello", conversation_mode="human_control"))
+        assert "handoff" not in result
+
+
+class TestEmptyInput:
+    @pytest.mark.parametrize("text", ["", "   ", "\n\t "])
+    def test_empty_or_whitespace_routes_greeting(self, text):
+        assert router(_state(text)) == {"route": "greeting"}
+
+    def test_no_messages_routes_greeting(self):
+        state = AgentState(workspace_id="ws-test", agent_id="agent-test")
+        assert router(state) == {"route": "greeting"}
+
+
+class TestGreeting:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "hi",
+            "Hello",
+            "hey there",
+            "good morning",
+            "good afternoon!",
+            "good evening",
+            "thanks",
+            "thank you",
+            "bye",
+            "goodbye",
+            "مرحبا",
+            "مرحباً",
+            "أهلا",
+            "اهلا",
+            "أهلاً",
+            "السلام عليكم",
+            "وعليكم السلام",
+            "صباح الخير",
+            "مساء الخير",
+            "شكرا",
+            "شكراً",
+            "شكرًا",
+            "مع السلامة",
+        ],
+    )
+    def test_greetings(self, text):
+        assert router(_state(text)) == {"route": "greeting"}
+
+
+class TestQuestion:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "What is your refund policy?",
+            "How many days do I have to return an item?",
+            "Can I return a wardrobe that has already been assembled?",
+            "Do you ship to the United Kingdom?",
+            "When will I receive my refund after returning an item?",
+            "How can I track my order?",
+            "I placed an order 3 hours ago and it has not shipped. "
+            "Can I still cancel it free of charge?",
+            "Can I still cancel it free of charge?",
+            "what is your refund policy",
+            "tell me about your warranty",
+            "ما هي سياسة الاسترجاع؟",
+            "كم يومًا لدي لإرجاع منتج؟",
+            "هل تشحنون إلى المملكة المتحدة؟",
+            "كيف أتتبع طلبي؟",
+            "متى أستلم المبلغ المسترد بعد إرجاع المنتج؟",
+            "أخبرني عن الضمان",
+            "I need some information about delivery",
+        ],
+    )
+    def test_questions(self, text):
+        assert router(_state(text)) == {"route": "question"}
+
+    def test_greeting_plus_question_routes_question(self):
+        assert router(_state("hello, how much is delivery?")) == {
+            "route": "question"
+        }
+        assert router(_state("مرحبا، كم تكلفة التوصيل؟")) == {"route": "question"}
+
+
+class TestQaSeedQuestions:
+    @pytest.mark.parametrize("case_id,text", _load_qa_questions(), ids=lambda value: value)
+    def test_qa_seed_questions_route_question(self, case_id, text):
+        assert router(_state(text)) == {"route": "question"}
+
+
+class TestTask:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Cancel my order",
+            "cancel my order?",
+            "I want to cancel my order",
+            "refund my order please",
+            "issue a refund for order 123",
+            "Please change my delivery address",
+            "I need to update my phone number",
+            "modify my booking",
+            "book a delivery slot",
+            "send me the invoice",
+            "create a return request",
+            "delete my account",
+            "look up order 123",
+            "lookup order 123",
+            "check my order status",
+            "track my order",
+            "ألغ طلبي",
+            "أريد إلغاء طلبي",
+            "الغاء الطلب",
+            "غيّر عنوان التوصيل",
+            "أريد تعديل الطلب",
+            "احجز موعد التوصيل",
+            "أرسل لي الفاتورة",
+            "أنشئ طلب إرجاع",
+            "تحقق من حالة طلبي",
+            "تتبع طلبي",
+        ],
+    )
+    def test_task_imperatives(self, text):
+        assert router(_state(text)) == {"route": "task"}
+
+    def test_task_beats_greeting(self):
+        assert router(_state("hello, cancel my order")) == {"route": "task"}
+
+
+class TestPoliteActionRequests:
+    """Second-person requests are actions, not capability questions."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Can you cancel my order?",
+            "Could you change my address?",
+            "Would you send me the invoice?",
+            "Will you cancel my order?",
+            "Can you please update my phone number?",
+            "Could you kindly modify my booking?",
+            "Can you help me cancel my order?",
+            "Please cancel my order?",
+            "هل يمكنك إلغاء طلبي؟",
+            "ممكن تعديل عنواني؟",
+            "هل تستطيع إلغاء طلبي؟",
+            "لو سمحت أرسل لي الفاتورة؟",
+        ],
+    )
+    def test_polite_requests_route_task(self, text):
+        assert router(_state(text)) == {"route": "task"}
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("Can you cancel my order?", "task"),
+            ("Could you change my address?", "task"),
+            ("Would you send me the invoice?", "task"),
+            ("هل يمكنك إلغاء طلبي؟", "task"),
+            ("ممكن تعديل عنواني؟", "task"),
+            ("Can I cancel my order?", "question"),
+            ("هل يمكنني إلغاء طلبي؟", "question"),
+        ],
+    )
+    def test_review_regression_cases(self, text, expected):
+        assert router(_state(text)) == {"route": expected}
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Can I cancel my order?",
+            "Could I change my address?",
+            "How do I return an item?",
+            "What is your refund policy?",
+            "Can you tell me your refund policy?",
+            "Can you tell me if I can cancel my order?",
+            "هل يمكنني إلغاء طلبي؟",
+            "هل يمكنني تعديل عنواني؟",
+            "كيف يمكنني إلغاء طلبي؟",
+            "هل يمكنك أن تخبرني بسياسة الاسترجاع؟",
+        ],
+    )
+    def test_capability_and_policy_questions_stay_question(self, text):
+        assert router(_state(text)) == {"route": "question"}
+
+
+class TestAssistanceRequest:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "I want to talk to a human",
+            "let me speak to a representative",
+            "can I speak to someone",
+            "I need a support agent",
+            "أريد التحدث مع موظف",
+            "أريد إنسان",
+            "أحتاج ممثل خدمة العملاء",
+        ],
+    )
+    def test_assistance_requests_route_greeting_with_handoff(self, text):
+        result = router(_state(text))
+        assert result == {
+            "route": "greeting",
+            "handoff": HandoffReason.ASSISTANCE_REQUESTED,
+        }
+
+    def test_assistance_request_beats_task_intent(self):
+        result = router(_state("cancel my order and give me a human"))
+        assert result["route"] == "greeting"
+        assert result["handoff"] == HandoffReason.ASSISTANCE_REQUESTED
+
+
+class TestMessageScanning:
+    def test_latest_human_message_wins_over_assistant_message(self):
+        state = AgentState(
+            workspace_id="ws-test",
+            agent_id="agent-test",
+            messages=[
+                HumanMessage(content="hello"),
+                AIMessage(content="How can I help?"),
+                HumanMessage(content="cancel my order"),
+            ],
+        )
+        assert router(state) == {"route": "task"}
+
+    def test_content_blocks_are_flattened(self):
+        state = AgentState(
+            workspace_id="ws-test",
+            agent_id="agent-test",
+            messages=[
+                HumanMessage(
+                    content=[
+                        {"type": "text", "text": "What is your "},
+                        {"type": "text", "text": "refund policy?"},
+                    ]
+                )
+            ],
+        )
+        assert router(state) == {"route": "question"}
+
+    def test_whitespace_is_collapsed_before_matching(self):
+        assert router(_state("  cancel   my   order  ")) == {"route": "task"}
+
+
+class TestNoTraceEvent:
+    @pytest.mark.parametrize(
+        "text",
+        ["", "hello", "cancel my order", "What is your refund policy?"],
+    )
+    def test_router_never_emits_trace(self, text):
+        result = router(_state(text))
+        assert "execution_trace" not in result
+        assert set(result) <= {"route", "handoff"}
