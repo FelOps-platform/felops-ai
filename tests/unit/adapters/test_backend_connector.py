@@ -294,14 +294,23 @@ async def test_inbound_backend_token_is_rejected_and_secret_not_leaked_in_repr()
 async def test_call_does_not_log_bearer_token_or_arguments(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    app = _backend_app()
+    app = _backend_app(
+        failures={
+            "lookup_order": {
+                "code": "provider_error",
+                "message": "Shopify 503",
+                "retryable": True,
+            }
+        }
+    )
     adapter, client = await _open_connector(app)
-    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.INFO)
     try:
         await adapter.call(
             _make_request(
                 "send_invoice",
                 "quickbooks",
+                call_id="call_log_ok",
                 arguments={
                     "invoice_number": "INV-2210",
                     "amount": 349.0,
@@ -311,11 +320,27 @@ async def test_call_does_not_log_bearer_token_or_arguments(
             ),
             _WS1,
         )
+        await adapter.call(
+            _make_request(
+                "lookup_order",
+                "shopify",
+                call_id="call_log_fail",
+                arguments={"order_number": "#1042"},
+                idem_key="idem-log-fail",
+            ),
+            _WS1,
+        )
     finally:
         await client.aclose()
 
     assert _AI_TOKEN not in caplog.text
     assert "sara.ali@example.com" not in caplog.text
+    assert "workspace_id=ws-1" in caplog.text
+    assert "call_id=call_log_ok" in caplog.text
+    assert "tool_id=send_invoice" in caplog.text
+    assert "status=succeeded" in caplog.text
+    assert "call_id=call_log_fail" in caplog.text
+    assert "error_code=provider_error" in caplog.text
 
 
 # ---------------------------------------------------------------------------

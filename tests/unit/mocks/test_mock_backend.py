@@ -670,8 +670,19 @@ def test_tool_call_isolates_workspaces_and_disconnected_connectors() -> None:
     assert disconnected.json()["data"]["execution"]["error"]["code"] == "connector_not_connected"
 
 
-def test_tool_call_replays_side_effecting_key_while_reads_run_live() -> None:
-    app = create_app(MockBackendConfig(ai_identity_token=_TEST_AI_TOKEN))
+def test_tool_call_replays_idempotency_key_for_reads_and_writes_scoped_by_workspace() -> None:
+    app = create_app(
+        MockBackendConfig(
+            ai_identity_token=_TEST_AI_TOKEN,
+            failures={
+                "create_case": {
+                    "code": "PROVIDER_ERROR",
+                    "message": "Salesforce 503",
+                    "retryable": True,
+                }
+            },
+        )
+    )
     with TestClient(app) as test_client:
         write_payload = _tool_call_body(
             connectorId="shopify",
@@ -695,6 +706,7 @@ def test_tool_call_replays_side_effecting_key_while_reads_run_live() -> None:
             headers=_AI_AUTH_HEADERS,
         ).json()
 
+        # Contract §4.3: terminal duplicates replay for read-only calls too.
         read_1 = test_client.post(
             "/internal/workspaces/ws-1/tools/call",
             json=_tool_call_body(
@@ -702,10 +714,46 @@ def test_tool_call_replays_side_effecting_key_while_reads_run_live() -> None:
             ),
             headers=_AI_AUTH_HEADERS,
         ).json()
-        read_2 = test_client.post(
+        read_replay = test_client.post(
             "/internal/workspaces/ws-1/tools/call",
             json=_tool_call_body(
                 arguments={"order_number": "#9999"}, idempotencyKey="idem-read-same"
+            ),
+            headers=_AI_AUTH_HEADERS,
+        ).json()
+        read_fresh = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                arguments={"order_number": "#9999"}, idempotencyKey="idem-read-fresh"
+            ),
+            headers=_AI_AUTH_HEADERS,
+        ).json()
+        read_other_ws = test_client.post(
+            "/internal/workspaces/ws-2/tools/call",
+            json=_tool_call_body(
+                arguments={"order_number": "#9999"}, idempotencyKey="idem-read-same"
+            ),
+            headers=_AI_AUTH_HEADERS,
+        ).json()
+
+        # Terminal failed executions also replay for the same (workspace_id, idempotencyKey).
+        fail_1 = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                connectorId="salesforce",
+                toolId="create_case",
+                arguments={"subject": "hi"},
+                idempotencyKey="idem-fail-replay",
+            ),
+            headers=_AI_AUTH_HEADERS,
+        ).json()
+        fail_2 = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                connectorId="salesforce",
+                toolId="create_case",
+                arguments={"subject": "changed"},
+                idempotencyKey="idem-fail-replay",
             ),
             headers=_AI_AUTH_HEADERS,
         ).json()
@@ -713,8 +761,12 @@ def test_tool_call_replays_side_effecting_key_while_reads_run_live() -> None:
     assert second_write == first_write
     assert other_ws_write["data"]["execution"]["result"]["order_number"] == "#9999"
     assert read_1["data"]["execution"]["result"]["tracking_number"] == "TRK8812"
-    assert read_2["data"]["execution"]["result"]["order_number"] == "#9999"
-    assert read_1["data"]["execution"]["id"] != read_2["data"]["execution"]["id"]
+    assert read_replay == read_1
+    assert read_fresh["data"]["execution"]["result"]["order_number"] == "#9999"
+    assert read_fresh["data"]["execution"]["id"] != read_1["data"]["execution"]["id"]
+    assert read_other_ws["data"]["execution"]["result"]["order_number"] == "#9999"
+    assert fail_1["data"]["execution"]["status"] == "failed"
+    assert fail_2 == fail_1
 
 
 def test_tool_call_handles_running_failures_connector_mismatch_and_preview_rules() -> None:

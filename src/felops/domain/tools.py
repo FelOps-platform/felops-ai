@@ -279,7 +279,11 @@ class ToolCallRequest(BaseModel, frozen=True):
     def from_spec(
         cls, spec: ToolSpec, scope: ExecutionScope, call: Any
     ) -> ToolCallRequest:
-        """Bind a proposed call to its validated catalog ``ToolSpec``."""
+        """Bind a proposed call to its validated catalog ``ToolSpec``.
+
+        Upstream deprecation filtering belongs to ``ToolRegistry`` (task 2.1);
+        the Backend also enforces ``tool_deprecated`` at execution time.
+        """
         call_tool_id = getattr(call, "tool_id", spec.tool_id)
         if call_tool_id != spec.tool_id:
             raise ValueError(

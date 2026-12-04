@@ -328,7 +328,7 @@ class _MockBackendState:
 
     def execute_tool_call(self, workspace_id: str, body: ToolCallBody) -> JSONResponse:
         clean_ws = _clean_workspace_id(workspace_id)
-        tool, _ = self._lookup_tool(body.toolId)
+        tool, examples = self._lookup_tool(body.toolId)
         is_side_effecting = tool is not None and tool.get("effect_summary") is not None
         if body.conversationId is None and is_side_effecting:
             raise HTTPException(
@@ -336,7 +336,7 @@ class _MockBackendState:
                 detail="conversationId is required for side-effecting tool calls.",
             )
         with self.tool_lock:
-            return self._execute_locked(clean_ws, body, is_side_effecting)
+            return self._execute_locked(clean_ws, body, tool, examples)
 
     def _lookup_tool(
         self, tool_id: str
@@ -349,7 +349,8 @@ class _MockBackendState:
         self,
         workspace_id: str,
         body: ToolCallBody,
-        is_side_effecting: bool,
+        tool: Mapping[str, Any] | None,
+        examples: Mapping[str, Any],
     ) -> JSONResponse:
         self._record_tool_call(workspace_id, body)
         key = (workspace_id, body.idempotencyKey)
@@ -365,11 +366,10 @@ class _MockBackendState:
                 status_code=200,
                 content={"data": {"execution": copy.deepcopy(cached)}},
             )
-        execution = self._build_execution(workspace_id, body, exec_id)
-        if is_side_effecting:
-            self._executions[key] = copy.deepcopy(execution)
-        else:
-            self._exec_ids.pop(key, None)
+        execution = self._build_execution(workspace_id, body, exec_id, tool, examples)
+        # Contract §4.3: UNIQUE (workspace_id, idempotency_key) replays terminal
+        # outcomes for every call (reads and writes, succeeded or failed).
+        self._executions[key] = copy.deepcopy(execution)
         return JSONResponse(status_code=200, content={"data": {"execution": execution}})
 
     def _record_tool_call(self, workspace_id: str, body: ToolCallBody) -> None:
@@ -409,8 +409,9 @@ class _MockBackendState:
         workspace_id: str,
         body: ToolCallBody,
         exec_id: int,
+        tool: Mapping[str, Any] | None,
+        examples: Mapping[str, Any],
     ) -> dict[str, Any]:
-        tool, examples = self._lookup_tool(body.toolId)
         if tool is None:
             return _failed_execution(exec_id, "unknown_tool", f"unknown tool: {body.toolId}")
         if tool.get("deprecated"):
