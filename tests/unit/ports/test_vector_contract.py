@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 
 from felops.domain.retrieval_types import Filter, Hit, HybridQuery, Vector, VectorItem
-from felops.domain.workspace import NameSpace
+from felops.domain.workspace import NameSpace, validate_namespace
 from felops.ports.vector import VectorStore
 
 # ---------------------------------------------------------------------------
@@ -58,30 +58,46 @@ class FakeVectorStore:
     """
 
     def __init__(self) -> None:
-        self._data: dict[tuple[str, str, str], dict[str, VectorItem]] = {}
+        self._data: dict[tuple[str, str, str | None], dict[str, VectorItem]] = {}
 
-    def _ns_key(self, ns: NameSpace) -> tuple[str, str, str]:
+    def _ns_key(self, ns: NameSpace) -> tuple[str, str, str | None]:
         return (ns.workspace_id, ns.agent_id, ns.source_id)
 
+    def _buckets(self, ns: NameSpace) -> list[dict[str, VectorItem]]:
+        """Return the buckets a read covers.
+
+        ``source_id=None`` means every source of that workspace and agent, so
+        the read spans all of the agent's source buckets (§3.2).
+        """
+        if ns.source_id is not None:
+            return [self._data.get(self._ns_key(ns), {})]
+        return [
+            bucket
+            for (workspace_id, agent_id, _), bucket in self._data.items()
+            if workspace_id == ns.workspace_id and agent_id == ns.agent_id
+        ]
+
     async def upsert(self, ns: NameSpace, items: list[VectorItem]) -> None:
+        validate_namespace(ns, require_source=True)
         key = self._ns_key(ns)
         bucket = self._data.setdefault(key, {})
         for item in items:
             bucket[item.id] = item
 
     async def search(self, ns: NameSpace, q: HybridQuery, k: int) -> list[Hit]:
-        key = self._ns_key(ns)
-        bucket = self._data.get(key, {})
+        validate_namespace(ns, require_source=False)
         hits: list[Hit] = []
-        for item in bucket.values():
-            if not _matches(item.payload, q.filter):
-                continue
-            hits.append(Hit(id=item.id, score=1.0, payload=item.payload))
-            if len(hits) == k:
-                break
+        for bucket in self._buckets(ns):
+            for item in bucket.values():
+                if not _matches(item.payload, q.filter):
+                    continue
+                hits.append(Hit(id=item.id, score=1.0, payload=item.payload))
+                if len(hits) == k:
+                    return hits
         return hits
 
     async def delete(self, ns: NameSpace, flt: Filter) -> int:
+        validate_namespace(ns, require_source=True)
         key = self._ns_key(ns)
         bucket = self._data.get(key)
         if not bucket:
@@ -139,7 +155,7 @@ class TestVectorStoreProtocol:
         indirectly: we assign to a typed variable.
         """
         store: VectorStore = FakeVectorStore()
-        assert store is not None
+        assert isinstance(store, VectorStore)
 
 
 # ---------------------------------------------------------------------------
@@ -151,11 +167,11 @@ class TestVectorStoreContract:
     """Contract tests exercising VectorStore semantics."""
 
     @pytest.fixture()
-    def store(self) -> FakeVectorStore:
+    def store(self) -> VectorStore:
         return FakeVectorStore()
 
     @pytest.mark.asyncio
-    async def test_upsert_and_search(self, store: FakeVectorStore) -> None:
+    async def test_upsert_and_search(self, store: VectorStore) -> None:
         item = _make_item()
         await store.upsert(_NS, [item])
 
@@ -164,7 +180,7 @@ class TestVectorStoreContract:
         assert hits[0].id == "item-1"
 
     @pytest.mark.asyncio
-    async def test_upsert_replaces_existing(self, store: FakeVectorStore) -> None:
+    async def test_upsert_replaces_existing(self, store: VectorStore) -> None:
         await store.upsert(_NS, [_make_item("a", version=1)])
         await store.upsert(_NS, [_make_item("a", version=2)])
 
@@ -173,12 +189,71 @@ class TestVectorStoreContract:
         assert hits[0].payload["version"] == 2
 
     @pytest.mark.asyncio
-    async def test_search_empty_returns_empty(self, store: FakeVectorStore) -> None:
+    async def test_search_empty_returns_empty(self, store: VectorStore) -> None:
         hits = await store.search(_NS, _query(), k=10)
         assert hits == []
 
     @pytest.mark.asyncio
-    async def test_search_respects_k(self, store: FakeVectorStore) -> None:
+    async def test_upsert_requires_source(self, store: VectorStore) -> None:
+        ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        with pytest.raises(ValueError, match="source_id"):
+            await store.upsert(ns, [_make_item()])
+
+    @pytest.mark.asyncio
+    async def test_delete_requires_source(self, store: VectorStore) -> None:
+        ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        with pytest.raises(ValueError, match="source_id"):
+            await store.delete(ns, Filter())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("workspace_id", "agent_id", "field"),
+        [("", "ag-1", "workspace_id"), ("ws-1", "", "agent_id")],
+    )
+    async def test_upsert_rejects_blank_constructed_scope(
+        self, store: VectorStore, workspace_id: str, agent_id: str, field: str
+    ) -> None:
+        ns = NameSpace.model_construct(
+            workspace_id=workspace_id, agent_id=agent_id, source_id="src-1"
+        )
+        with pytest.raises(ValueError, match=field):
+            await store.upsert(ns, [_make_item()])
+
+    @pytest.mark.asyncio
+    async def test_delete_rejects_blank_constructed_agent(self, store: VectorStore) -> None:
+        ns = NameSpace.model_construct(workspace_id="ws-1", agent_id=" ", source_id="src-1")
+        with pytest.raises(ValueError, match="agent_id"):
+            await store.delete(ns, Filter())
+
+    @pytest.mark.asyncio
+    async def test_search_without_source_accepts_empty_result(self, store: VectorStore) -> None:
+        ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        assert await store.search(ns, _query(), k=10) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("workspace_id", "agent_id", "field"),
+        [("", "ag-1", "workspace_id"), ("ws-1", "", "agent_id")],
+    )
+    async def test_search_rejects_blank_constructed_scope(
+        self, store: VectorStore, workspace_id: str, agent_id: str, field: str
+    ) -> None:
+        ns = NameSpace.model_construct(workspace_id=workspace_id, agent_id=agent_id, source_id=None)
+        with pytest.raises(ValueError, match=field):
+            await store.search(ns, _query(), k=10)
+
+    @pytest.mark.asyncio
+    async def test_upsert_rejects_duck_typed_namespace(self, store: VectorStore) -> None:
+        class DuckNamespace:
+            workspace_id = "ws-1"
+            agent_id = "ag-1"
+            source_id = "  "
+
+        with pytest.raises(ValueError, match="source_id"):
+            await store.upsert(DuckNamespace(), [_make_item()])  # type: ignore[arg-type]
+
+    @pytest.mark.asyncio
+    async def test_search_respects_k(self, store: VectorStore) -> None:
         items = [_make_item(f"item-{i}") for i in range(5)]
         await store.upsert(_NS, items)
 
@@ -186,14 +261,14 @@ class TestVectorStoreContract:
         assert len(hits) == 3
 
     @pytest.mark.asyncio
-    async def test_search_applies_payload_filter(self, store: FakeVectorStore) -> None:
+    async def test_search_applies_payload_filter(self, store: VectorStore) -> None:
         await store.upsert(_NS, [_make_item("en", lang="en"), _make_item("fr", lang="fr")])
 
         hits = await store.search(_NS, _query(_filter(lang="en")), k=10)
         assert [h.id for h in hits] == ["en"]
 
     @pytest.mark.asyncio
-    async def test_search_ignores_workspace_id_in_filter(self, store: FakeVectorStore) -> None:
+    async def test_search_ignores_workspace_id_in_filter(self, store: VectorStore) -> None:
         """Workspace scoping comes from ``ns``; a filter key is not authoritative."""
         await store.upsert(_NS, [_make_item()])
 
@@ -201,25 +276,25 @@ class TestVectorStoreContract:
         assert [h.id for h in hits] == ["item-1"]
 
     @pytest.mark.asyncio
-    async def test_delete_returns_count(self, store: FakeVectorStore) -> None:
+    async def test_delete_returns_count(self, store: VectorStore) -> None:
         await store.upsert(_NS, [_make_item("a"), _make_item("b")])
         deleted = await store.delete(_NS, Filter())
         assert deleted == 2
 
     @pytest.mark.asyncio
-    async def test_delete_on_empty_returns_zero(self, store: FakeVectorStore) -> None:
+    async def test_delete_on_empty_returns_zero(self, store: VectorStore) -> None:
         deleted = await store.delete(_NS, Filter())
         assert deleted == 0
 
     @pytest.mark.asyncio
-    async def test_delete_is_idempotent(self, store: FakeVectorStore) -> None:
+    async def test_delete_is_idempotent(self, store: VectorStore) -> None:
         await store.upsert(_NS, [_make_item()])
 
         assert await store.delete(_NS, Filter()) == 1
         assert await store.delete(_NS, Filter()) == 0
 
     @pytest.mark.asyncio
-    async def test_delete_only_removes_matching_items(self, store: FakeVectorStore) -> None:
+    async def test_delete_only_removes_matching_items(self, store: VectorStore) -> None:
         await store.upsert(_NS, [_make_item("a", version=1), _make_item("b", version=2)])
 
         deleted = await store.delete(_NS, _filter(version=1))
@@ -229,7 +304,7 @@ class TestVectorStoreContract:
         assert [h.id for h in hits] == ["b"]
 
     @pytest.mark.asyncio
-    async def test_search_after_delete_returns_empty(self, store: FakeVectorStore) -> None:
+    async def test_search_after_delete_returns_empty(self, store: VectorStore) -> None:
         await store.upsert(_NS, [_make_item()])
         await store.delete(_NS, Filter())
 
@@ -237,7 +312,7 @@ class TestVectorStoreContract:
         assert hits == []
 
     @pytest.mark.asyncio
-    async def test_namespaces_are_isolated(self, store: FakeVectorStore) -> None:
+    async def test_namespaces_are_isolated(self, store: VectorStore) -> None:
         ns_a = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-a")
         ns_b = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-b")
 
@@ -251,7 +326,25 @@ class TestVectorStoreContract:
         assert [h.id for h in hits_b] == ["b"]
 
     @pytest.mark.asyncio
-    async def test_workspaces_are_isolated(self, store: FakeVectorStore) -> None:
+    async def test_search_without_source_scans_the_agent(self, store: VectorStore) -> None:
+        """``source_id=None`` reads every source of the agent, and only that agent."""
+        ns_a = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-a")
+        ns_b = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-b")
+        other_agent = NameSpace(workspace_id="ws-1", agent_id="ag-2", source_id="src-a")
+        other_workspace = NameSpace(workspace_id="ws-2", agent_id="ag-1", source_id="src-a")
+
+        await store.upsert(ns_a, [_make_item("a")])
+        await store.upsert(ns_b, [_make_item("b")])
+        await store.upsert(other_agent, [_make_item("other-agent")])
+        await store.upsert(other_workspace, [_make_item("other-workspace")])
+
+        agent_ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        hits = await store.search(agent_ns, _query(), k=10)
+
+        assert {hit.id for hit in hits} == {"a", "b"}
+
+    @pytest.mark.asyncio
+    async def test_workspaces_are_isolated(self, store: VectorStore) -> None:
         """The same agent/source in another workspace must be unreachable (§2.3)."""
         ns_a = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
         ns_b = NameSpace(workspace_id="ws-2", agent_id="ag-1", source_id="src-1")

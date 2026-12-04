@@ -1,0 +1,655 @@
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from felops.adapters.ingestion.chunker import FixedSizeChunker
+from felops.adapters.ingestion.fetcher import HttpTextFetcher
+from felops.domain.ingestion import (
+    ChunkingConfig,
+    IngestionErrorCode,
+    IngestionSource,
+    IngestionStatus,
+    SourceType,
+)
+from felops.domain.retrieval_types import Vector
+from felops.ports.embedding import EmbeddingError
+from felops.ports.vector import VectorStoreError
+from felops.services.ingestion import IngestionPipeline
+from tests.fakes.retrieval import FakeEmbeddingModel, FakeVectorStore
+
+pytestmark = pytest.mark.asyncio
+
+
+def source(kind: SourceType = SourceType.TEXT, ref: str = "hello world") -> IngestionSource:
+    return IngestionSource(
+        workspace_id="w", agent_id="a", source_id="s", type=kind, name="name", ref=ref
+    )
+
+
+def pipeline(*, model=None, store=None, **kwargs):
+    return IngestionPipeline(
+        model or FakeEmbeddingModel(),
+        store or FakeVectorStore(),
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=5, chunk_overlap=0)),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("text", ["hello world", "مرحبا بالعالم"])
+async def test_text_happy_path(text):
+    store = FakeVectorStore()
+    result = await pipeline(store=store).ingest(source(ref=text))
+    assert result.status is IngestionStatus.READY
+    assert result.chunks >= 1 and result.content_hash
+    assert store.upsert_calls == 1
+
+
+async def test_txt_happy_path_with_fetcher():
+    class Fetcher:
+        async def fetch(self, ref):
+            assert ref == "https://example.com/a.txt"
+            return "hello file".encode()
+
+    result = await pipeline(text_fetcher=Fetcher()).ingest(
+        source(SourceType.TXT, "https://example.com/a.txt")
+    )
+    assert result.status is IngestionStatus.READY
+
+
+@pytest.mark.parametrize("kind", [SourceType.PDF, SourceType.DOCX, SourceType.URL])
+async def test_unsupported_type(kind):
+    result = await pipeline().ingest(source(kind, "something"))
+    assert result.status is IngestionStatus.FAILED
+    assert result.error is IngestionErrorCode.UNSUPPORTED_TYPE
+
+
+async def test_empty_text():
+    result = await pipeline().ingest(source(ref="  \n "))
+    assert result.error is IngestionErrorCode.EMPTY_CONTENT
+
+
+@pytest.mark.parametrize("status,retryable", [(404, False), (500, True), (302, False)])
+async def test_http_status_failures(status, retryable):
+    def handler(request):
+        return httpx.Response(status, headers={"content-type": "text/plain"})
+
+    fetcher = HttpTextFetcher(
+        transport=httpx.MockTransport(handler),
+        resolver=lambda *a, **k: [(None, None, None, None, ("93.184.216.34", 0))],
+    )
+    with pytest.raises(Exception) as err:
+        await fetcher.fetch("https://example.com/file")
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+    assert err.value.retryable is retryable
+
+
+@pytest.mark.parametrize("ip", ["127.0.0.1", "10.0.0.2", "169.254.169.254", "::1"])
+async def test_ssrf_rejected(ip):
+    fetcher = HttpTextFetcher(resolver=lambda *a, **k: [(None, None, None, None, (ip, 0))])
+    with pytest.raises(Exception) as err:
+        await fetcher.fetch("https://example.com/file")
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+
+
+async def test_html_and_oversized_rejected():
+    def public(*args, **kwargs):
+        return [(None, None, None, None, ("93.184.216.34", 0))]
+
+    html = HttpTextFetcher(
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, headers={"content-type": "text/html"}, content=b"x")
+        ),
+        resolver=public,
+    )
+    with pytest.raises(Exception):
+        await html.fetch("https://example.com")
+    big = HttpTextFetcher(
+        max_bytes=3,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, headers={"content-type": "text/plain"}, content=b"four")
+        ),
+        resolver=public,
+    )
+    with pytest.raises(Exception) as err:
+        await big.fetch("https://example.com")
+    assert err.value.code is IngestionErrorCode.VALIDATION_ERROR
+
+
+@pytest.mark.parametrize(
+    ("model", "raises"),
+    [
+        (FakeEmbeddingModel(forced_exception=RuntimeError()), RuntimeError),
+        (FakeEmbeddingModel(wrong_count=True), None),
+        (FakeEmbeddingModel(wrong_dim=True), None),
+        (FakeEmbeddingModel(nan_vector=True), None),
+    ],
+)
+async def test_embedding_failures_do_not_upsert(model, raises):
+    store = FakeVectorStore()
+    if raises is not None:
+        with pytest.raises(raises):
+            await pipeline(model=model, store=store).ingest(source())
+    else:
+        result = await pipeline(model=model, store=store).ingest(source())
+        assert result.status is IngestionStatus.FAILED
+        assert result.error is IngestionErrorCode.EMBED_FAILED
+        assert result.retryable is False
+    assert store.upsert_calls == 0
+
+
+async def test_inf_embedding_rejected():
+    class Model(FakeEmbeddingModel):
+        async def embed_documents(self, texts):
+            return [Vector(dense=[float("inf")] + [0.0] * (self.dim - 1)) for _ in texts]
+
+    store = FakeVectorStore()
+    result = await pipeline(model=Model(), store=store).ingest(source())
+    assert result.status is IngestionStatus.FAILED
+    assert result.error is IngestionErrorCode.EMBED_FAILED
+    assert result.retryable is False
+    assert store.upsert_calls == 0
+
+
+@pytest.mark.parametrize("retryable", [True, False])
+async def test_embedding_error_retryability_is_preserved(retryable):
+    model = FakeEmbeddingModel(
+        forced_exception=EmbeddingError("embedding unavailable", retryable=retryable)
+    )
+    store = FakeVectorStore()
+    result = await pipeline(model=model, store=store).ingest(source())
+    assert result.status is IngestionStatus.FAILED
+    assert result.error is IngestionErrorCode.EMBED_FAILED
+    assert result.retryable is retryable
+    assert store.upsert_calls == 0
+
+
+async def test_unexpected_embedding_runtime_error_propagates():
+    model = FakeEmbeddingModel(forced_exception=RuntimeError("bug"))
+    with pytest.raises(RuntimeError, match="bug"):
+        await pipeline(model=model).ingest(source())
+
+
+@pytest.mark.parametrize("failure_point", ["embedding", "chunker"])
+async def test_unexpected_value_error_propagates(failure_point):
+    class ValueErrorModel(FakeEmbeddingModel):
+        async def embed_documents(self, texts):
+            raise ValueError("unexpected value error")
+
+    class ValueErrorChunker:
+        def chunk(self, text, *, source, content_hash):
+            raise ValueError("unexpected value error")
+
+    model = ValueErrorModel() if failure_point == "embedding" else FakeEmbeddingModel()
+    chunker = ValueErrorChunker() if failure_point == "chunker" else FixedSizeChunker(
+        ChunkingConfig(chunk_size=5, chunk_overlap=0)
+    )
+    with pytest.raises(ValueError, match="unexpected value error"):
+        await IngestionPipeline(model, FakeVectorStore(), chunker=chunker).ingest(source())
+
+
+async def test_upsert_failure_and_batching_idempotency():
+    bad = await pipeline(store=FakeVectorStore(forced_exception=RuntimeError())).ingest(source())
+    assert bad.error is IngestionErrorCode.UPSERT_FAILED
+    store = FakeVectorStore()
+    p = IngestionPipeline(
+        FakeEmbeddingModel(),
+        store,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=2, chunk_overlap=0)),
+        embed_batch_size=2,
+        upsert_batch_size=2,
+    )
+    src = source(ref="abcdefghij")
+    first = await p.ingest(src)
+    assert first.status is IngestionStatus.READY and store.upsert_calls == 3
+    prior = len(store._data[("w", "a", "s")])
+    second = await p.ingest(src)
+    assert second.content_hash == first.content_hash
+    assert len(store._data[("w", "a", "s")]) == prior
+
+
+@pytest.mark.parametrize("operation", ["delete", "upsert"])
+@pytest.mark.parametrize("retryable", [True, False])
+async def test_vector_store_error_retryability_is_preserved(operation, retryable):
+    class FailingStore(FakeVectorStore):
+        async def delete(self, ns, flt):
+            if operation == "delete":
+                raise VectorStoreError("store unavailable", retryable=retryable)
+            return await super().delete(ns, flt)
+
+        async def upsert(self, ns, items):
+            if operation == "upsert":
+                raise VectorStoreError("store unavailable", retryable=retryable)
+            return await super().upsert(ns, items)
+
+    store = FailingStore()
+    result = await pipeline(store=store).ingest(source())
+    assert result.status is IngestionStatus.FAILED
+    assert result.error is IngestionErrorCode.UPSERT_FAILED
+    assert result.retryable is retryable
+
+
+@pytest.mark.parametrize("operation", ["delete", "upsert"])
+@pytest.mark.parametrize("exception", [ValueError("bad input"), TypeError("bad type")])
+async def test_unexpected_vector_store_errors_propagate(operation, exception):
+    class FailingStore(FakeVectorStore):
+        async def delete(self, ns, flt):
+            if operation == "delete":
+                raise exception
+            return await super().delete(ns, flt)
+
+        async def upsert(self, ns, items):
+            if operation == "upsert":
+                raise exception
+            return await super().upsert(ns, items)
+
+    with pytest.raises(type(exception), match=str(exception)):
+        await pipeline(store=FailingStore()).ingest(source())
+
+
+async def test_real_network_request_pins_ip_preserves_host_and_sni(monkeypatch):
+    import felops.adapters.ingestion.fetcher as fetcher_module
+
+    requests = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        def build_request(self, method, url, *, headers, extensions):
+            request = httpx.Request(method, url, headers=headers, extensions=extensions)
+            requests.append(request)
+            return request
+
+        async def send(self, request, *, stream):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/plain"},
+                content=b"ok",
+                request=request,
+            )
+
+    monkeypatch.setattr(fetcher_module.httpx, "AsyncClient", Client)
+    fetcher = HttpTextFetcher(
+        resolver=lambda *args, **kwargs: [(None, None, None, None, ("93.184.216.34", 443))]
+    )
+    assert await fetcher.fetch("https://Example.com:8443/document") == b"ok"
+    request = requests[0]
+    assert request.url.host == "93.184.216.34"
+    assert request.url.port == 8443
+    assert request.headers["host"] == "example.com:8443"
+    assert request.extensions["sni_hostname"] == "example.com"
+
+
+async def test_custom_transport_keeps_original_request_url():
+    requested = []
+
+    def handler(request):
+        requested.append(request)
+        return httpx.Response(200, headers={"content-type": "text/plain"}, content=b"ok")
+
+    fetcher = HttpTextFetcher(
+        transport=httpx.MockTransport(handler),
+        resolver=lambda *args, **kwargs: [(None, None, None, None, ("93.184.216.34", 443))],
+    )
+    assert await fetcher.fetch("https://example.com/path") == b"ok"
+    assert str(requested[0].url) == "https://example.com/path"
+
+
+async def test_inline_text_enforces_utf8_byte_limit():
+    store = FakeVectorStore()
+    result = await pipeline(store=store, max_bytes=3).ingest(source(ref="مرحبا"))
+    assert result.status is IngestionStatus.FAILED
+    assert result.error is IngestionErrorCode.VALIDATION_ERROR
+    assert store.upsert_calls == 0
+
+
+async def test_dns_resolution_timeout_is_retryable_fetch_failure():
+    import asyncio
+
+    async def slow_resolver(*args, **kwargs):
+        await asyncio.sleep(1)
+        return [(None, None, None, None, ("93.184.216.34", 443))]
+
+    fetcher = HttpTextFetcher(timeout_seconds=0.001, resolver=slow_resolver)
+    with pytest.raises(Exception) as err:
+        await fetcher.fetch("https://example.com/path")
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+    assert err.value.message == "DNS resolution timed out"
+    assert err.value.retryable is True
+
+
+def _public_resolver(*args, **kwargs):
+    return [(None, None, None, None, ("93.184.216.34", 443))]
+
+
+def _http_fetcher(handler, *, max_bytes=1_048_576, resolver=_public_resolver, **kwargs):
+    return HttpTextFetcher(
+        transport=httpx.MockTransport(handler),
+        resolver=resolver,
+        max_bytes=max_bytes,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    ("response", "expected_status", "expected_error", "retryable"),
+    [
+        (
+            httpx.Response(
+                200, headers={"content-type": "text/plain; charset=utf-8"}, content=b"fresh text"
+            ),
+            IngestionStatus.READY,
+            None,
+            False,
+        ),
+        (
+            httpx.Response(500, headers={"content-type": "text/plain"}),
+            IngestionStatus.FAILED,
+            IngestionErrorCode.FETCH_FAILED,
+            True,
+        ),
+        (
+            httpx.Response(404, headers={"content-type": "text/plain"}),
+            IngestionStatus.FAILED,
+            IngestionErrorCode.FETCH_FAILED,
+            False,
+        ),
+    ],
+)
+async def test_pipeline_with_http_fetcher_status_paths(
+    response, expected_status, expected_error, retryable
+):
+    store = FakeVectorStore()
+    fetcher = _http_fetcher(lambda request: response)
+    result = await pipeline(store=store, text_fetcher=fetcher).ingest(
+        source(SourceType.TXT, "https://example.com/page.txt")
+    )
+    assert result.status is expected_status
+    assert result.error is expected_error
+    assert result.retryable is retryable
+    assert store.upsert_calls == (1 if expected_status is IngestionStatus.READY else 0)
+
+
+@pytest.mark.parametrize(
+    ("fetcher", "ref", "error"),
+    [
+        (
+            _http_fetcher(
+                lambda request: httpx.Response(
+                    200, headers={"content-type": "text/plain"}, content=b"x"
+                ),
+                resolver=lambda *a, **k: [(None, None, None, None, ("127.0.0.1", 443))],
+            ),
+            "https://example.com/private.txt",
+            IngestionErrorCode.FETCH_FAILED,
+        ),
+        (
+            _http_fetcher(
+                lambda request: httpx.Response(
+                    200, headers={"content-type": "text/plain"}, content=b"four"
+                ),
+                max_bytes=3,
+            ),
+            "https://example.com/large.txt",
+            IngestionErrorCode.VALIDATION_ERROR,
+        ),
+        (
+            _http_fetcher(
+                lambda request: httpx.Response(
+                    200, headers={"content-type": "text/plain"}, content=b"\xff"
+                ),
+            ),
+            "https://example.com/bad-utf8.txt",
+            IngestionErrorCode.PARSE_FAILED,
+        ),
+    ],
+)
+async def test_pipeline_http_fetcher_errors_do_not_upsert(fetcher, ref, error):
+    store = FakeVectorStore()
+    result = await pipeline(store=store, text_fetcher=fetcher).ingest(source(SourceType.TXT, ref))
+    assert result.status is IngestionStatus.FAILED
+    assert result.error is error
+    assert store.upsert_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("locale", "filename"),
+    [("en", "shipping-delivery.txt"), ("ar", "shipping-delivery.ar.txt")],
+)
+async def test_pipeline_fetches_mock_backend_files(locale, filename):
+    from mocks.mock_backend.app import MockBackendConfig, create_app
+
+    app = create_app(MockBackendConfig())
+    transport = httpx.ASGITransport(app=app)
+    fetcher = HttpTextFetcher(
+        transport=transport,
+        resolver=lambda *a, **k: [(None, None, None, None, ("127.0.0.1", 80))],
+        require_https=False,
+        allowed_hosts=frozenset({"mock-backend"}),
+        allow_private_hosts=frozenset({"mock-backend"}),
+    )
+    result = await pipeline(text_fetcher=fetcher).ingest(
+        source(SourceType.TXT, f"http://mock-backend/files/{locale}/{filename}")
+    )
+    assert result.status is IngestionStatus.READY
+    assert result.chunks > 0
+
+
+async def test_reingest_shorter_content_removes_old_chunks_and_updates_hash():
+    store = FakeVectorStore()
+    p = IngestionPipeline(
+        FakeEmbeddingModel(),
+        store,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=5, chunk_overlap=0)),
+    )
+    original = await p.ingest(source(ref="abcdefghij"))
+    old_hash = original.content_hash
+    assert original.status is IngestionStatus.READY
+    updated = await p.ingest(source(ref="short"))
+    bucket = store._data[("w", "a", "s")]
+    assert updated.status is IngestionStatus.READY
+    assert updated.chunks == len(bucket) == 1
+    assert updated.content_hash != old_hash
+    assert {item.payload["content_hash"] for item in bucket.values()} == {updated.content_hash}
+
+
+async def test_partial_upsert_failure_clears_old_chunks_and_retry_restores_all():
+    class FailSecondUpsertStore(FakeVectorStore):
+        fail_on_second = True
+        failure_call = None
+
+        async def upsert(self, ns, items):
+            if self.fail_on_second and self.upsert_calls + 1 == self.failure_call:
+                self.upsert_calls += 1
+                raise RuntimeError("second batch failed")
+            await super().upsert(ns, items)
+
+    store = FailSecondUpsertStore()
+    p = IngestionPipeline(
+        FakeEmbeddingModel(),
+        store,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=2, chunk_overlap=0)),
+        upsert_batch_size=2,
+    )
+    old = await p.ingest(source(ref="old"))
+    assert old.status is IngestionStatus.READY
+    old_ids = set(store._data[("w", "a", "s")])
+    store.failure_call = store.upsert_calls + 2
+    changed = source(ref="abcdefghij")
+    failed = await p.ingest(changed)
+    assert failed.status is IngestionStatus.FAILED
+    assert failed.error is IngestionErrorCode.UPSERT_FAILED
+    assert failed.retryable is True
+    partial_bucket = store._data[("w", "a", "s")]
+    assert len(partial_bucket) == 2
+    assert not (old_ids & set(partial_bucket))
+    store.fail_on_second = False
+    retried = await p.ingest(changed)
+    assert retried.status is IngestionStatus.READY
+    assert retried.chunks == len(store._data[("w", "a", "s")])
+
+
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "100.64.0.1",
+        "100.127.255.254",
+        "192.88.99.1",
+        "224.0.0.1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+        "::ffff:100.64.0.1",
+    ],
+)
+async def test_http_fetcher_rejects_special_and_mapped_addresses(ip):
+    fetcher = HttpTextFetcher(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"ok")),
+        resolver=lambda *a, **k: [(None, None, None, None, (ip, 443))],
+    )
+    with pytest.raises(Exception) as err:
+        await fetcher.fetch("https://example.com/a.txt")
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+
+
+async def test_http_fetcher_ignores_proxy_environment_and_sets_trust_env_false(monkeypatch):
+    import felops.adapters.ingestion.fetcher as fetcher_module
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:8888")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:8888")
+    captured = {}
+    real_client = fetcher_module.httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        captured.update(kwargs)
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(fetcher_module.httpx, "AsyncClient", client_factory)
+    fetcher = _http_fetcher(
+        lambda request: httpx.Response(200, headers={"content-type": "text/plain"}, content=b"ok")
+    )
+    assert await fetcher.fetch("https://example.com/a.txt") == b"ok"
+    assert captured["trust_env"] is False
+
+
+async def test_http_fetcher_allowed_hosts_are_normalized_and_enforced():
+    requests = []
+    fetcher = HttpTextFetcher(
+        transport=httpx.MockTransport(
+            lambda request: (
+                requests.append(request)
+                or httpx.Response(200, headers={"content-type": "text/plain"}, content=b"ok")
+            )
+        ),
+        resolver=_public_resolver,
+        allowed_hosts=frozenset({"example.com."}),
+    )
+    assert await fetcher.fetch("https://EXAMPLE.COM./a.txt") == b"ok"
+    assert len(requests) == 1
+    with pytest.raises(Exception) as err:
+        await fetcher.fetch("https://other.example/a.txt")
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+    assert len(requests) == 1
+
+
+async def test_allow_private_hosts_must_be_allowed_and_only_bypasses_listed_host():
+    with pytest.raises(ValueError, match="subset of allowed_hosts"):
+        HttpTextFetcher(
+            allowed_hosts=frozenset({"public.example"}),
+            allow_private_hosts=frozenset({"private.example"}),
+        )
+    requests = []
+    fetcher = HttpTextFetcher(
+        transport=httpx.MockTransport(
+            lambda request: (
+                requests.append(request)
+                or httpx.Response(200, headers={"content-type": "text/plain"}, content=b"ok")
+            )
+        ),
+        resolver=lambda *a, **k: [(None, None, None, None, ("10.0.0.1", 443))],
+        allowed_hosts=frozenset({"listed.example", "other.example"}),
+        allow_private_hosts=frozenset({"listed.example"}),
+    )
+    assert await fetcher.fetch("https://listed.example/a.txt") == b"ok"
+    with pytest.raises(Exception) as err:
+        await fetcher.fetch("https://other.example/a.txt")
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+async def test_http_fetcher_rejects_redirect_without_following(status):
+    requests = []
+    fetcher = HttpTextFetcher(
+        transport=httpx.MockTransport(
+            lambda request: (
+                requests.append(request)
+                or httpx.Response(status, headers={"location": "https://127.0.0.1/secret"})
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(Exception) as err:
+        await fetcher.fetch("https://example.com/a.txt")
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "https://user:pass@example.com/a.txt",
+        "https://example.com/\x00a.txt",
+        "https://example.com/\ta.txt",
+    ],
+)
+async def test_http_fetcher_rejects_credentials_and_invalid_urls(ref):
+    fetcher = _http_fetcher(
+        lambda request: httpx.Response(200, headers={"content-type": "text/plain"}, content=b"ok")
+    )
+    with pytest.raises(Exception) as err:
+        await fetcher.fetch(ref)
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+
+
+@pytest.mark.parametrize("charset", ["latin-1", "iso-8859-1"])
+async def test_http_fetcher_rejects_non_utf8_charset(charset):
+    fetcher = _http_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": f"text/plain; charset={charset}"}, content=b"ok"
+        )
+    )
+    with pytest.raises(Exception) as err:
+        await fetcher.fetch("https://example.com/a.txt")
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+
+
+@pytest.mark.parametrize("content_type", ["application/octet-stream", "binary/octet-stream"])
+@pytest.mark.parametrize("path", ["/a.txt", "/a.md"])
+async def test_http_fetcher_accepts_octet_stream_for_text_suffixes(content_type, path):
+    fetcher = _http_fetcher(
+        lambda request: httpx.Response(200, headers={"content-type": content_type}, content=b"text")
+    )
+    assert await fetcher.fetch(f"https://example.com{path}") == b"text"
+
+
+@pytest.mark.parametrize("path", ["/a.bin", "/no-suffix"])
+@pytest.mark.parametrize("content_type", ["application/octet-stream", "binary/octet-stream"])
+async def test_http_fetcher_rejects_octet_stream_without_text_suffix_even_when_allowlisted(
+    content_type, path
+):
+    fetcher = _http_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": content_type}, content=b"text"
+        ),
+        allowed_content_types=frozenset({content_type}),
+    )
+    with pytest.raises(Exception) as err:
+        await fetcher.fetch(f"https://example.com{path}")
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED

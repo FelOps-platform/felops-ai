@@ -1,9 +1,20 @@
-"""Unit tests for felops.domain.retrieval_types — Vector, VectorItem, HybridQuery, Filter, Hit."""
+"""Unit tests for felops.domain.retrieval_types.
+
+Covers Vector, VectorItem, HybridQuery, Filter, Hit, Query, and RetrievedChunk.
+"""
 
 import pytest
 from pydantic import ValidationError
 
-from felops.domain.retrieval_types import Filter, Hit, HybridQuery, Vector, VectorItem
+from felops.domain.retrieval_types import (
+    Filter,
+    Hit,
+    HybridQuery,
+    Query,
+    RetrievedChunk,
+    Vector,
+    VectorItem,
+)
 
 # ---------------------------------------------------------------------------
 # Vector
@@ -78,10 +89,10 @@ class TestFilter:
         assert f.must == []
 
     def test_creation_with_conditions(self):
-        conds = [{"key": "workspace_id", "match": {"value": "ws-1"}}]
+        conds = [{"key": "language", "match": {"value": "en"}}]
         f = Filter(must=conds)
         assert len(f.must) == 1
-        assert f.must[0]["key"] == "workspace_id"
+        assert f.must[0]["key"] == "language"
 
     def test_frozen_rejects_mutation(self):
         f = Filter()
@@ -104,7 +115,7 @@ class TestHybridQuery:
 
     def test_creation_with_filter(self):
         v = Vector(dense=[0.1])
-        flt = Filter(must=[{"key": "workspace_id", "match": {"value": "ws-1"}}])
+        flt = Filter(must=[{"key": "language", "match": {"value": "en"}}])
         q = HybridQuery(text="hello", vector=v, filter=flt)
         assert len(q.filter.must) == 1
 
@@ -139,3 +150,76 @@ class TestHit:
         a = Hit(id="x", score=0.5, payload={"k": "v"})
         b = Hit(id="x", score=0.5, payload={"k": "v"})
         assert a == b
+
+
+# ---------------------------------------------------------------------------
+# Query
+# ---------------------------------------------------------------------------
+
+
+class TestQuery:
+    def test_creation_with_defaults(self):
+        q = Query(text="how long is delivery?", agent_id="ag-1")
+        assert q.text == "how long is delivery?"
+        assert q.agent_id == "ag-1"
+        assert q.source_id is None
+        assert q.k == 8
+        assert q.filter.must == []
+
+    def test_creation_with_source_and_k(self):
+        q = Query(text="q", agent_id="ag-1", source_id="src-1", k=3)
+        assert q.source_id == "src-1"
+        assert q.k == 3
+
+    def test_blank_text_rejected(self):
+        with pytest.raises(ValidationError):
+            Query(text="   ", agent_id="ag-1")
+
+    def test_empty_text_rejected(self):
+        with pytest.raises(ValidationError):
+            Query(text="", agent_id="ag-1")
+
+    def test_blank_agent_id_rejected(self):
+        with pytest.raises(ValidationError):
+            Query(text="q", agent_id=" ")
+
+    def test_blank_source_id_rejected(self):
+        with pytest.raises(ValidationError):
+            Query(text="q", agent_id="ag-1", source_id="  ")
+
+    @pytest.mark.parametrize("k", [0, -1])
+    def test_non_positive_k_rejected(self, k: int):
+        with pytest.raises(ValidationError):
+            Query(text="q", agent_id="ag-1", k=k)
+
+    def test_frozen_rejects_mutation(self):
+        q = Query(text="q", agent_id="ag-1")
+        with pytest.raises(ValidationError):
+            q.k = 4  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# RetrievedChunk
+# ---------------------------------------------------------------------------
+
+
+class TestRetrievedChunk:
+    def test_creation(self):
+        c = RetrievedChunk(chunk_id="c-1", source_id="src-1", content="hello")
+        assert c.chunk_id == "c-1"
+        assert c.source_id == "src-1"
+        assert c.content == "hello"
+        assert c.score == 0.0
+        assert c.metadata == {}
+
+    def test_score_and_metadata(self):
+        c = RetrievedChunk(
+            chunk_id="c-1", source_id="s", content="x", score=0.9, metadata={"page": 1}
+        )
+        assert c.score == 0.9
+        assert c.metadata["page"] == 1
+
+    def test_frozen(self):
+        c = RetrievedChunk(chunk_id="c-1", source_id="s", content="x")
+        with pytest.raises(ValidationError):
+            c.content = "y"  # type: ignore[misc]

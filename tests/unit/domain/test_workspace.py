@@ -3,7 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
-from felops.domain.workspace import NameSpace, WorkspaceContext
+from felops.domain.workspace import NameSpace, WorkspaceContext, make_thread_id
 
 # WorkspaceContext
 
@@ -65,6 +65,20 @@ class TestNamespace:
         with pytest.raises(ValidationError):
             NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="")
 
+    def test_blank_source_id_rejected(self):
+        with pytest.raises(ValidationError):
+            NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="   ")
+
+    def test_source_id_defaults_to_none_for_agent_wide_reads(self):
+        ns = NameSpace(workspace_id="ws-1", agent_id="ag-1")
+        assert ns.source_id is None
+
+    def test_source_id_none_is_hashable_and_distinct_from_a_source(self):
+        agent_ns = NameSpace(workspace_id="ws-1", agent_id="ag-1")
+        source_ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
+        assert agent_ns != source_ns
+        assert len({agent_ns, agent_ns}) == 1
+
     def test_frozen_rejects_mutation(self):
         ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
         with pytest.raises(ValidationError):
@@ -89,3 +103,46 @@ class TestNamespace:
         a = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
         b = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
         assert len({a, b}) == 1
+
+
+class TestIngressId:
+    def test_accepts_string_and_integer_ids(self):
+        from pydantic import TypeAdapter
+
+        from felops.domain.workspace import IngressId
+
+        adapter = TypeAdapter(IngressId)
+        assert adapter.validate_python("ws-1") == "ws-1"
+        assert adapter.validate_python(12) == "12"
+
+    @pytest.mark.parametrize("value", [True, False, None, "", "   "])
+    def test_rejects_invalid_ids(self, value):
+        from pydantic import TypeAdapter
+
+        from felops.domain.workspace import IngressId
+
+        with pytest.raises(ValidationError):
+            TypeAdapter(IngressId).validate_python(value)
+
+
+class TestWorkspaceIdRules:
+    @pytest.mark.parametrize("value", ["a:b", ":", "  ", " : "])
+    def test_rejects_blank_or_colon(self, value):
+        with pytest.raises(ValidationError):
+            WorkspaceContext(workspace_id=value)
+
+    def test_strips_whitespace(self):
+        assert WorkspaceContext(workspace_id=" ws-1 ").workspace_id == "ws-1"
+
+    def test_thread_ids_cannot_collide(self):
+        # ("ws", "1:conv") and ("ws:1", "conv") used to both give "ws:1:conv".
+        with pytest.raises(ValidationError):
+            WorkspaceContext(workspace_id="ws:1")
+        assert make_thread_id("ws", "1:conv") == "ws:1:conv"
+
+    def test_ingress_id_is_stripped(self):
+        from pydantic import TypeAdapter
+
+        from felops.domain.workspace import IngressId
+
+        assert TypeAdapter(IngressId).validate_python("  12  ") == "12"
