@@ -35,7 +35,6 @@ _EXTERNAL_ENV_KEYS = (
     "LLM__TOOLS",
     "LLM__JSON_MODE",
     "LLM__MAX_CTX",
-    "PROMPTS__SOURCE",
     "PROMPTS__ROOT",
     "AUTH__BACKEND_IDENTITY_TOKEN",
 )
@@ -70,7 +69,6 @@ def test_loads_defaults_from_default_yaml() -> None:
     assert settings.llm.json_mode is True
     assert settings.llm.max_ctx == 131_072
 
-    assert settings.prompts.source == "file"
     assert settings.prompts.root == "prompts"
     assert settings.prompts.resolve_root() == Path(__file__).resolve().parents[3] / "prompts"
 

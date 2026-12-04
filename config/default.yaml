@@ -18,5 +18,4 @@ llm:
   max_ctx: 131072
 
 prompts:
-  source: file
   root: prompts

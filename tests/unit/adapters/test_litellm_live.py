@@ -38,7 +38,6 @@ from felops.ports.llm import (
     LLMToolSpec,
     ProviderCaps,
 )
-from felops.ports.prompts import PromptContext
 
 _ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
 
@@ -310,10 +309,11 @@ def test_stream_failure_is_mapped_too() -> None:
 
 
 def test_platform_prompts_drive_a_real_reply_in_the_customer_language() -> None:
-    ctx = PromptContext(workspace_id="w1", agent_id="a1", sub_agent_id="customer_support")
     store = FilePromptStore(REPO_PROMPTS)
     system = (
-        store.resolve("default", ctx).template + "\n\n" + store.resolve("responder", ctx).template
+        store.resolve("default", "customer_support").template
+        + "\n\n"
+        + store.resolve("responder", "customer_support").template
     )
     req = LLMRequest(
         messages=(

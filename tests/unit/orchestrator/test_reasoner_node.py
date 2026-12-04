@@ -19,7 +19,7 @@ from felops.ports.llm import (
     LLMResponse,
     ProviderCaps,
 )
-from felops.ports.prompts import PromptContext, PromptScope, PromptVersion
+from felops.ports.prompts import PromptScope, PromptVersion
 from tests.fakes.llm import StubLLMProvider
 from tests.fakes.prompt import StubPromptStore
 
@@ -58,11 +58,11 @@ class RecordingJSONLLMProvider:
 class SpyPromptStore(StubPromptStore):
     def __init__(self) -> None:
         super().__init__()
-        self.calls: list[tuple[str, PromptContext]] = []
+        self.calls: list[tuple[str, str | None]] = []
 
-    def resolve(self, name: str, ctx: PromptContext) -> PromptVersion:
-        self.calls.append((name, ctx))
-        return super().resolve(name, ctx)
+    def resolve(self, name: str, sub_agent_id: str | None = None) -> PromptVersion:
+        self.calls.append((name, sub_agent_id))
+        return super().resolve(name, sub_agent_id)
 
 
 def _chunk(
@@ -179,16 +179,7 @@ async def test_prompt_composition_includes_instructions_history_chunks_and_warni
     await node(state)
 
     assert [name for name, _ in store.calls] == ["default", "persona", "wizard_block"]
-    assert all(
-        prompt_ctx
-        == PromptContext(
-            workspace_id="ws-1",
-            agent_id="agent-1",
-            sub_agent_id="customer_support",
-            node="reasoner",
-        )
-        for _, prompt_ctx in store.calls
-    )
+    assert all(sub_agent_id == "customer_support" for _, sub_agent_id in store.calls)
 
     assert len(llm.requests) == 1
     req = llm.requests[0]
@@ -225,7 +216,7 @@ async def test_optional_prompt_composition_and_literal_single_pass_slots() -> No
     store = SpyPromptStore()
     store.add(PromptScope.PLATFORM, "default", "BASE SAFETY")
     store.add(
-        PromptScope.PLATFORM_SUB_AGENT,
+        PromptScope.SUB_AGENT,
         "persona",
         "PERSONA",
         sub_agent_id="customer_support",
@@ -283,7 +274,7 @@ async def test_persona_is_composed_without_agent_config() -> None:
     store = SpyPromptStore()
     store.add(PromptScope.PLATFORM, "default", "BASE SAFETY")
     store.add(
-        PromptScope.PLATFORM_SUB_AGENT,
+        PromptScope.SUB_AGENT,
         "persona",
         "CUSTOMER SUPPORT PERSONA",
         sub_agent_id="customer_support",
@@ -541,7 +532,7 @@ async def test_missing_optional_prompt_templates_are_safe(missing_name: str) -> 
         store.add(PromptScope.PLATFORM, "wizard_block", "Wizard [[agent_name]]")
     else:
         store.add(
-            PromptScope.PLATFORM_SUB_AGENT,
+            PromptScope.SUB_AGENT,
             "persona",
             "PERSONA TEXT",
             sub_agent_id="customer_support",
