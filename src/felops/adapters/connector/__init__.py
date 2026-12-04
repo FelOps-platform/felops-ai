@@ -1,5 +1,5 @@
-"""MCP connector adapter (task 1.10)."""
+"""Backend REST connector adapter (§5.1, contract §4.1)."""
 
-from felops.adapters.connector.mcp import McpConnector
+from felops.adapters.connector.backend import BackendConnector, BackendConnectorConfig
 
-__all__ = ["McpConnector"]
+__all__ = ["BackendConnector", "BackendConnectorConfig"]

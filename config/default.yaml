@@ -19,3 +19,8 @@ llm:
 
 prompts:
   root: prompts
+
+backend:
+  timeout: 10.0
+  max_running_polls: 3
+  running_poll_interval: 0.25
