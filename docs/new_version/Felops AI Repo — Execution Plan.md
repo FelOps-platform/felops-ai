@@ -44,7 +44,7 @@
 | ID | Task | Module (§) | Own | Days | Dep | Done when |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1.1 | Qdrant VectorStore adapter; workspace scoping derived from `NameSpace` | §2.3, §5.1 | B | 2 | 0.5 | Namespace isolation test passes |
-| 1.2 | BGE-M3 EmbeddingModel in thread pool | §3, §4 Embedding | B | 2 | 0.5 | API loop not blocked |
+| 1.2 | BGE-M3 EmbeddingModel via external TEI service over async HTTP | §3, §4 Embedding | B | 2 | 0.5 | API loop not blocked; TEI requests are asynchronous |
 | 1.3 | Ingestion v0: text/TXT → fixed chunks → embed → upsert | §8.5 | B | 3 | 1.1, 1.2 | Chunks in Qdrant |
 | 1.4 | Retriever v0: dense top-k with citations | §4 Retriever | B | 2 | 1.3 | Recall on 5 Q&A |
 | 1.5 | Graph v1: guardrails stub → router (rules) → retriever → reasoner → responder | §6.3 | A | 4 | 0.9, 1.4 | Grounded answer |
@@ -98,7 +98,7 @@
 
 | ID | Task | Module (§) | Own | Days | Dep | Done when |
 | --- | --- | --- | --- | --- | --- | --- |
-| 4.1 | Prompt Registry v1: Postgres versions, resolution order, wizard block slots, general templates, versions pinned per run | §4, §2.3 | D | 4 | 2.5 | Rollback works |
+| 4.1 | File prompt templates v1: general templates for planner, router v1, responder, and tool block slots; content-hash versions recorded in run traces | §4, §2.3 | D | 2 | 2.5 | All nodes resolve file templates by `sub_agent_id` |
 | 4.2 | Conversation Manager: modes, human\_control forward-only, `active_sub_agent_id` constant | §4, §6.4 | A | 3 | 3.1 | Agent silent in takeover |
 | 4.3 | POST `/workspaces/{workspace_id}/conversations/{id}/mode` | §7.1 | A | 1 | 4.2 | Mode switches |
 | 4.4 | Events table with `seq`, `Last-Event-ID` replay, GET `/trace` | §2.2, §7.1 | D | 3 | 2.6 | Replay after reconnect |
@@ -166,7 +166,7 @@ Simple → upgrades → final. Phase in brackets.
 | Vector store | Qdrant dense, scoped by `NameSpace.workspace_id` (P1) | Sparse vectors (P5) | Dedicated collection (P9), pgvector adapter (P10) |
 | Retriever | Dense (P1) | Hybrid + RRF (P5) | Rerank, per-agent strategy (P8) |
 | Ingestion | Text/TXT, fixed chunks (P1) | PDF/DOCX/URL (P2) → status, retry, dedupe, heading chunks (P3) → Arabic normalization (P4) | Per-source-type chunking (P8) |
-| Prompt Registry | File templates (P0–P1) | Postgres versions, resolution order (P4) | Eval gating, rollback (P8) |
+| Prompt Registry | File templates by `sub_agent_id` (P0–P1) | General templates for all nodes, tool block slots, content-hash tracing (P4) | CI eval gating on prompt diffs, Git rollback (P8) |
 | Planner | Direct tool call (P2) | Up to 2 steps (P3) | Multi-step, deps, replan (P7) |
 | Tool Registry | `effective_tools` function (P1) | Manifest + `effective_for` + catalog sync (P2) → recompute + validate (P4) | Zero out-of-set gate in eval (P8) |
 | MCP Client | Mock connector (P1) | Call by `connector_id`, no credentials (P2) | Pooling, timeouts (P7) |
@@ -191,7 +191,7 @@ Simple → upgrades → final. Phase in brackets.
 | P1 | Graph v1, persona | Qdrant, embeddings, ingestion, retriever | Mock MCP, `effective_tools` | Messages API, SSE, sources API |
 | P2 | Graph v2 (tools) | PDF/DOCX/URL, eval seed | Tool Registry, executor, policy | Per-request config, catalog sync, events |
 | P3 | Checkpoint, approval gate, planner | Status machine, chunking v1 | Ledger, outcome handling, policy v1 | Decision API, jobs, webhooks |
-| P4 | Modes, guardrails v1, router | Memory v0, Arabic normalization | Preview, validate | Prompt Registry, events table |
+| P4 | Modes, guardrails v1, router | Memory v0, Arabic normalization | Preview, validate | Prompt templates, events table |
 | P5 | Handoffs, output loop, latency | Hybrid, demo data, leakage test | Gateway v1, E2E tests, recovery | Demo console |
 | P6 | Approval and takeover hardening | AR+EN quality check | Failure drills, load | Clean install, demo script |
 | P7 | Runtime reliability | API and platform tests | Planner v1, tuning | Long-term memory |
@@ -244,7 +244,7 @@ The three weeks before the freeze (P5) are the slip buffer for the MVP.
 | 8.6 | Langfuse tracing | §3 | B | 4 | 4.4 | Traces visible |
 | 8.7 | Evals in CI + sampled-trace evals | §4 Evaluation | B | 3 | 8.4, 8.5 | PR blocked on regression |
 | 8.8 | Model Gateway v2: tier routing, vLLM adapter | §4 Gateway | A | 6 | 5.4 | Route by tier |
-| 8.9 | Prompt versioning with eval gate and rollback | §4 Prompt Registry | B | 4 | 4.1, 8.7 | Bad prompt rejected |
+| 8.9 | Prompt CI eval gate: run evals on `prompts/` changes, block regressions on PRs (Git rollback) | §4 Prompt Registry | B | 2 | 4.1, 8.7 | Bad prompt PR rejected |
 | 8.10 | Confidence threshold τ per agent, calibrate | §6.5 | C | 3 | 8.4 | Handoff rate on target |
 | 8.11 | Grow datasets: 100 Q&A (AR+EN), 30 tool scenarios | §4 Evaluation | C | 4 | 2.9 | Datasets in Langfuse |
 
@@ -346,7 +346,7 @@ Each advanced step has its basic step in an earlier phase.
 | ModelPolicy (P9) | Gateway v2 (P8) | ✔ |
 | Guardrails v2 (P9) | v1 (P4), stub (P1) | ✔ |
 | Long-term memory (P7) | Memory v0 (P4) | ✔ |
-| Prompt eval gate (P8) | Registry v1 (P4), file (P0) | ✔ |
+| Prompt eval gate (P8) | File prompt templates v1 (P4), file store (P0) | ✔ |
 | Langfuse (P8) | Trace events (P4) | ✔ |
 | Full evals (P8) | Seed (P2), E2E (P5) | ✔ |
 | Isolation CI (P9) | Leakage test (P5), filter (P1) | ✔ |

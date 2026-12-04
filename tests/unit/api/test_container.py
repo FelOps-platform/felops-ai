@@ -1,29 +1,380 @@
-"""Unit tests for app/container.py and api/deps.py get_graph."""
+"""Unit tests for app/container.py and api/deps.py dependencies."""
+
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.state import CompiledStateGraph
 
-from felops.api.deps import get_graph
+import felops.app.container as container_module
+from felops.adapters.embedding import TeiEmbeddingModel
+from felops.adapters.prompts.file_store import FilePromptStore
+from felops.adapters.vector import QdrantVectorStore
+from felops.api.deps import get_embedding_model, get_graph, get_message_service, get_vector_store
 from felops.api.main import app
 from felops.app.container import Container, init_container
+from felops.app.settings import IngestionFetchSettings, IngestionSettings, Settings
+from felops.orchestrator.graph import make_thread_config
+from felops.ports.prompts import PromptScope
+from felops.services.ingestion import IngestionPipeline
+from felops.services.message_service import MessageService
+from felops.services.retrieval.dense import DenseRetriever
 
 
-def test_init_container():
-    container = init_container()
+@pytest.fixture(autouse=True)
+def _isolate_developer_dotenv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in (
+        "FELOPS_CONFIG_PATH",
+        "EMBEDDING__URL",
+        "EMBEDDING__MODEL_ID",
+        "EMBEDDING__DIM",
+        "EMBEDDING__BATCH_SIZE",
+        "EMBEDDING__TIMEOUT",
+        "EMBEDDING__TRUNCATE",
+        "VECTOR__URL",
+        "VECTOR__API_KEY",
+        "VECTOR__COLLECTION_NAME",
+        "VECTOR__TIMEOUT",
+        "INGESTION__FETCH__TIMEOUT_SECONDS",
+        "INGESTION__FETCH__MAX_BYTES",
+        "INGESTION__FETCH__REQUIRE_HTTPS",
+        "INGESTION__FETCH__ALLOWED_HOSTS",
+        "INGESTION__FETCH__ALLOW_PRIVATE_HOSTS",
+        "INGESTION__FETCH__ALLOWED_CONTENT_TYPES",
+        "LLM__API_KEY",
+        "LLM__PROVIDER",
+        "LLM__MODEL",
+        "LLM__TIMEOUT",
+        "LLM__TOOLS",
+        "LLM__JSON_MODE",
+        "LLM__MAX_CTX",
+        "PROMPTS__ROOT",
+        "AUTH__BACKEND_IDENTITY_TOKEN",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def _capture_graph_build(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    captured: dict[str, object] = {}
+    original_build_graph = container_module.build_graph
+
+    def capture_build_graph(**kwargs: object) -> CompiledStateGraph:
+        captured.update(kwargs)
+        return original_build_graph(**kwargs)
+
+    monkeypatch.setattr(container_module, "build_graph", capture_build_graph)
+    return captured
+
+
+def _unconfigured_settings(monkeypatch: pytest.MonkeyPatch) -> Settings:
+    monkeypatch.delenv("LLM__API_KEY", raising=False)
+    monkeypatch.delenv("LLM__PROVIDER", raising=False)
+    monkeypatch.delenv("LLM__MODEL", raising=False)
+    return Settings(_env_file=None)
+
+
+def test_init_container(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("EMBEDDING__URL", raising=False)
+    monkeypatch.delenv("VECTOR__URL", raising=False)
+    settings = _unconfigured_settings(monkeypatch)
+    container = init_container(settings=settings)
     assert isinstance(container, Container)
+    assert container.settings is settings
     assert isinstance(container.checkpointer, InMemorySaver)
     assert isinstance(container.graph, CompiledStateGraph)
     assert container.graph.checkpointer is container.checkpointer
+    assert isinstance(container.message_service, MessageService)
+    assert container.embedding is None
+    assert container.vector_store is None
+    assert container.ingestion is None
 
 
-def test_get_graph_dependency():
+def test_init_container_without_api_key_keeps_llm_none_and_wires_file_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _unconfigured_settings(monkeypatch)
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=settings)
+
+    assert captured["llm"] is None
+    assert isinstance(captured["prompt_store"], FilePromptStore)
+    assert isinstance(container.graph, CompiledStateGraph)
+
+
+def test_init_container_file_prompt_store_resolves_shipped_persona_and_wizard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompts_root = Path(__file__).resolve().parents[3] / "prompts"
+    monkeypatch.setenv("PROMPTS__ROOT", str(prompts_root))
+    settings = _unconfigured_settings(monkeypatch)
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=settings)
+
+    store = captured["prompt_store"]
+    assert isinstance(store, FilePromptStore)
+    assert settings.prompts.resolve_root() == prompts_root.resolve()
+    persona = store.resolve("persona", "customer_support")
+    wizard = store.resolve("wizard_block", "customer_support")
+    assert persona.scope is PromptScope.SUB_AGENT
+    assert "customer support sub-agent" in persona.template.lower()
+    assert wizard.scope is PromptScope.PLATFORM
+    assert "[[agent_name]]" in wizard.template
+    assert isinstance(container.graph, CompiledStateGraph)
+
+
+@pytest.mark.asyncio
+async def test_init_container_missing_prompt_root_keeps_graph_operational(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("PROMPTS__ROOT", str(tmp_path / "missing-prompts"))
+    settings = _unconfigured_settings(monkeypatch)
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=settings)
+
+    assert captured["prompt_store"] is None
+    assert isinstance(container.graph, CompiledStateGraph)
+    result = await container.graph.ainvoke(
+        {
+            "workspace_id": "ws-fallback",
+            "agent_id": "agent-fallback",
+            "messages": [HumanMessage(content="Hello")],
+        },
+        config=make_thread_config("ws-fallback", "missing-prompts-thread"),
+    )
+    assert result["messages"][-1].content == "Hello! How can I help you today?"
+
+
+def test_init_container_auto_wires_litellm_and_file_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM__API_KEY", "test-api-key")
+    monkeypatch.setenv("LLM__PROVIDER", "openai")
+    monkeypatch.setenv("LLM__MODEL", "gpt-4o-mini")
+    settings = Settings(_env_file=None)
+    captured = _capture_graph_build(monkeypatch)
+
+    init_container(settings=settings)
+
+    from felops.adapters.llm.litellm import LiteLLMProvider
+
+    llm = captured["llm"]
+    assert isinstance(llm, LiteLLMProvider)
+    assert llm.provider == "openai"
+    assert llm.capabilities.json_mode is True
+    assert llm.capabilities.tools is True
+    assert llm.capabilities.max_ctx == 131_072
+    assert llm._default_model == "gpt-4o-mini"
+    assert llm._api_key == "test-api-key"
+    assert llm._timeout == 30.0
+    assert isinstance(captured["prompt_store"], FilePromptStore)
+
+
+def test_init_container_auto_wires_dense_retriever_from_resolved_adapters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("EMBEDDING__URL", raising=False)
+    monkeypatch.delenv("VECTOR__URL", raising=False)
+    embedding = object()
+    vector_store = object()
+    captured = _capture_graph_build(monkeypatch)
+
+    init_container(
+        settings=Settings(_env_file=None),
+        embedding=embedding,
+        vector_store=vector_store,
+    )
+
+    retriever = captured["retriever"]
+    assert isinstance(retriever, DenseRetriever)
+    assert retriever.embedding_model is embedding
+    assert retriever.vector_store is vector_store
+
+
+@pytest.mark.parametrize(
+    ("embedding", "vector_store"),
+    [(object(), None), (None, object())],
+)
+def test_init_container_does_not_auto_wire_retriever_without_both_adapters(
+    monkeypatch: pytest.MonkeyPatch,
+    embedding: object | None,
+    vector_store: object | None,
+) -> None:
+    monkeypatch.delenv("EMBEDDING__URL", raising=False)
+    monkeypatch.delenv("VECTOR__URL", raising=False)
+    captured = _capture_graph_build(monkeypatch)
+
+    init_container(
+        settings=Settings(_env_file=None),
+        embedding=embedding,
+        vector_store=vector_store,
+    )
+
+    assert captured["retriever"] is None
+
+
+def test_init_container_explicit_adapters_override_auto_retriever_and_reach_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("EMBEDDING__URL", raising=False)
+    monkeypatch.delenv("VECTOR__URL", raising=False)
+    embedding = object()
+    vector_store = object()
+    explicit_retriever = object()
+    llm = object()
+    prompt_store = object()
+    monkeypatch.setenv("LLM__API_KEY", "test-api-key")
+    monkeypatch.setenv("LLM__PROVIDER", "openai")
+    captured = _capture_graph_build(monkeypatch)
+
+    init_container(
+        settings=Settings(_env_file=None),
+        embedding=embedding,
+        vector_store=vector_store,
+        retriever=explicit_retriever,
+        llm=llm,
+        prompt_store=prompt_store,
+    )
+
+    assert captured["retriever"] is explicit_retriever
+    assert captured["llm"] is llm
+    assert captured["prompt_store"] is prompt_store
+
+
+@pytest.mark.parametrize(
+    ("embedding_url", "qdrant_url"),
+    [("http://tei:80", None), (None, "http://qdrant:6333"), (None, None)],
+)
+def test_init_container_leaves_ingestion_unconfigured_without_both_urls(
+    monkeypatch: pytest.MonkeyPatch,
+    embedding_url: str | None,
+    qdrant_url: str | None,
+) -> None:
+    if embedding_url is None:
+        monkeypatch.delenv("EMBEDDING__URL", raising=False)
+    else:
+        monkeypatch.setenv("EMBEDDING__URL", embedding_url)
+    if qdrant_url is None:
+        monkeypatch.delenv("VECTOR__URL", raising=False)
+    else:
+        monkeypatch.setenv("VECTOR__URL", qdrant_url)
+
+    assert init_container(settings=_unconfigured_settings(monkeypatch)).ingestion is None
+
+
+def test_init_container_wires_ingestion_with_configured_fetch_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    settings = Settings(
+        _env_file=None,
+        ingestion=IngestionSettings(
+            fetch=IngestionFetchSettings(
+                timeout_seconds=8.5,
+                max_bytes=4096,
+                allowed_hosts=["docs.example", "cdn.example"],
+                allow_private_hosts=["docs.example"],
+                allowed_content_types=["application/pdf", "text/markdown"],
+                require_https=False,
+            )
+        ),
+    )
+
+    container = init_container(settings=settings)
+
+    assert isinstance(container.ingestion, IngestionPipeline)
+    fetcher = container.ingestion.text_fetcher
+    assert fetcher is not None
+    assert fetcher.timeout_seconds == 8.5
+    assert fetcher.max_bytes == 4096
+    assert fetcher.allowed_hosts == {"docs.example", "cdn.example"}
+    assert fetcher.allow_private_hosts == {"docs.example"}
+    assert fetcher.allowed_content_types == {"application/pdf", "text/markdown"}
+    assert fetcher.require_https is False
+
+
+def test_init_container_wires_tei_when_embedding_url_set(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+    assert isinstance(container.embedding, TeiEmbeddingModel)
+    assert container.embedding.model_id == "BAAI/bge-m3"
+    assert container.embedding.dim == 1024
+
+
+def test_init_container_wires_qdrant_when_qdrant_url_set(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+    assert isinstance(container.vector_store, QdrantVectorStore)
+
+
+def test_get_graph_dependency(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.delenv("EMBEDDING__URL", raising=False)
+    monkeypatch.delenv("LLM__API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
     with TestClient(app):
         req = Request({"type": "http", "app": app})
         g = get_graph(req)
         assert isinstance(g, CompiledStateGraph)
+
+
+def test_get_embedding_model_dependency(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    with TestClient(app):
+        req = Request({"type": "http", "app": app})
+        emb = get_embedding_model(req)
+        assert isinstance(emb, TeiEmbeddingModel)
+
+
+def test_get_vector_store_dependency(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    with TestClient(app):
+        req = Request({"type": "http", "app": app})
+        vs = get_vector_store(req)
+        assert isinstance(vs, QdrantVectorStore)
+
+
+def test_lifespan_shutdown_closes_embedding_and_vector_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    monkeypatch.delenv("LLM__API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    closed: list[str] = []
+    orig_emb_close = TeiEmbeddingModel.close
+    orig_vs_close = QdrantVectorStore.close
+
+    async def _emb_close(self: TeiEmbeddingModel) -> None:
+        closed.append("embedding")
+        await orig_emb_close(self)
+
+    async def _vs_close(self: QdrantVectorStore) -> None:
+        closed.append("vector_store")
+        await orig_vs_close(self)
+
+    monkeypatch.setattr(TeiEmbeddingModel, "close", _emb_close)
+    monkeypatch.setattr(QdrantVectorStore, "close", _vs_close)
+
+    with TestClient(app):
+        assert app.state.embedding is not None
+        assert app.state.vector_store is not None
+
+    assert closed == ["embedding", "vector_store"]
+    assert app.state.container is None
+    assert app.state.graph is None
+    assert app.state.embedding is None
+    assert app.state.vector_store is None
 
 
 def test_get_graph_uninitialized_raises():
@@ -31,3 +382,37 @@ def test_get_graph_uninitialized_raises():
     req = Request({"type": "http", "app": empty_app})
     with pytest.raises(RuntimeError, match="Graph has not been initialized"):
         get_graph(req)
+
+
+def test_get_embedding_model_uninitialized_raises():
+    empty_app = FastAPI()
+    req = Request({"type": "http", "app": empty_app})
+    with pytest.raises(RuntimeError, match="EmbeddingModel has not been initialized"):
+        get_embedding_model(req)
+
+
+def test_get_vector_store_uninitialized_raises():
+    empty_app = FastAPI()
+    req = Request({"type": "http", "app": empty_app})
+    with pytest.raises(RuntimeError, match="VectorStore has not been initialized"):
+        get_vector_store(req)
+
+
+def test_get_message_service_dependency():
+    with TestClient(app):
+        req = Request({"type": "http", "app": app})
+        assert isinstance(get_message_service(req), MessageService)
+
+
+def test_get_message_service_uninitialized_container_raises():
+    req = Request({"type": "http", "app": FastAPI()})
+    with pytest.raises(RuntimeError, match="Container has not been initialized"):
+        get_message_service(req)
+
+
+def test_get_message_service_missing_service_raises():
+    partial_app = FastAPI()
+    partial_app.state.container = SimpleNamespace(message_service=None)
+    req = Request({"type": "http", "app": partial_app})
+    with pytest.raises(RuntimeError, match="MessageService has not been initialized"):
+        get_message_service(req)

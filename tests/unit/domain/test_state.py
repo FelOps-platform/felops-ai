@@ -1,5 +1,6 @@
 """Unit tests for felops.domain.state  AgentState and all value objects."""
 
+import copy
 import operator
 
 import pytest
@@ -8,6 +9,7 @@ from langgraph.graph.message import add_messages
 from pydantic import ValidationError
 
 from felops.domain.agent import HandoffReason
+from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import (
     STATE_TYPES,
     AgentConfig,
@@ -16,9 +18,9 @@ from felops.domain.state import (
     AgentToolConfig,
     Approval,
     ApprovalStatus,
-    Chunk,
     Plan,
     PlanStep,
+    StrictAgentConfig,
     ToolCall,
     TraceEvent,
 )
@@ -79,29 +81,6 @@ class TestPlan:
         assert len(plan.steps) == 2
 
 
-# Chunk
-
-
-class TestChunk:
-    def test_creation(self):
-        c = Chunk(chunk_id="c-1", source_id="src-1", content="hello")
-        assert c.chunk_id == "c-1"
-        assert c.source_id == "src-1"
-        assert c.content == "hello"
-        assert c.score == 0.0
-        assert c.metadata == {}
-
-    def test_score_and_metadata(self):
-        c = Chunk(chunk_id="c-1", source_id="s", content="x", score=0.9, metadata={"page": 1})
-        assert c.score == 0.9
-        assert c.metadata["page"] == 1
-
-    def test_frozen(self):
-        c = Chunk(chunk_id="c-1", source_id="s", content="x")
-        with pytest.raises(ValidationError):
-            c.content = "y"  # type: ignore[misc]
-
-
 # ToolCall
 
 
@@ -128,6 +107,15 @@ class TestToolCall:
         with pytest.raises(ValidationError):
             ToolCall(tool_id="tool-1", tool_name="shopify_lookup", idem_key=None)  # type: ignore[arg-type]
 
+    @pytest.mark.parametrize("key", ["", "   ", "\t\n"])
+    def test_blank_idem_key_rejected(self, key):
+        with pytest.raises(ValidationError):
+            ToolCall(tool_id="tool", idem_key=key)
+
+    def test_empty_tool_id_rejected(self):
+        with pytest.raises(ValidationError):
+            ToolCall(tool_id="", idem_key="key")
+
     def test_no_side_effect_class_field(self):
         assert "side_effect_class" not in ToolCall.model_fields
 
@@ -150,6 +138,7 @@ class TestToolCall:
 
     def test_state_types_allowlist(self):
         assert ToolCall in STATE_TYPES
+        assert RetrievedChunk in STATE_TYPES
         assert len(STATE_TYPES) == 11
         assert all(t.__name__ != "SideEffectClass" for t in STATE_TYPES)
 
@@ -205,12 +194,75 @@ class TestApproval:
         b = Approval(call_id="c-1", tool_id="a", params_hash="h")
         assert a.approval_id != b.approval_id
 
+    def test_params_deeply_immutable_and_status_mutable(self):
+        source = {"x": {"items": [1, 2]}}
+        ap = Approval(call_id="c", tool_id="a", params_hash="h", params=source)
+        source["x"]["items"].append(3)
+        assert ap.params["x"]["items"] == [1, 2]
+        with pytest.raises(TypeError):
+            ap.params["new"] = 1
+        with pytest.raises(TypeError):
+            ap.params["x"]["items"].append(3)
+        with pytest.raises(ValidationError):
+            ap.params = {}
+        ap.status = ApprovalStatus.APPROVED
+        ap.approver_id = "user"
+
+    @pytest.mark.parametrize("field", ["call_id", "tool_id", "params_hash"])
+    def test_empty_required_ids_rejected(self, field):
+        values = dict(call_id="c", tool_id="a", params_hash="h")
+        values[field] = ""
+        with pytest.raises(ValidationError):
+            Approval(**values)
+
     def test_mutable_status(self):
         ap = Approval(call_id="c-1", tool_id="a", params_hash="h")
         ap.status = ApprovalStatus.APPROVED
         ap.approver_id = "user-42"
         assert ap.status == ApprovalStatus.APPROVED
         assert ap.approver_id == "user-42"
+
+    def test_params_serialization_deepcopy_and_strict_msgpack_roundtrip(self, monkeypatch):
+        import langgraph.checkpoint.serde._msgpack as _msgpack
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+        ap = Approval(call_id="c", tool_id="t", params_hash="h", params={"nested": [{"x": 1}]})
+        assert isinstance(ap.model_dump()["params"], dict)
+        assert Approval.model_validate_json(ap.model_dump_json()) == ap
+        duplicate = copy.deepcopy(ap)
+        with pytest.raises(TypeError):
+            duplicate.params["nested"].append(2)
+
+        monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
+        monkeypatch.setattr(_msgpack, "STRICT_MSGPACK_ENABLED", True)
+        serde = JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)
+        restored = serde.loads_typed(serde.dumps_typed(ap))
+        assert isinstance(restored, Approval)
+        with pytest.raises(TypeError):
+            restored.params["nested"][0]["x"] = 2
+
+
+class TestRetrievedChunk:
+    def test_strict_msgpack_serializer_roundtrip(self, monkeypatch):
+        import langgraph.checkpoint.serde._msgpack as _msgpack
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+        chunk = RetrievedChunk(
+            chunk_id="chunk-42",
+            source_id="source-7",
+            content="Résumé des résultats — 東京のデータ",
+            score=0.73,
+            metadata={"tags": ["résumé", "東京"], "details": {"page": 4, "kind": "paragraph"}},
+        )
+
+        monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
+        monkeypatch.setattr(_msgpack, "STRICT_MSGPACK_ENABLED", True)
+        assert RetrievedChunk in STATE_TYPES
+        serde = JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)
+        restored = serde.loads_typed(serde.dumps_typed(chunk))
+
+        assert isinstance(restored, RetrievedChunk)
+        assert restored == chunk
 
 
 # TraceEvent
@@ -245,6 +297,10 @@ class TestTraceEvent:
 
 
 class TestAgentConfig:
+    def test_tool_id_must_be_nonempty(self):
+        with pytest.raises(ValidationError):
+            AgentToolConfig(tool_id="")
+
     def test_defaults(self):
         cfg = AgentConfig()
         assert cfg.name == ""
@@ -307,6 +363,132 @@ class TestAgentState:
     def test_confidence_default(self):
         state = AgentState(workspace_id="ws-1", agent_id="ag-1")
         assert state.confidence == 0.0
+
+    def test_p1_channel_defaults(self):
+        state = AgentState(workspace_id="ws-1", agent_id="ag-1")
+        assert state.route is None
+        assert state.conversation_mode == "active"
+        assert state.guardrails_blocked is False
+        assert state.draft_answer is None
+        assert state.citations == []
+
+    def test_p1_channels_accept_values(self):
+        state = AgentState(
+            workspace_id="ws-1",
+            agent_id="ag-1",
+            route="question",
+            conversation_mode="assistance_requested",
+            guardrails_blocked=True,
+            draft_answer="Grounded answer",
+            citations=[{"source_id": "src-1", "source_name": "FAQ", "chunk_id": "c-1"}],
+        )
+        assert state.route == "question"
+        assert state.conversation_mode == "assistance_requested"
+        assert state.guardrails_blocked is True
+        assert state.draft_answer == "Grounded answer"
+        assert state.citations == [
+            {"source_id": "src-1", "source_name": "FAQ", "chunk_id": "c-1"}
+        ]
+
+    @pytest.mark.parametrize(
+        "route", ["question", "task", "greeting", "human_control", None]
+    )
+    def test_valid_routes_accepted(self, route):
+        state = AgentState(workspace_id="ws-1", agent_id="ag-1", route=route)
+        assert state.route == route
+
+    def test_invalid_route_rejected(self):
+        with pytest.raises(ValidationError):
+            AgentState(workspace_id="ws-1", agent_id="ag-1", route="chit_chat")  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "mode", ["active", "assistance_requested", "human_control", "closed"]
+    )
+    def test_valid_conversation_modes_accepted(self, mode):
+        state = AgentState(workspace_id="ws-1", agent_id="ag-1", conversation_mode=mode)
+        assert state.conversation_mode == mode
+
+    def test_invalid_conversation_mode_rejected(self):
+        with pytest.raises(ValidationError):
+            AgentState(
+                workspace_id="ws-1",
+                agent_id="ag-1",
+                conversation_mode="ai",  # type: ignore[arg-type]
+            )
+
+    @pytest.mark.parametrize("confidence", [0.0, 0.5, 1.0])
+    def test_confidence_within_bounds_accepted(self, confidence):
+        state = AgentState(workspace_id="ws-1", agent_id="ag-1", confidence=confidence)
+        assert state.confidence == confidence
+
+    @pytest.mark.parametrize("confidence", [-0.01, 1.01, 2.0])
+    def test_confidence_out_of_bounds_rejected(self, confidence):
+        with pytest.raises(ValidationError):
+            AgentState(workspace_id="ws-1", agent_id="ag-1", confidence=confidence)
+
+    def test_p1_fields_strict_msgpack_roundtrip(self, monkeypatch):
+        import langgraph.checkpoint.serde._msgpack as _msgpack
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+        state = AgentState(
+            workspace_id="ws-1",
+            agent_id="ag-1",
+            conversation_id="conv-1",
+            messages=[HumanMessage(content="Where is my order?", id="msg-1")],
+            retrieved_context=[
+                RetrievedChunk(
+                    chunk_id="c-1",
+                    source_id="src-1",
+                    content="Orders ship in 2 days.",
+                    score=0.9,
+                    metadata={"source_name": "Shipping FAQ", "chunk_index": 0},
+                )
+            ],
+            route="question",
+            conversation_mode="active",
+            guardrails_blocked=False,
+            draft_answer="Orders ship in 2 days.",
+            citations=[
+                {"source_id": "src-1", "source_name": "Shipping FAQ", "chunk_id": "c-1"}
+            ],
+            confidence=0.87,
+            handoff=HandoffReason.LOW_CONFIDENCE,
+        )
+
+        monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
+        monkeypatch.setattr(_msgpack, "STRICT_MSGPACK_ENABLED", True)
+        serde = JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)
+
+        # Checkpoints persist channel values, not the AgentState object itself,
+        # so round-trip the fields as LangGraph would see them.
+        payload = {
+            "messages": state.messages,
+            "retrieved_context": state.retrieved_context,
+            "route": state.route,
+            "conversation_mode": state.conversation_mode,
+            "guardrails_blocked": state.guardrails_blocked,
+            "draft_answer": state.draft_answer,
+            "citations": state.citations,
+            "confidence": state.confidence,
+            "handoff": state.handoff,
+        }
+        restored = serde.loads_typed(serde.dumps_typed(payload))
+
+        assert restored["route"] == "question"
+        assert restored["conversation_mode"] == "active"
+        assert restored["guardrails_blocked"] is False
+        assert restored["draft_answer"] == "Orders ship in 2 days."
+        assert restored["citations"] == [
+            {"source_id": "src-1", "source_name": "Shipping FAQ", "chunk_id": "c-1"}
+        ]
+        assert restored["confidence"] == 0.87
+        assert restored["handoff"] == HandoffReason.LOW_CONFIDENCE
+        assert isinstance(restored["retrieved_context"][0], RetrievedChunk)
+        assert restored["retrieved_context"][0].metadata == {
+            "source_name": "Shipping FAQ",
+            "chunk_index": 0,
+        }
+        assert restored["messages"][0].content == "Where is my order?"
 
     def test_messages_accepts_base_messages(self):
         state = AgentState(workspace_id="ws-1", agent_id="ag-1")
@@ -378,3 +560,53 @@ class TestAgentState:
         state = AgentState(workspace_id="ws-1", agent_id="ag-1", agent_config=cfg)
         assert state.agent_config is not None
         assert state.agent_config.name == "Support"
+
+
+class TestStrictAgentConfig:
+    def test_required_contract_fields_and_conversion(self):
+        payload = {
+            "name": "Support",
+            "instructions": {
+                "role": "help",
+                "language_constraints": "English",
+                "response_format": "text",
+            },
+            "tools": [{"tool_id": "lookup", "requires_approval": False}],
+            "unknown": 1,
+        }
+        cfg = StrictAgentConfig.model_validate(payload)
+        assert cfg.to_agent_config().name == "Support"
+        assert "unknown" not in cfg.model_dump()
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {},
+            {"name": " ", "instructions": {}, "tools": []},
+            {
+                "name": "x",
+                "instructions": {"role": "r", "language_constraints": "l", "response_format": "f"},
+                "tools": [{"tool_id": "x"}],
+            },
+        ],
+    )
+    def test_invalid_contract_config_rejected(self, payload):
+        with pytest.raises(ValidationError):
+            StrictAgentConfig.model_validate(payload)
+
+
+class TestStrictAgentConfigSubAgents:
+    _BASE = {
+        "name": "Support",
+        "instructions": {"role": "r", "language_constraints": "", "response_format": ""},
+        "tools": [],
+    }
+
+    def test_default_sub_agent_accepted(self):
+        cfg = StrictAgentConfig.model_validate({**self._BASE, "sub_agents": ["customer_support"]})
+        assert cfg.sub_agents == ["customer_support"]
+
+    @pytest.mark.parametrize("sub_agents", [["other"], [], ["customer_support", "other"]])
+    def test_other_sub_agents_rejected(self, sub_agents):
+        with pytest.raises(ValidationError, match="sub_agent_unsupported"):
+            StrictAgentConfig.model_validate({**self._BASE, "sub_agents": sub_agents})
