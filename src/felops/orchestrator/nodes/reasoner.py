@@ -20,7 +20,7 @@ from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentConfig, AgentState
 from felops.orchestrator.nodes._message_utils import content_to_text
 from felops.ports.llm import LLMError, LLMMessage, LLMProvider, LLMRequest
-from felops.ports.prompts import PromptContext, PromptNotFound, PromptStore
+from felops.ports.prompts import PromptNotFound, PromptStore
 
 logger = logging.getLogger(__name__)
 
@@ -168,15 +168,12 @@ def _build_history_messages(
 
 
 def _resolve_base_rules(
-    prompt_store: PromptStore | None, context: PromptContext
+    prompt_store: PromptStore | None, sub_agent_id: str | None
 ) -> tuple[str, str | None]:
     if prompt_store is None:
         return _EMBEDDED_DEFAULT_RULES, None
     try:
-        resolved = prompt_store.resolve(
-            "default",
-            context,
-        )
+        resolved = prompt_store.resolve("default", sub_agent_id)
     except PromptNotFound:
         logger.debug("reasoner base prompt missing: default")
         return _EMBEDDED_DEFAULT_RULES, None
@@ -229,12 +226,12 @@ def _render_wizard_block(template: str, agent_config: AgentConfig) -> str:
 
 
 def _resolve_optional_prompt(
-    prompt_store: PromptStore | None, context: PromptContext, name: str
+    prompt_store: PromptStore | None, sub_agent_id: str | None, name: str
 ) -> tuple[str, str | None]:
     if prompt_store is None:
         return "", None
     try:
-        resolved = prompt_store.resolve(name, context)
+        resolved = prompt_store.resolve(name, sub_agent_id)
     except PromptNotFound:
         logger.debug("reasoner optional prompt missing: %s", name)
         return "", None
@@ -306,19 +303,15 @@ def make_reasoner_node(
                 "handoff": HandoffReason.LOW_CONFIDENCE,
             }
 
-        prompt_context = PromptContext(
-            workspace_id=state.workspace_id,
-            agent_id=state.agent_id,
-            sub_agent_id=state.sub_agent_id,
-            node="reasoner",
+        base_rules, default_version = _resolve_base_rules(prompt_store, state.sub_agent_id)
+        persona, persona_version = _resolve_optional_prompt(
+            prompt_store, state.sub_agent_id, "persona"
         )
-        base_rules, default_version = _resolve_base_rules(prompt_store, prompt_context)
-        persona, persona_version = _resolve_optional_prompt(prompt_store, prompt_context, "persona")
         wizard_block = ""
         wizard_version: str | None = None
         if state.agent_config is not None:
             wizard_template, wizard_version = _resolve_optional_prompt(
-                prompt_store, prompt_context, "wizard_block"
+                prompt_store, state.sub_agent_id, "wizard_block"
             )
             wizard_block = (
                 _render_wizard_block(wizard_template, state.agent_config)

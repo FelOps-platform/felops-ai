@@ -88,7 +88,7 @@ flowchart LR
 | `workspace_id` propagation | Set once at ingress by the `get_workspace_context()` dependency (`/workspaces/{workspace_id}/` path parameter) into a `WorkspaceContext` contextvar. Copied into graph state, the background-task context, MCP calls, log and trace baggage. Resume runs read it from their own request, and startup recovery rebuilds it from the job row. Repositories require it as a non-optional argument. |
 | Knowledge namespaces | `NameSpace(workspace_id, agent_id, source_id)`. Knowledge is agent-level and shared by all of the agent's sub-agents. A source belongs to exactly one agent. Default: shared collection per embedding model with indexed `workspace_id` payload. Workspace scoping is derived exclusively from `NameSpace.workspace_id`; `workspace_id` is not a filter key and is never duplicated into `Filter`. Enterprise tier: dedicated collection. |
 | Model config | `ModelPolicy` per workspace: allowed providers, tier-to-model map, local-only flag for sensitive data, monthly budget cap. The UI's "Model: Automatic (by plan)" is the default tier map. |
-| Prompts | Resolution order: workspace+agent+sub-agent override > workspace+sub-agent > platform sub-agent default > platform default. Template versions are pinned per run. |
+| Prompts | File-backed templates in the repo (`prompts/`), versioned in Git with content-hash versions. Resolution order: sub-agent template (`prompts/<sub_agent_id>/<name>.md`) > platform default (`prompts/platform/<name>.md`). Prompts are never workspace-scoped; per-agent customization comes exclusively from `agent_config.instructions` injected at run time via the wizard block. |
 | Agent scope | `AgentRef(agent_id, sub_agent_id, audience)` is resolved at ingress and pinned in graph state, checkpoint, events and usage records. V1: `sub_agent_id` is always `customer_support`, audience `external`. |
 | State | Checkpoint `thread_id = {workspace_id}:{conversation_id}`. Cache keys are prefixed by workspace. |
 | Connections and credentials | The AI repo never stores or sees connector secrets and is not told when a workspace connects or disconnects a connector. MCP Client sends `(workspace_id, connector_id, tool_id, args)` and the backend side resolves the connection. V1: one connection per connector per workspace. |
@@ -126,7 +126,7 @@ Modules marked **(§5)** implement a Protocol shown in §5. Their remaining meth
 | **Model Gateway** | Routes LLM calls by workspace policy (tier, privacy, cost, latency). Retry, fallback, token and cost metering. | `complete(req, route)`, `stream(req)`, `usage()` · wraps `LLMProvider` (§5) | Provider swap and failover without code change. Budget enforcement. | Planner, Reasoner, Guardrails, Observability |
 | **Embedding Service** | Batch and query embeddings through the external TEI service over async HTTP, with model versioning per index. | `embed_documents()`, `embed_query()`, `model_id` · `EmbeddingModel` (§5) | Keeps inference outside the API process and re-indexes on model change without touching the retriever. | Ingestion, Retriever, Memory |
 | **Retriever** | Dense + BM25 in parallel, RRF fusion, rerank, top-k with citations and namespace filters. | `retrieve(query, ctx, k)` · `RetrievalStrategy` (§5) | Better recall than dense-only, strategy per agent. | Embedding, VectorStore, Reranker, Reasoner |
-| **Prompt Registry** | Versioned templates resolved per workspace/agent/sub-agent/node. Composes the sub-agent's persona template with the agent-level wizard block (Role, Language & constraints, Response format). Templates are general; slots (agent fields, tool block) are filled at run time. **Per-sub-agent seam: persona (§4.2).** | `resolve(name, ctx)` (`ctx` carries `agent_id`, `sub_agent_id`), `publish(draft)`, `pin(run)` · `PromptStore` (§5) | Prompt changes ship without deploys, with rollback and eval gating. A new sub-agent brings its own persona. | Planner, Reasoner, Responder, Evaluation |
+| **Prompt Registry** | File-backed templates (`prompts/`) versioned in Git and resolved by `sub_agent_id` (falling back to platform defaults). Composes the sub-agent's persona template with the agent-level wizard block (Role, Language & constraints, Response format). Templates are general; slots (agent fields, tool block) are filled at run time. **Per-sub-agent seam: persona (§4.2).** | `resolve(name, sub_agent_id=None) -> PromptVersion` · `PromptStore` (§5) | Simple, reviewable Git-versioned templates with content-hash traceability and CI eval gating. No prompt database needed. A new sub-agent brings its own persona file. | Planner, Reasoner, Responder, Evaluation |
 | **Planner** | Turns a goal into a bounded plan over the active sub-agent's effective tools only: steps, dependencies, tool candidates. Caps on steps and time. Replans on failure. | `plan(state)`, `replan(state, failure)` | Prevents uncontrolled agent loops. Plans are inspectable. Cannot propose a tool the sub-agent does not hold. | Prompt Registry, Tool Registry, Model Gateway |
 | **Tool Registry** | Holds the system catalog copy and computes each sub-agent's effective tool set from the request's `agent_config` (§4.1). Per tool: description, input schema (`parameters`), `result_summary` and `effect_summary` templates, `connector_id`, version, `deprecated`. `requires_approval` is the user's setting, sent in `agent_config`; the AI repo adds no policy floor. **Per-sub-agent seam: effective tool set (§4.2).** | `apply_catalog(snapshot)`, `effective_for(agent_ref, agent_config)`, `get(tool_id)`, `validate_args(call)`, `recompute(agent_config)` | Single definition feeds planner, policy and executor. Sub-agent sets cannot drift from the user's selection. | Sub-Agent Registry, Policy Engine, MCP Client, backend catalog push |
 | **MCP Client** | Pooled MCP sessions, tool discovery, timeouts. Never handles credentials. A call to a connector that is not connected returns `connector_not_connected`. | `call_tool(connector_id, tool_id, args, idem_key)`, `list_tools(connector_id)` · adapts `Connector` (§5) | Connectors are decoupled from orchestration. | Executor, connectors (backend) |
@@ -180,7 +180,7 @@ Tool 7 is in no predefined set, so no sub-agent can use it even when selected.
 
 | Seam | Where | Keyed by | V1 value | When a sub-agent is added |
 |---|---|---|---|---|
-| **Persona prompt** | Prompt Registry (`PromptStore`) | `(workspace, agent_id, sub_agent_id, node)` | `customer_support` persona template plus the agent-level wizard block (Role, Language & constraints, Response format) | Add persona templates for the new `sub_agent_id`. Resolution order in §2.3. |
+| **Persona prompt** | Prompt Registry (`PromptStore`) | `sub_agent_id` | `customer_support` persona template (`prompts/customer_support/persona.md`) plus the agent-level wizard block (Role, Language & constraints, Response format) | Add persona template files under `prompts/<sub_agent_id>/`. Resolution order in §2.3. |
 | **Effective tool set** | Tool Registry | `AgentRef` | `P(customer_support) ∩ S` | Add a manifest with predefined ids. Sets derive per §4.1. |
 | Identity | Domain `AgentRef(agent_id, sub_agent_id, audience)` | state, checkpoint, events, usage | `sub_agent_id` constant | none |
 | Sub-agent manifest | `SubAgentRegistry` | `sub_agent_id` | one file manifest | add a manifest, enable per workspace in config |
@@ -235,8 +235,8 @@ class EmbeddingModel(Protocol):
     async def embed_documents(self, texts: list[str]) -> list[Vector]: ...
     async def embed_query(self, text: str) -> Vector: ...
 
-class PromptStore(Protocol):          # versioned, per-workspace, per-agent, per-sub-agent
-    def resolve(self, name: str, ctx: PromptContext) -> PromptVersion: ...   # ctx.agent_id, ctx.sub_agent_id
+class PromptStore(Protocol):          # file-backed, keyed by sub_agent_id (fallback: platform)
+    def resolve(self, name: str, sub_agent_id: str | None = None) -> PromptVersion: ...
 
 class RetrievalStrategy(Protocol):    # dense | hybrid_rrf | hybrid_rerank | graph (later)
     async def retrieve(self, q: Query, ctx: WorkspaceContext) -> list[RetrievedChunk]: ...
@@ -274,7 +274,7 @@ sub_agents: {enabled: [customer_support], resolver: static}
 | LLM provider | openai, anthropic, gemini, vLLM | `llm.provider` |
 | Vector store | qdrant, pgvector, weaviate, pinecone | `vector.store` |
 | Embedding | bge-m3, OpenAI-compatible | `embedding.model` |
-| Prompts | DB-backed, file-backed (dev) | `prompts.source` |
+| Prompts | File-backed (`prompts/` directory, Git-versioned) | `prompts.root` |
 | Retriever | dense, hybrid_rrf, hybrid_rerank | `retrieval.strategy` |
 | Tools | MCP, REST, native | per-tool `connector_id` |
 | Memory | postgres, redis | `memory.backend` |
@@ -288,7 +288,7 @@ sub_agents: {enabled: [customer_support], resolver: static}
 | **Strategy** | `RetrievalStrategy`, model routing policy, chunking strategy per source type, sub-agent resolution policy (`SubAgentResolver`). |
 | **Factory** | Registry builds adapters from config (`build_llm(cfg)`, `build_vector_store(cfg)`), cached per workspace config version. |
 | **Adapter** | LiteLLM to `LLMProvider`. MCP session to `Connector`. Qdrant client to `VectorStore`. |
-| **Repository** | Checkpoints, traces, idempotency ledger, prompt versions. Postgres hidden behind interfaces. |
+| **Repository** | Checkpoints, traces, events, jobs, idempotency ledger, catalog copy. Postgres hidden behind interfaces. |
 | **Chain of Responsibility** | Policy rules (allowlist, requires_approval, amount threshold, rate limit). Guardrail checks. Gateway fallback chain. |
 
 ---
@@ -332,7 +332,7 @@ class AgentState(TypedDict):
 | `responder` | Model Gateway, Prompt Registry | final message |
 | `memory_writer` | Memory | long-term facts, thread summary |
 
-No node is added for multi-sub-agent support. Every node resolves persona and tools from `(agent_id, sub_agent_id)` in state, so adding sub-agents does not change node code.
+No node is added for multi-sub-agent support. Every node resolves persona from `sub_agent_id` and effective tools from `(agent_id, sub_agent_id)` in state, so adding sub-agents does not change node code.
 
 ### 6.3 Graph
 

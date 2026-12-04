@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import hmac
-import os
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Path, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langgraph.graph.state import CompiledStateGraph
 
+from felops.app.settings import Settings
 from felops.domain.workspace import WorkspaceContext, workspace_ctx_var
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
@@ -15,15 +15,6 @@ from felops.services.knowledge_sources import KnowledgeSourceService
 from felops.services.message_service import MessageService
 
 security = HTTPBearer(auto_error=False)
-
-
-def _read_configured_token(env_var: str) -> str | None:
-    token = os.getenv(env_var)
-    if token is None:
-        return None
-    if not token.strip():
-        return None
-    return token
 
 
 def _matches_bearer_token(
@@ -44,14 +35,23 @@ def get_current_workspace_context() -> WorkspaceContext:
     return ctx
 
 
+def get_settings(request: Request) -> Settings:
+    container = getattr(request.app.state, "container", None)
+    if container is not None and getattr(container, "settings", None) is not None:
+        return container.settings
+    return Settings(_env_file=None)
+
+
 async def verify_backend_identity(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Security(security)],
+    settings: Annotated[Settings | None, Depends(get_settings)] = None,
 ) -> None:
-    expected_token = _read_configured_token("BACKEND_IDENTITY_TOKEN")
+    resolved_settings = settings if settings is not None else Settings(_env_file=None)
+    expected_token = resolved_settings.auth.backend_identity_token
     if expected_token is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="BACKEND_IDENTITY_TOKEN is not configured.",
+            detail="AUTH__BACKEND_IDENTITY_TOKEN is not configured.",
         )
     if not _matches_bearer_token(credentials, expected_token):
         raise HTTPException(
