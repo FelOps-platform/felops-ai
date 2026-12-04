@@ -57,7 +57,7 @@ def init_container(
     resolved_settings = settings if settings is not None else Settings()
 
     resolved_prompt_store = prompt_store
-    if resolved_prompt_store is None and resolved_settings.prompts.source == "file":
+    if resolved_prompt_store is None:
         prompts_root = resolved_settings.prompts.resolve_root()
         if prompts_root.is_dir():
             resolved_prompt_store = FilePromptStore(prompts_root)

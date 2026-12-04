@@ -19,7 +19,7 @@ from felops.api.main import app
 from felops.app.container import Container, init_container
 from felops.app.settings import IngestionFetchSettings, IngestionSettings, Settings
 from felops.orchestrator.graph import make_thread_config
-from felops.ports.prompts import PromptContext, PromptScope
+from felops.ports.prompts import PromptScope
 from felops.services.ingestion import IngestionPipeline
 from felops.services.message_service import MessageService
 from felops.services.retrieval.dense import DenseRetriever
@@ -55,7 +55,6 @@ def _isolate_developer_dotenv(
         "LLM__TOOLS",
         "LLM__JSON_MODE",
         "LLM__MAX_CTX",
-        "PROMPTS__SOURCE",
         "PROMPTS__ROOT",
         "AUTH__BACKEND_IDENTITY_TOKEN",
     ):
@@ -123,12 +122,9 @@ def test_init_container_file_prompt_store_resolves_shipped_persona_and_wizard(
     store = captured["prompt_store"]
     assert isinstance(store, FilePromptStore)
     assert settings.prompts.resolve_root() == prompts_root.resolve()
-    context = PromptContext(
-        workspace_id="ws-test", agent_id="agent-test", sub_agent_id="customer_support"
-    )
-    persona = store.resolve("persona", context)
-    wizard = store.resolve("wizard_block", context)
-    assert persona.scope is PromptScope.PLATFORM_SUB_AGENT
+    persona = store.resolve("persona", "customer_support")
+    wizard = store.resolve("wizard_block", "customer_support")
+    assert persona.scope is PromptScope.SUB_AGENT
     assert "customer support sub-agent" in persona.template.lower()
     assert wizard.scope is PromptScope.PLATFORM
     assert "[[agent_name]]" in wizard.template

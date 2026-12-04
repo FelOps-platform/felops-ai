@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import BaseModel, BeforeValidator, Field, StringConstraints
 from pydantic_settings import (
@@ -176,7 +176,6 @@ class LLMSettings(BaseModel):
 class PromptSettings(BaseModel):
     """Prompt store configuration."""
 
-    source: Literal["file"] = "file"
     root: str = "prompts"
 
     def resolve_root(self) -> Path:
