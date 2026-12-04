@@ -2,7 +2,7 @@
 
 Status: Accepted
 Date: 2026-10-20
-Deciders: AI team (design doc §5; contract implemented by Gamal Osama in PR #115, task 0.1)
+Deciders: Not recorded in the sources. The rule is in the first design doc (commit `8c23711`, Ahmed Nabil); Gamal Osama added the first import-linter contract (PR #115, task 0.1).
 Area: architecture, dependencies
 
 Recorded retroactively on 2026-12-04 from the sources under References.
@@ -20,7 +20,7 @@ The AI Service swaps vendors for LLMs, vector stores, embeddings, prompts, memor
   - `services` do not import `adapters` or `httpx`;
   - `domain` does not import vendor I/O or web frameworks;
   - `ports` depend only on `domain`, with no vendor, LangChain or LangGraph imports.
-- Each Protocol has one shared contract test suite that runs against every adapter (design §5).
+- Each Protocol is meant to have one shared contract test suite that runs against every adapter (design §5). Several ports have one in `tests/unit/ports/`; the full suite for every Protocol and adapter is plan task 10.8.
 
 ## Alternatives considered
 
@@ -35,13 +35,13 @@ Not recorded in the sources.
 
 ### Trade-offs and risks
 
-- The import-linter contracts grew over time: one contract in PR #115 (20 Oct), four in PR #129 (`8204fb9`, 26 Nov) and the `services` contract in `7d0f3a1` (29 Nov). A new top-level package must be placed in the `layers` list because the contract is `exhaustive`.
+- The import-linter contracts grew over time: one contract in PR #115 (20 Oct), four in PR #129 (`8204fb9`, 26 Nov) and the `services` contract in `7d0f3a1` (PR #138, 29 Nov). A new top-level package must be placed in the `layers` list because the contract is `exhaustive`.
 
 ## References
 
-- [Design doc §5 and §5.3](../new_version/ai_system_design_and_architecture.md) (lines 209-216 and 287 as of `ffa6fa3`)
+- [Design doc §5 and §5.3](../new_version/ai_system_design_and_architecture.md) (lines 209-218 and 287 as of `ffa6fa3`)
 - [`pyproject.toml`](../../pyproject.toml) import-linter contracts (lines 47-109 as of `ffa6fa3`)
 - Original design doc, commit `8c23711` (`docs/ai_system_design_and_architecture.md` §5, line 199)
 - [PR #115](https://github.com/FelOps-platform/felops-ai/pull/115): CI and the first import-linter contract
-- [PR #129](https://github.com/FelOps-platform/felops-ai/pull/129): four contracts "matching Design §5"
+- [PR #129](https://github.com/FelOps-platform/felops-ai/pull/129): "4 import-linter contracts enforcing Design §5 layer boundaries"
 - Execution plan task 0.1: [Execution Plan](../new_version/Felops%20AI%20Repo%20%E2%80%94%20Execution%20Plan.md) §3 P0

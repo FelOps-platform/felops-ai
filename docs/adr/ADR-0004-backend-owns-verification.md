@@ -1,8 +1,8 @@
 # ADR-0004: The Backend verifies tool execution; no AI-side verifier
 
 Status: Accepted
-Date: On or before 2026-11-16 (AI Service contract)
-Deciders: AI team and Backend team (AI Service contract §4.2; Backend ADR-0005)
+Date: 2026-11-16 (on or before; first commit of the AI Service contract)
+Deciders: Not recorded in the sources. AI side: the contract was committed by Gamal Osama (`052c1ae`). Backend: FelOps backend team (Backend ADR-0005).
 Area: architecture, external contract
 
 Recorded retroactively on 2026-12-04 from the sources under References.

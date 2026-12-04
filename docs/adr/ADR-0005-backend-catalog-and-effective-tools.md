@@ -1,8 +1,8 @@
 # ADR-0005: Backend-owned catalog, local snapshot, effective tools as a pure function
 
 Status: Accepted
-Date: On or before 2026-11-16 (catalog ownership); `effective_tools` rule from 2026-10-20
-Deciders: AI team and Backend team (contract §7; design §4.1 and §4.3); implemented by Ahmed Hasan (PR #121), Ahmed Nabil (PRs #126, #128) and Gamal Osama (PR #128 review)
+Date: 2026-11-16 (on or before, catalog ownership; the `effective_tools` rule dates from 2026-10-20)
+Deciders: Not recorded in the sources. AI side: the contract was committed by Gamal Osama (`052c1ae`); implemented by Ahmed Hasan (PR #121) and Ahmed Nabil (PRs #126, #128). Backend: FelOps backend team (Backend ADR-0006).
 Area: architecture, data, external contract
 
 Recorded retroactively on 2026-12-04 from the sources under References.

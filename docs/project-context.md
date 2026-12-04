@@ -7,8 +7,8 @@ target design; this page records only verified state. When a merged change alter
 ## Product
 
 FelOps lets a business create an agent that answers its customers on their channels, grounded in
-the business's knowledge sources, and acts through connected tools with human approval (design §1,
-§8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
+the business's knowledge sources, and acts through connected tools, with human approval where the user
+requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
 ## Verified technical state (`dev` at `ffa6fa3`, 4 December 2026)
@@ -121,7 +121,7 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 2.9 | Retrieval eval seed | Not started | [#31](https://github.com/FelOps-platform/felops-ai/issues/31) | – |
 | 2.10 | Catalog sync | Not started | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | – |
 
-**P3, Approval and resume:** two in review, one superseded, nine not started.
+**P3, Approval and resume:** three in review, nine not started.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
@@ -131,7 +131,7 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 3.4 | Approval decision endpoint | Not started | [#35](https://github.com/FelOps-platform/felops-ai/issues/35) | – |
 | 3.5 | Jobs table, `GET .../jobs/{id}` | Not started | [#36](https://github.com/FelOps-platform/felops-ai/issues/36) | – |
 | 3.6 | Idempotency ledger | In review | [#37](https://github.com/FelOps-platform/felops-ai/issues/37) | [#135](https://github.com/FelOps-platform/felops-ai/pull/135) |
-| 3.7 | Verifier v0 (plan now: tool outcome handling) | Superseded | [#38](https://github.com/FelOps-platform/felops-ai/issues/38) | [#136](https://github.com/FelOps-platform/felops-ai/pull/136) |
+| 3.7 | Tool outcome handling (the issue still says Verifier v0, marked superseded) | In review | [#38](https://github.com/FelOps-platform/felops-ai/issues/38) | [#136](https://github.com/FelOps-platform/felops-ai/pull/136) |
 | 3.8 | Planner v0 | Not started | [#39](https://github.com/FelOps-platform/felops-ai/issues/39) | – |
 | 3.9 | Tool failure path | Not started | [#40](https://github.com/FelOps-platform/felops-ai/issues/40) | – |
 | 3.10 | Webhook sender | Not started | [#41](https://github.com/FelOps-platform/felops-ai/issues/41) | – |
@@ -144,19 +144,13 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## In flight
 
-- **[#148](https://github.com/FelOps-platform/felops-ai/issues/148)**, opened by `gamalosama1` on
-  4 December: route tool execution through the Backend's REST tool-call endpoint and retire the
-  direct Mock MCP runtime path. Assignees are `ahmednabiled` and `gamalosama1`; Gamal's comment the
-  same day reads "@ahmednabiled you can start".
-- **[#144](https://github.com/FelOps-platform/felops-ai/pull/144)** (task 1.8, SSE): opened
-  2 December by `seifhafez45`; `ahmednabiled` posted a review comment the same day. No formal GitHub
-  review is recorded.
-- **[#131](https://github.com/FelOps-platform/felops-ai/pull/131)–[#136](https://github.com/FelOps-platform/felops-ai/pull/136)**
-  (tasks 2.1, 2.3, 3.3, 2.2, 3.6, 3.7) by `ahmednabiled`, open since 27 November. They are stacked:
-  each targets another feature branch, not `dev`.
-- **[#38](https://github.com/FelOps-platform/felops-ai/issues/38)** (task 3.7): a 27 November comment
-  marks it superseded because verification moved to the Backend and recommends closing it. The
-  issue is still open.
+- **[#148](https://github.com/FelOps-platform/felops-ai/issues/148)** (open, 4 December): route tool execution through the Backend's REST
+  tool-call endpoint and retire the direct Mock MCP runtime path ([ADR-0003](adr/ADR-0003-backend-executes-tool-calls.md)).
+- **[#144](https://github.com/FelOps-platform/felops-ai/pull/144)** (task 1.8) and the stacked
+  **[#131](https://github.com/FelOps-platform/felops-ai/pull/131)–[#136](https://github.com/FelOps-platform/felops-ai/pull/136)** (tasks 2.1, 2.3, 3.3, 2.2, 3.6, 3.7) are open; see
+  the tables above.
+- **[#38](https://github.com/FelOps-platform/felops-ai/issues/38)** (task 3.7): a 27 November comment marks the Verifier v0 scope superseded
+  because verification moved to the Backend ([ADR-0004](adr/ADR-0004-backend-owns-verification.md)).
 
 ## Known gaps
 

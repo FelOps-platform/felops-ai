@@ -31,7 +31,7 @@ The earlier design planned a Prompt Registry in Postgres. It had versions, overr
 
 ### Trade-offs and risks
 
-- The earlier design promised that "prompt changes ship without deploys" (commit `8c23711`, §4). A prompt change now needs a pull request and a new image, because the Dockerfile copies `prompts/` into it (PR #129).
+- The earlier design promised that "prompt changes ship without deploys" (commit `8c23711`, §4). The store rereads files on every call, but the image copies `prompts/` at build time (`docker/Dockerfile` line 7, PR #129), so a deployed prompt change needs a rebuilt image.
 - There is no per-workspace prompt override. Customization must fit `agent_config.instructions`.
 
 ## References

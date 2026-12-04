@@ -1,8 +1,8 @@
 # ADR-0002: Workspace isolation in the AI layer
 
 Status: Accepted
-Date: 2026-10-20 (path parameter on or before 2026-11-16; `NameSpace` rule 2026-10-24)
-Deciders: AI team (design doc §2.3); `NameSpace` rule by Ahmed Hasan after Gamal Osama's review in PR #117
+Date: 2026-11-16 (path parameter); `NameSpace` rule 2026-10-24; fail-closed inbound auth 2026-11-25
+Deciders: Not recorded for the path parameter (code `906e372` and docs `052c1ae`, both by Gamal Osama). The `NameSpace` rule came from Gamal Osama's review and Ahmed Hasan's change in PR #117; fail-closed auth from Gamal Osama's commit `727d94d` (PR #120).
 Area: security, data, architecture
 
 Recorded retroactively on 2026-12-04 from the sources under References.
@@ -21,7 +21,7 @@ One AI Service serves many workspaces. Retrieval, memory, checkpoints and caches
 ## Alternatives considered
 
 - The 20 October design read the workspace from an `X-Workspace-Id` header (commit `8c23711`, §2.3). It changed to the path parameter on 16 November (code in commit `906e372`, docs in `052c1ae`). The sources do not record why.
-- PR #117 first let adapters reject filters that lacked `workspace_id`. It was rejected because it created two sources of truth for scoping (Ahmed Hasan's comment, 24 Oct).
+- PR #117 first required adapters to reject filters that lacked `workspace_id`. Gamal Osama's review (23 Oct) flagged this as a second source of truth for scoping, and Ahmed Hasan moved scoping to `NameSpace` only (24 Oct).
 
 ## Consequences
 
@@ -32,7 +32,7 @@ One AI Service serves many workspaces. Retrieval, memory, checkpoints and caches
 ### Trade-offs and risks
 
 - The isolation relies on the Backend sending the right `workspace_id`. The AI Service does not check it against users or roles (design §10).
-- PR #117 added a two-workspace isolation test for the vector store port. The full CI leakage test across retrieval, memory and cache (design §2.3) is plan task 5.9 and not built yet.
+- PR #117 added a two-workspace isolation test for the vector store port. The CI isolation test across retrieval, memory and cache (design §2.3) is plan task 9.3, after the two-workspace leakage test v0 in task 5.9; neither is built yet.
 
 ## References
 
@@ -40,4 +40,4 @@ One AI Service serves many workspaces. Retrieval, memory, checkpoints and caches
 - [AI Service contract §2](../new_version/ai-service-contract.md)
 - [`src/felops/api/deps.py`](../../src/felops/api/deps.py) (lines 45-76) and [`src/felops/domain/workspace.py`](../../src/felops/domain/workspace.py)
 - [PR #117](https://github.com/FelOps-platform/felops-ai/pull/117) and [PR #120](https://github.com/FelOps-platform/felops-ai/pull/120)
-- [Execution Plan](../new_version/Felops%20AI%20Repo%20%E2%80%94%20Execution%20Plan.md) tasks 1.1 and 5.9
+- [Execution Plan](../new_version/Felops%20AI%20Repo%20%E2%80%94%20Execution%20Plan.md) tasks 1.1, 5.9 and 9.3
