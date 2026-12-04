@@ -1,0 +1,21 @@
+name: Agent workflow
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check agent workflow
+        run: bash bin/check-agent-workflow.sh

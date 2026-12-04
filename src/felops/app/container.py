@@ -53,24 +53,23 @@ def init_container(
     """Build the process-level container once.
 
     Checkpointer construction is owned by build_graph().  When
-    ``settings.embedding_url`` is configured and no ``embedding`` adapter is
-    supplied, a ``TeiEmbeddingModel`` is wired from ``settings.to_tei_config()``.
+    ``settings.embedding.url`` is configured and no ``embedding`` adapter is
+    supplied, a ``TeiEmbeddingModel`` is wired from
+    ``settings.embedding.to_tei_config()``.
     """
     resolved_settings = settings if settings is not None else Settings()
     resolved_event_bus = event_bus if event_bus is not None else EventBus()
 
     resolved_prompt_store = prompt_store
-    if (
-        resolved_prompt_store is None
-        and resolved_settings.prompts.source == "file"
-        and resolved_settings.resolve_prompts_root().is_dir()
-    ):
-        resolved_prompt_store = FilePromptStore(resolved_settings.resolve_prompts_root())
+    if resolved_prompt_store is None:
+        prompts_root = resolved_settings.prompts.resolve_root()
+        if prompts_root.is_dir():
+            resolved_prompt_store = FilePromptStore(prompts_root)
 
     resolved_llm = llm
     if resolved_llm is None:
         try:
-            llm_config = resolved_settings.to_litellm_config()
+            llm_config = resolved_settings.llm.to_litellm_config()
         except ValueError:
             llm_config = None
         if llm_config is not None:
@@ -81,12 +80,12 @@ def init_container(
             resolved_llm = LiteLLMProvider(**llm_config)
 
     resolved_embedding = embedding
-    if resolved_embedding is None and resolved_settings.embedding_url is not None:
-        resolved_embedding = TeiEmbeddingModel(resolved_settings.to_tei_config())
+    if resolved_embedding is None and resolved_settings.embedding.url is not None:
+        resolved_embedding = TeiEmbeddingModel(resolved_settings.embedding.to_tei_config())
 
     resolved_vector_store = vector_store
-    if resolved_vector_store is None and resolved_settings.qdrant_url is not None:
-        resolved_vector_store = QdrantVectorStore(resolved_settings.to_qdrant_config())
+    if resolved_vector_store is None and resolved_settings.vector.url is not None:
+        resolved_vector_store = QdrantVectorStore(resolved_settings.vector.to_qdrant_config())
 
     resolved_retriever = retriever
     if (

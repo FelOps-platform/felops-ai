@@ -1,11 +1,14 @@
 felops-ai/
 ├── pyproject.toml            # P0·0.1 — deps, ruff, mypy, pytest, import-linter contracts
 ├── Makefile                  # P0·0.2 — up, down, lint, test
-├── Dockerfile                # P0·0.2 — one image. api and both mocks run it with different commands
-├── docker-compose.yml        # P0·0.2 — api, postgres, qdrant, mock-mcp (stub) · mock-backend from 0.8
-├── .env.example              # P0 — LLM key, DB, Qdrant URLs
+├── .env.example              # P0 — runtime secrets & URLs (__ nested keys)
 ├── README.md                 # P0 — boot + demo steps
 ├── .github/workflows/ci.yml  # P0·0.1 — lint, unit, contract · nightly e2e from P5
+│
+├── docker/                   # container image, Compose stack, and Docker-only env
+│   ├── Dockerfile            # P0·0.2 — API service image
+│   ├── docker-compose.yml    # P0·0.2 — api, postgres, qdrant, tei, mock-mcp, mock-backend
+│   └── .env.example          # Compose orchestration defaults (DB, TEI tags, profiles)
 │
 ├── config/                   # swap by config, not code (§5.2). Factory input.
 │   ├── default.yaml          # P0·0.7 — llm, vector, embedding, retrieval, memory keys
@@ -72,7 +75,8 @@ felops-ai/
     │   # sub_agent_selector P10 (§6.6 seam)
     │
     ├── app/                  # composition root (Factory §5.3). ONLY place importing adapters.
-    │   └── container.py      # P0 — build from config, cache per config_version, inject into nodes
+    │   ├── container.py      # P0 — build from config, cache per config_version, inject into nodes
+    │   └── settings.py       # Pydantic settings merging config/default.yaml and __ env overrides
     │   # grows: run_manager P1 (§2.2) · event_bus P1 · use_cases P1 · webhooks P3 · startup P5
     │
     ├── api/                  # thin FastAPI transport (§7). No logic.

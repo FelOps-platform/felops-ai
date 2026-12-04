@@ -79,7 +79,7 @@ _POINT_ID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "felops/vector-store/point"
 class QdrantConfig:
     """Connection and collection settings for `QdrantVectorStore`.
 
-    Constructed centrally by `felops.app.settings.Settings.to_qdrant_config()`
+    Constructed centrally by `felops.app.settings.Settings.vector.to_qdrant_config()`
     (or directly in tests).
 
     Args:

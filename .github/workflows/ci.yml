@@ -12,12 +12,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
+          enable-cache: true
+          activate-environment: true
 
-      - name: Install project and dev tools
-        run: pip install -e ".[dev]"
+      # Install the exact versions in uv.lock, so a new upstream release
+      # cannot break CI until someone updates the lockfile on purpose.
+      - name: Install project and dev tools (from uv.lock)
+        run: uv sync --locked --extra dev
 
       - name: Lint (ruff)
         run: ruff check .
@@ -29,4 +33,4 @@ jobs:
         run: pytest
 
       - name: Validate Docker Compose config
-        run: docker compose --env-file /dev/null config --quiet
+        run: docker compose -f docker/docker-compose.yml --env-file /dev/null config --quiet
