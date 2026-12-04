@@ -11,3 +11,14 @@ Start from docs/templates/ADR-template.md or use the adr-writer skill.
 - Skip ADRs for routine, easily reversible choices.
 - Do not renumber or delete an accepted ADR.
 - Record a reversal in a new ADR and mark the prior decision Superseded.
+
+## Index
+
+| ADR | Title | Status | Date |
+|---|---|---|---|
+| [ADR-0001](ADR-0001-ports-and-adapters-layering.md) | Ports-and-adapters layering, enforced by import-linter | Accepted | 2026-10-20 |
+| [ADR-0002](ADR-0002-workspace-isolation.md) | Workspace isolation in the AI layer | Accepted | 2026-10-20 |
+| [ADR-0003](ADR-0003-backend-executes-tool-calls.md) | The Backend executes every tool call | Accepted | On or before 2026-11-16 |
+| [ADR-0004](ADR-0004-backend-owns-verification.md) | The Backend verifies tool execution; no AI-side verifier | Accepted | On or before 2026-11-16 |
+| [ADR-0005](ADR-0005-backend-catalog-and-effective-tools.md) | Backend-owned catalog, local snapshot, effective tools as a pure function | Accepted | On or before 2026-11-16 |
+| [ADR-0006](ADR-0006-file-backed-prompts.md) | File-backed prompts keyed by sub_agent_id | Accepted | 2026-12-04 |
