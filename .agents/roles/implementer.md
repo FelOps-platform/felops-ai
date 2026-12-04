@@ -14,7 +14,7 @@ Tier: balanced, capable (see [`.agents/README.md`](../README.md#role-tiers)).
 - **Build simple, standard code:** the flattest readable implementation that meets the task's "Done when" and the contract. New swappable parts go behind a Protocol in `ports/`, with the adapter wired in `app/container.py` and chosen by config (design §5).
 - **Check the installed APIs:** versions are pinned in `pyproject.toml` and `uv.lock`; read the installed LangGraph, LiteLLM, Qdrant client or FastAPI API instead of guessing from memory.
 - **Trim before committing:** self-review the diff to remove speculative abstractions, redundant wrappers, single-use indirection, and unused exports or seams ahead of a real caller.
-- **Verify real behavior:** run the relevant checks from `AGENTS.md`. When the change touches the graph, retrieval, ingestion or an endpoint, also exercise it on the local stack (`make up`, with the mock Backend and MCP server) and report what you observed. Add or change tests where the task, the design or the user asks for them.
+- **Verify real behavior:** run the relevant checks from `AGENTS.md`. When the change touches the graph, retrieval, ingestion or an endpoint, also exercise it on the local stack (`make up`, which also starts the mocks) and report what you observed. Add or change tests where the task, the design or the user asks for them.
 - **Keep docs in step:** update `docs/work/<task-id>-<slug>/` and the owning design section when behavior changes; change the contract only when asked.
 - **Slice cleanly:** cohesive, checked commits without premature scaffolding.
 - Never take external or destructive actions beyond explicit user authorization.

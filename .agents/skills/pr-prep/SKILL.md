@@ -13,8 +13,8 @@ Write the description in the shape the team's merged pull requests use:
 - **Verification:** exact commands and outcomes (ruff, lint-imports, pytest, Compose config, the
   harness check), plus what was observed on the local stack when behavior changed.
 - **Not in this PR:** deliberately deferred work, with the task that owns it.
-- **Risks and rollback**, and pre-deploy prerequisites such as new `.env.example` keys, Compose
-  changes, or Qdrant collection and Postgres schema changes.
+- **Risks and rollback**, and pre-deploy prerequisites such as new `.env.example` or
+  `docker/.env.example` keys, Compose changes, or Qdrant collection and Postgres schema changes.
 
 - Do not claim a check or review that was not completed.
 - For non-trivial PRs, include a brief risk-ordered review guide (highest-risk files first; see the

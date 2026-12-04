@@ -49,7 +49,7 @@
 ### Dependencies & pre-deploy
 
 - **New packages:** [Packages added, or "None".]
-- **Pre-deploy:** [New `.env.example` keys (also read in `src/felops/app/settings.py`), Compose services, Qdrant collections, Postgres schema, or Backend-side changes — or "None".]
+- **Pre-deploy:** [New `.env.example` keys (also read in `src/felops/app/settings.py`), `docker/.env.example` keys, Compose services, Qdrant collections, Postgres schema, or Backend-side changes — or "None".]
 
 ## 3. Technical design & invariants
 

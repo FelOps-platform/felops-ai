@@ -13,7 +13,7 @@ permissions: [
   {action: shell, resource: "git rev-parse *", effect: allow}, {action: shell, resource: "git ls-files *", effect: allow},
   {action: shell, resource: "git blame *", effect: allow}, {action: shell, resource: "uv run ruff check *", effect: allow},
   {action: shell, resource: "uv run lint-imports*", effect: allow},
-  {action: shell, resource: "docker compose --env-file /dev/null config *", effect: allow},
+  {action: shell, resource: "docker compose -f docker/docker-compose.yml --env-file /dev/null config *", effect: allow},
   {action: shell, resource: "bash bin/check-*.sh *", effect: allow}, {action: shell, resource: "bash bin/diff.sh *", effect: allow},
   {action: shell, resource: "node --check *", effect: allow},
   {action: shell, resource: "git push *", effect: deny}, {action: shell, resource: "git merge *", effect: deny},
