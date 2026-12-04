@@ -1,0 +1,40 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "permissions": [
+    {
+      "action": "shell",
+      "resource": "git push *",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "git merge *",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "git reset --hard *",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "gh pr merge *",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "*compose*down*-v*",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "*make*reset*",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "uv publish*",
+      "effect": "ask"
+    }
+  ]
+}
