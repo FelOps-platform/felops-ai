@@ -1,0 +1,178 @@
+# Project context
+
+What the AI Service is and what the code on `dev` does today. `docs/new_version/` describes the
+target design; this page records only verified state. When a merged change alters it, update the
+"Verified technical state" section and cite the files. Mark anything unchecked as Unknown.
+
+## Product
+
+FelOps lets a business create an agent that answers its customers on their channels, grounded in
+the business's knowledge sources, and acts through connected tools, with human approval where the user
+requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
+and tool (the UI's "action") are defined in the design doc's terminology table (§1).
+
+## Verified technical state (`dev` at `ffa6fa3`, 4 December 2026)
+
+- **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route needs
+  `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a mismatch, 500 when the
+  token is unset ([`deps.py`](../src/felops/api/deps.py)).
+- **Messages** ([`routes/messages.py`](../src/felops/api/routes/messages.py)):
+  `POST /workspaces/{workspace_id}/conversations/{conversation_id}/messages` returns 202 with a
+  `job_id`. `Idempotency-Key` is required (400 without it); a repeated key returns the same `job_id`;
+  a second job on a busy conversation gets 409. Jobs and the key ledger are in memory
+  ([`message_service.py`](../src/felops/services/message_service.py)).
+- **Knowledge sources** ([`knowledge_sources.py`](../src/felops/api/knowledge_sources.py)):
+  `POST /workspaces/{workspace_id}/knowledge-sources` (202) and `GET .../knowledge-sources/{source_id}`.
+  Records live in an in-memory store; the routes answer 503 when ingestion is not configured. No
+  SSE, jobs, approvals, catalog, config or mode endpoints exist yet.
+- **Graph v1** ([`graph.py`](../src/felops/orchestrator/graph.py)):
+  `guardrails_in → router → retriever → reasoner → responder`. A blocked input goes straight to the
+  responder. The rule-based router ends the run for `human_control` and sends `greeting` and `task`
+  to the responder; the planner is not built.
+- **Checkpoints:** `InMemorySaver` unless a checkpointer is injected. No code in `src/` reads
+  `DATABASE_URL` or opens Postgres, so the Postgres checkpointer (task 3.1) is not built.
+- **Wiring** ([`container.py`](../src/felops/app/container.py)): the file prompt store when the
+  prompts root exists, LiteLLM when a real key and provider are set, TEI embeddings and Qdrant when
+  their URLs are set, a dense retriever over both, and an ingestion pipeline (HTTP fetcher, fixed-size
+  chunker). It builds no connector, tool registry or executor
+  ([#148](https://github.com/FelOps-platform/felops-ai/issues/148)).
+- **Settings** ([`settings.py`](../src/felops/app/settings.py)): priority is constructor arguments,
+  environment (nested with `__`), the root `.env`, then [`config/default.yaml`](../config/default.yaml)
+  ([#145](https://github.com/FelOps-platform/felops-ai/pull/145)). Groups: `embedding`, `vector`,
+  `ingestion`, `llm`, `prompts`, `auth`. `docker/.env` is read only by
+  Compose and the [`Makefile`](../Makefile), never by the app.
+- **Prompts** ([`file_store.py`](../src/felops/adapters/prompts/file_store.py)): files under
+  [`prompts/`](../prompts/) keyed by `sub_agent_id`, falling back to `prompts/platform/`; the version
+  is a content hash, and files are reread on every call
+  ([#147](https://github.com/FelOps-platform/felops-ai/pull/147)). The reasoner resolves `default`,
+  `persona` and `wizard_block` ([`reasoner.py`](../src/felops/orchestrator/nodes/reasoner.py)); no
+  node loads `router.md` or `responder.md`.
+- **Tool domain, defined but not wired into the app** ([`domain/tools.py`](../src/felops/domain/tools.py)):
+  `ToolSpec`, `ToolResult`, `ToolError`, the pure `effective_tools(P, S)` (task 1.11) and the
+  `CatalogSnapshot` loader schema (task 1.12). Only tests use the last two.
+- **Tool registry** ([`tool_registry.py`](../src/felops/services/tool_registry.py), [`agent.py`](../src/felops/domain/agent.py), [`customer_support.json`](../config/subagents/customer_support.json)):
+  `ToolRegistry` (task 2.1) loads the sub-agent manifests (`SubAgentSpec`), derives the effective
+  tool set `E_s = P_s ∩ S` for usable tools, and validates call arguments against each tool's
+  JSON Schema. Not wired into [`container.py`](../src/felops/app/container.py) yet.
+- **MCP connector** ([`connector/mcp.py`](../src/felops/adapters/connector/mcp.py)): `McpConnector`
+  implements the `Connector` port over MCP JSON-RPC. Only its tests construct it; no setting reads
+  `MOCK_MCP_URL`.
+- **Ports** ([`ports/`](../src/felops/ports/)): connector, embedding, ingestion, llm, memory, prompts,
+  retrieval, vector. No memory adapter exists.
+- **Mocks** ([`mocks/`](../mocks/)): the mock backend serves `/catalog`, `/catalog/push`, config
+  fixtures, `/files` and the `/webhooks/ai` sink ([`app.py`](../mocks/mock_backend/app.py)); the mock
+  MCP server serves `POST /mcp` over the six catalog tools ([`server.py`](../mocks/mock_mcp/server.py)).
+- **Fixtures** ([`fixtures/`](../fixtures/)): five EN and five AR knowledge-base documents, 20
+  bilingual Q&A items, and six catalog tools in [`catalog.json`](../fixtures/catalog/catalog.json).
+- **Local stack** ([`docker/docker-compose.yml`](../docker/docker-compose.yml)): `api`, `postgres`,
+  `qdrant`, `mock-mcp`, `mock-backend`, and `tei-cpu` or `tei-gpu` by profile; `make up` defaults to `cpu`.
+- **Checks** ([`ci.yml`](../.github/workflows/ci.yml)): ruff, import-linter, pytest and the Compose
+  config check on pushes and pull requests to `dev` and `main`. CI sets no `LLM__API_KEY`, so the
+  `live` tests skip ([`test_litellm_live.py`](../tests/unit/adapters/test_litellm_live.py)).
+
+## Execution Plan progress (GitHub, 4 December 2026)
+
+Task names follow the Execution Plan at `ffa6fa3`. States come from GitHub issues and pull requests:
+Done is a closed issue with a merged PR; In review is an open PR; Not started is an open issue with
+no PR. Open PRs are matched to tasks by the ID in their title.
+
+**P0, Foundations:** all ten done.
+
+| ID | Task | State | Issue | PR |
+| --- | --- | --- | --- | --- |
+| 0.1 | Repo skeleton, import-linter, CI | Done | [#2](https://github.com/FelOps-platform/felops-ai/issues/2) | [#115](https://github.com/FelOps-platform/felops-ai/pull/115) |
+| 0.2 | Docker Compose stack | Done | [#3](https://github.com/FelOps-platform/felops-ai/issues/3) | [#115](https://github.com/FelOps-platform/felops-ai/pull/115) |
+| 0.3 | Domain types | Done | [#4](https://github.com/FelOps-platform/felops-ai/issues/4) | [#116](https://github.com/FelOps-platform/felops-ai/pull/116) |
+| 0.4 | LLMProvider, PromptStore protocols | Done | [#5](https://github.com/FelOps-platform/felops-ai/issues/5) | [#118](https://github.com/FelOps-platform/felops-ai/pull/118) |
+| 0.5 | VectorStore, EmbeddingModel protocols | Done | [#1](https://github.com/FelOps-platform/felops-ai/issues/1) | [#117](https://github.com/FelOps-platform/felops-ai/pull/117) |
+| 0.6 | Connector, MemoryStore protocols | Done | [#6](https://github.com/FelOps-platform/felops-ai/issues/6) | [#119](https://github.com/FelOps-platform/felops-ai/pull/119) |
+| 0.7 | LiteLLM adapter, file PromptStore | Done | [#7](https://github.com/FelOps-platform/felops-ai/issues/7) | [#123](https://github.com/FelOps-platform/felops-ai/pull/123) |
+| 0.8 | Mock backend | Done | [#8](https://github.com/FelOps-platform/felops-ai/issues/8) | [#120](https://github.com/FelOps-platform/felops-ai/pull/120) |
+| 0.9 | Walking skeleton graph | Done | [#9](https://github.com/FelOps-platform/felops-ai/issues/9) | [#122](https://github.com/FelOps-platform/felops-ai/pull/122) |
+| 0.10 | Fixtures | Done | [#10](https://github.com/FelOps-platform/felops-ai/issues/10) | [#121](https://github.com/FelOps-platform/felops-ai/pull/121) |
+
+[#129](https://github.com/FelOps-platform/felops-ai/pull/129) later fixed gaps across 0.1–0.10.
+
+**P1, RAG slice:** eleven of twelve done.
+
+| ID | Task | State | Issue | PR |
+| --- | --- | --- | --- | --- |
+| 1.1 | Qdrant VectorStore adapter | Done | [#11](https://github.com/FelOps-platform/felops-ai/issues/11) | [#124](https://github.com/FelOps-platform/felops-ai/pull/124) |
+| 1.2 | BGE-M3 embeddings via TEI | Done | [#12](https://github.com/FelOps-platform/felops-ai/issues/12) | [#137](https://github.com/FelOps-platform/felops-ai/pull/137) |
+| 1.3 | Ingestion v0 | Done | [#13](https://github.com/FelOps-platform/felops-ai/issues/13) | [#138](https://github.com/FelOps-platform/felops-ai/pull/138) |
+| 1.4 | Retriever v0 | Done | [#14](https://github.com/FelOps-platform/felops-ai/issues/14) | [#139](https://github.com/FelOps-platform/felops-ai/pull/139) |
+| 1.5 | Graph v1 | Done | [#15](https://github.com/FelOps-platform/felops-ai/issues/15) | [#141](https://github.com/FelOps-platform/felops-ai/pull/141) |
+| 1.6 | `customer_support` persona, wizard block | Done | [#16](https://github.com/FelOps-platform/felops-ai/issues/16) | [#143](https://github.com/FelOps-platform/felops-ai/pull/143) |
+| 1.7 | `POST .../messages` | Done | [#17](https://github.com/FelOps-platform/felops-ai/issues/17) | [#130](https://github.com/FelOps-platform/felops-ai/pull/130) |
+| 1.8 | SSE `.../events` | In review | [#18](https://github.com/FelOps-platform/felops-ai/issues/18) | [#144](https://github.com/FelOps-platform/felops-ai/pull/144) |
+| 1.9 | Knowledge-sources API | Done | [#19](https://github.com/FelOps-platform/felops-ai/issues/19) | [#140](https://github.com/FelOps-platform/felops-ai/pull/140) |
+| 1.10 | Mock MCP server, Connector adapter | Done | [#20](https://github.com/FelOps-platform/felops-ai/issues/20) | [#125](https://github.com/FelOps-platform/felops-ai/pull/125), [#127](https://github.com/FelOps-platform/felops-ai/pull/127) |
+| 1.11 | `effective_tools(P, S)` | Done | [#21](https://github.com/FelOps-platform/felops-ai/issues/21) | [#126](https://github.com/FelOps-platform/felops-ai/pull/126) |
+| 1.12 | Catalog entries | Done | [#22](https://github.com/FelOps-platform/felops-ai/issues/22) | [#128](https://github.com/FelOps-platform/felops-ai/pull/128) |
+
+**P2, Tool slice:** three in review, seven not started.
+
+| ID | Task | State | Issue | PR |
+| --- | --- | --- | --- | --- |
+| 2.1 | Tool Registry v0 | In review | [#23](https://github.com/FelOps-platform/felops-ai/issues/23) | [#131](https://github.com/FelOps-platform/felops-ai/pull/131) |
+| 2.2 | Executor v0 | In review | [#24](https://github.com/FelOps-platform/felops-ai/issues/24) | [#134](https://github.com/FelOps-platform/felops-ai/pull/134) |
+| 2.3 | Policy Engine v0 | In review | [#25](https://github.com/FelOps-platform/felops-ai/issues/25) | [#132](https://github.com/FelOps-platform/felops-ai/pull/132) |
+| 2.4 | Graph v2 | Not started | [#26](https://github.com/FelOps-platform/felops-ai/issues/26) | – |
+| 2.5 | Per-request `agent_config`, minimal `config:validate` | Not started | [#27](https://github.com/FelOps-platform/felops-ai/issues/27) | – |
+| 2.6 | `retrieval.completed` and `tool.*` events | Not started | [#28](https://github.com/FelOps-platform/felops-ai/issues/28) | – |
+| 2.7 | PDF and DOCX parsers | Not started | [#29](https://github.com/FelOps-platform/felops-ai/issues/29) | – |
+| 2.8 | Web URL parser | Not started | [#30](https://github.com/FelOps-platform/felops-ai/issues/30) | – |
+| 2.9 | Retrieval eval seed | Not started | [#31](https://github.com/FelOps-platform/felops-ai/issues/31) | – |
+| 2.10 | Catalog sync | Not started | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | – |
+
+**P3, Approval and resume:** three in review, nine not started.
+
+| ID | Task | State | Issue | PR |
+| --- | --- | --- | --- | --- |
+| 3.1 | Postgres checkpointer | Not started | [#32](https://github.com/FelOps-platform/felops-ai/issues/32) | – |
+| 3.2 | `approval_gate` | Not started | [#33](https://github.com/FelOps-platform/felops-ai/issues/33) | – |
+| 3.3 | Policy v1: `requires_approval` | In review | [#34](https://github.com/FelOps-platform/felops-ai/issues/34) | [#133](https://github.com/FelOps-platform/felops-ai/pull/133) |
+| 3.4 | Approval decision endpoint | Not started | [#35](https://github.com/FelOps-platform/felops-ai/issues/35) | – |
+| 3.5 | Jobs table, `GET .../jobs/{id}` | Not started | [#36](https://github.com/FelOps-platform/felops-ai/issues/36) | – |
+| 3.6 | Idempotency ledger | In review | [#37](https://github.com/FelOps-platform/felops-ai/issues/37) | [#135](https://github.com/FelOps-platform/felops-ai/pull/135) |
+| 3.7 | Tool outcome handling (the issue still says Verifier v0, marked superseded) | In review | [#38](https://github.com/FelOps-platform/felops-ai/issues/38) | [#136](https://github.com/FelOps-platform/felops-ai/pull/136) |
+| 3.8 | Planner v0 | Not started | [#39](https://github.com/FelOps-platform/felops-ai/issues/39) | – |
+| 3.9 | Tool failure path | Not started | [#40](https://github.com/FelOps-platform/felops-ai/issues/40) | – |
+| 3.10 | Webhook sender | Not started | [#41](https://github.com/FelOps-platform/felops-ai/issues/41) | – |
+| 3.11 | Ingestion status machine | Not started | [#42](https://github.com/FelOps-platform/felops-ai/issues/42) | – |
+| 3.12 | Heading-aware chunking | Not started | [#43](https://github.com/FelOps-platform/felops-ai/issues/43) | – |
+
+**P4 and later:** not started; every issue from [#44](https://github.com/FelOps-platform/felops-ai/issues/44)
+to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with no PR
+([issue list](https://github.com/FelOps-platform/felops-ai/issues)).
+
+## In flight
+
+- **[#148](https://github.com/FelOps-platform/felops-ai/issues/148)** (open, 4 December): route tool execution through the Backend's REST
+  tool-call endpoint and retire the direct Mock MCP runtime path ([ADR-0003](adr/ADR-0003-backend-executes-tool-calls.md)).
+- **[#144](https://github.com/FelOps-platform/felops-ai/pull/144)** (task 1.8) and the stacked
+  **[#131](https://github.com/FelOps-platform/felops-ai/pull/131)–[#136](https://github.com/FelOps-platform/felops-ai/pull/136)** (tasks 2.1, 2.3, 3.3, 2.2, 3.6, 3.7) are open; see
+  the tables above.
+- **[#38](https://github.com/FelOps-platform/felops-ai/issues/38)** (task 3.7): a 27 November comment marks the Verifier v0 scope superseded
+  because verification moved to the Backend ([ADR-0004](adr/ADR-0004-backend-owns-verification.md)).
+
+## Known gaps
+
+Each gap below is visible in the code at `ffa6fa3` and named in
+[#148](https://github.com/FelOps-platform/felops-ai/issues/148).
+
+- **No Backend client settings:** `Settings` has no Backend URL or outbound AI identity token
+  ([`settings.py`](../src/felops/app/settings.py)). Compose sets `BACKEND_URL`, `MOCK_MCP_URL` and
+  `AI_IDENTITY_TOKEN` on `api`, and the app ignores all three.
+- **No tool-call route in the mock backend:** it has no `/internal/workspaces/{workspace_id}/tools/call`
+  ([`app.py`](../mocks/mock_backend/app.py)).
+- **Thin connector call:** `Connector.call` takes only `tool`, `args`, `ctx` and `idem_key`, and
+  `WorkspaceContext` holds only `workspace_id` ([`connector.py`](../src/felops/ports/connector.py),
+  [`workspace.py`](../src/felops/domain/workspace.py)).
+- **Two tool outcomes only:** `ToolResult.status` is `succeeded` or `failed`, with no running state
+  ([`tools.py`](../src/felops/domain/tools.py)).
+
+## Unknown
+
+- Whether `make up` brings the stack to healthy at `ffa6fa3`; not run for this page.
+- Code on the open PRs, including #131–#136 and #144; only their GitHub metadata was read.

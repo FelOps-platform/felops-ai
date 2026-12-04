@@ -1,33 +1,270 @@
-"""Router node — P0 stub (§6.2, §6.3).
+"""Router node — deterministic AR+EN intent classifier (P1, task 1.5).
 
-Routes every turn to the responder in P0. In the full graph (§6.3),
-router conditional edges select retriever, planner, or responder after
-guardrails_in; subsequent conditional edges select the reasoner and
-downstream execution path. The new architecture has no verifier node.
-In P1 (task 1.5) the intent detection is wired here.
-In P4 (task 4.7) the small-LLM intent router replaces this stub.
+The P1 router is a small, auditable rule table rather than a model call.  It
+reads the latest ``HumanMessage`` (scanning backwards, because assistant
+messages stay in the thread) and writes only the ``route`` channel plus an
+optional ``handoff`` for explicit human-assistance requests.
+
+Rule precedence:
+
+1. ``conversation_mode == "human_control"`` → ``human_control`` (graph ends
+   without an AI reply).
+2. Empty/whitespace input → ``greeting`` (clarification path).
+3. Explicit human-assistance request → ``greeting`` with
+   ``HandoffReason.ASSISTANCE_REQUESTED`` so the responder can give a
+   localized handoff notice.
+4. Explicit action/task imperatives → ``task`` (P1 cannot execute them).
+   Polite request forms aimed at the agent ("Can you cancel my order?",
+   "ممكن تعديل عنواني؟") are requests, not capability questions, so they
+   route ``task`` even though they carry a question mark.
+5. Greeting/small-talk only when no question or task intent is present.
+6. Everything else, including policy questions, → ``question``.
+
+No trace event is emitted; tests intentionally prohibit a router event.
 
 Import rule: only felops.domain and felops.ports are imported here.
 """
 
 from __future__ import annotations
 
+import re
+from functools import lru_cache
 from typing import Any
 
+from felops.domain.agent import HandoffReason
 from felops.domain.state import AgentState
+from felops.orchestrator.nodes._message_utils import latest_human_text
+
+_WHITESPACE_RE = re.compile(r"\s+")
+_ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
+
+# Explicit human-assistance requests.
+_ASSISTANCE_TERMS: tuple[str, ...] = (
+    "human",
+    "agent",
+    "representative",
+    "support agent",
+    "speak to someone",
+    "talk to a human",
+    "موظف",
+    "إنسان",
+    "انسان",
+    "شخص",
+    "ممثل",
+    "خدمة العملاء",
+    "التحدث مع موظف",
+)
+
+# Explicit action / task imperatives.  These are the requests P1 cannot
+# execute (planner/tools arrive in P2/P3), so they take the safe task fallback.
+_TASK_TERMS: tuple[str, ...] = (
+    "cancel",
+    "refund my",
+    "issue a refund",
+    "change my",
+    "update my",
+    "modify",
+    "book",
+    "send",
+    "create",
+    "delete",
+    "look up",
+    "lookup",
+    "check my order",
+    "track my order",
+    "ألغ",
+    "الغ",
+    "إلغاء",
+    "الغاء",
+    "غيّر",
+    "غير",
+    "عدّل",
+    "عدل",
+    "تعديل",
+    "احجز",
+    "أرسل",
+    "ارسل",
+    "أنشئ",
+    "انشئ",
+    "تحقق من",
+    "تتبع طلبي",
+)
+
+_GREETING_TERMS: tuple[str, ...] = (
+    "hi",
+    "hello",
+    "hey",
+    "good morning",
+    "good afternoon",
+    "good evening",
+    "thanks",
+    "thank you",
+    "bye",
+    "goodbye",
+    "مرحبا",
+    "مرحباً",
+    "أهلا",
+    "اهلا",
+    "أهلاً",
+    "السلام عليكم",
+    "وعليكم السلام",
+    "صباح الخير",
+    "مساء الخير",
+    "شكرا",
+    "شكراً",
+    "شكرًا",
+    "مع السلامة",
+)
+
+# Sentence-opening interrogatives/modals.  A policy question such as
+# "Can I still cancel it free of charge?" starts with one of these, which is
+# how it is distinguished from an imperative "Cancel my order".
+_LEADING_QUESTION_TERMS: tuple[str, ...] = (
+    "what",
+    "when",
+    "where",
+    "who",
+    "why",
+    "how",
+    "which",
+    "whose",
+    "can i",
+    "could i",
+    "may i",
+    "do i",
+    "did i",
+    "does",
+    "is",
+    "are",
+    "am i",
+    "will",
+    "would",
+    "should",
+    "tell me",
+    "هل",
+    "كيف",
+    "متى",
+    "أين",
+    "اين",
+    "كم",
+    "ما",
+    "ماذا",
+    "لماذا",
+    "أخبرني",
+    "اخبرني",
+)
+
+
+def _is_arabic_term(term: str) -> bool:
+    return _ARABIC_RE.search(term) is not None
+
+
+@lru_cache(maxsize=None)
+def _english_pattern(term: str) -> re.Pattern[str]:
+    """Word-bounded pattern so ``hi`` never matches ``this``."""
+    return re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
+
+
+def _contains_any(text: str, terms: tuple[str, ...]) -> bool:
+    for term in terms:
+        if _is_arabic_term(term):
+            if term in text:
+                return True
+        elif _english_pattern(term).search(text) is not None:
+            return True
+    return False
+
+
+def _starts_with_any(text: str, terms: tuple[str, ...]) -> bool:
+    for term in terms:
+        if _is_arabic_term(term):
+            if text.startswith(term):
+                return True
+        elif _english_pattern(term).match(text) is not None:
+            return True
+    return False
+
+
+def _term_alternation(terms: tuple[str, ...]) -> str:
+    """Regex alternation of task terms, longest first.
+
+    English terms get word boundaries so ``send`` never matches inside
+    ``sender``; Arabic terms stay plain substrings because clitics such as
+    ``و``/``ال`` attach directly to the word.
+    """
+    parts: list[str] = []
+    for term in sorted(terms, key=len, reverse=True):
+        escaped = re.escape(term)
+        if _is_arabic_term(term):
+            parts.append(escaped)
+        else:
+            parts.append(rf"(?<!\w){escaped}(?!\w)")
+    return "|".join(parts)
+
+
+# A second-person request ("can you …", "ممكن …") followed directly by a task
+# term is an action request.  Capability/policy questions ("can I …",
+# "هل يمكنني …") deliberately do not match, so they keep routing to question.
+_TASK_ALTERNATION = _term_alternation(_TASK_TERMS)
+_POLITE_REQUEST_RE = re.compile(
+    rf"(?:(?:can|could|would|will)\s+you\s+(?:please\s+|kindly\s+)?"
+    rf"(?:help\s+me\s+)?(?:{_TASK_ALTERNATION})"
+    rf"|(?<!\w)please\s+(?:{_TASK_ALTERNATION})"
+    rf"|(?:هل\s+)?(?:يمكنك|تستطيع|بإمكانك|تقدر|ممكن)\s+"
+    rf"(?:من\s+فضلك\s+)?(?:{_TASK_ALTERNATION})"
+    rf"|(?:لو\s+سمحت|من\s+فضلك)\s+(?:{_TASK_ALTERNATION}))",
+    re.IGNORECASE,
+)
+
+
+def _is_polite_request(text: str) -> bool:
+    return _POLITE_REQUEST_RE.search(text) is not None
+
+
+def _normalize(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", text).strip()
+
+
+def _latest_human_text(state: AgentState) -> str:
+    return _normalize(latest_human_text(state))
+
+
+def _looks_like_question(text: str) -> bool:
+    """True when the text asks rather than commands.
+
+    A question mark normally means question, but a bare imperative with a
+    question mark ("Cancel my order?") still commands.  Without a question
+    mark, a sentence-opening interrogative/modal marks a question.
+    """
+    if "?" in text or "؟" in text:
+        return not _starts_with_any(text, _TASK_TERMS)
+    return _starts_with_any(text, _LEADING_QUESTION_TERMS)
 
 
 def router(state: AgentState) -> dict[str, Any]:
-    """P0 stub: always route to responder.
+    """Classify the latest human turn into a graph route."""
+    if state.conversation_mode == "human_control":
+        return {"route": "human_control"}
 
-    P0 writes nothing to state; trace is responder-only. The old route
-    breadcrumb was emitted as a router route event, which has been dropped
-    entirely.
+    text = _latest_human_text(state)
+    if not text:
+        return {"route": "greeting"}
 
-    Future: read state.messages[-1] to classify intent (question /
-    task / greeting) and set a route flag that the conditional edge reads.
+    lowered = text.lower()
 
-    TODO(task-1.5): add a typed ``route`` field to AgentState and conditional
-    edges; the old route breadcrumb lived in the dropped router route event.
-    """
-    return {}
+    if _contains_any(lowered, _ASSISTANCE_TERMS):
+        return {
+            "route": "greeting",
+            "handoff": HandoffReason.ASSISTANCE_REQUESTED,
+        }
+
+    is_question = _looks_like_question(lowered)
+
+    has_task_intent = _contains_any(lowered, _TASK_TERMS)
+    if has_task_intent and (not is_question or _is_polite_request(lowered)):
+        return {"route": "task"}
+
+    if not is_question and _contains_any(lowered, _GREETING_TERMS):
+        return {"route": "greeting"}
+
+    return {"route": "question"}
