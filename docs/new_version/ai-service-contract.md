@@ -92,6 +92,7 @@ Idempotency-Key: <key>
 - The Backend rechecks the grant and connection at execution time.
 - The AI Service stores the incoming message and turn state in its checkpoint; the Backend does not send prior messages.
 - A repeated `Idempotency-Key` returns the stored job.
+- If another job is already active on the same `conversation_id`, the AI Service returns `409 Conflict` with the running `job_id`. The Backend retries after that job finishes.
 
 **Response `202`:**
 
@@ -201,7 +202,7 @@ A duplicate still running returns `202`:
 6. A built-in `401` Auth error marks the connection `invalid`, sets `failed`, sets `finishedAt`, and returns the error code `connector_not_connected`. A call to a connector that is not connected returns the same code.
 7. The Backend handles transient errors and retries with backoff against external providers. If retries are exhausted or non-retryable, it sets `failed`, sets `finishedAt`, and returns the error with `status = failed`.
 
-Execution create, credential fetch, provider call, retry handling, verification, and status update are internal Backend steps. No service endpoint exposes credentials or the custom request configuration. The Backend verifies the execution against the provider and returns the verified outcome (`succeeded` with result or `failed` with error); the AI Service consumes this outcome directly, then emits the assistant message (§3.4).
+Execution create, credential fetch, provider call, internal MCP/connector transport, retry handling, verification, and status update are internal Backend steps. No service endpoint exposes credentials or the custom request configuration. The Backend verifies the execution against the provider and returns the verified outcome (`succeeded` with result or `failed` with error); the AI Service consumes this outcome directly, then emits the assistant message (§3.4).
 
 ### 4.3 Idempotency
 

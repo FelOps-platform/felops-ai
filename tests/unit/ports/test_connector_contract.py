@@ -1,6 +1,6 @@
-"""Contract test stub for Connector (§5.1, task 0.6).
+"""Contract test suite for ``Connector`` (§5.1, task 0.6, #148).
 
-A *contract test* proves that a concrete adapter satisfies the Connector
+A *contract test* proves that a concrete adapter satisfies the ``Connector``
 protocol.  This module provides:
 
 1. ``FakeConnector`` — an in-memory stub that is itself a valid adapter, keyed
@@ -8,19 +8,17 @@ protocol.  This module provides:
 2. ``TestConnectorContract`` — protocol-typed tests that any real adapter
    module can subclass by overriding the fixtures.
 
-The contract has three parts beyond the signatures:
+The contract enforces:
 
 * **Idempotency** (§4.3): **every** call (reads and writes) carries a required
   ``idem_key``.  The connector forwards the key verbatim and never invents one.
-* **Isolation** (§2.3): tools and data exposed under one workspace are never
-  visible or callable from another workspace.
+* **Isolation** (§2.3): tools allowed under one workspace are never callable
+  from another workspace.
+* **Preview** (§8): preview reads omit ``conversation_id`` and run live;
+  side-effecting writes in preview are rejected before transport.
 * **Errors** (§4.2): execution failures and disconnected/unauthorized
   connectors (``connector_not_connected``) are returned as
   ``ToolResult(status="failed", error=ToolError(...))`` rather than raised.
-
-When the MCP adapter lands (task 1.10), it subclasses ``TestConnectorContract``
-and overrides the fixtures so a regression in isolation, key forwarding, or
-error mapping fails CI.
 """
 
 from __future__ import annotations
@@ -29,7 +27,13 @@ from typing import Any
 
 import pytest
 
-from felops.domain.tools import ToolError, ToolResult, ToolSpec
+from felops.domain.tools import (
+    SideEffectClass,
+    ToolCallRequest,
+    ToolError,
+    ToolResult,
+    ToolSpec,
+)
 from felops.domain.workspace import WorkspaceContext
 from felops.ports.connector import Connector
 
@@ -89,12 +93,28 @@ _WS1 = WorkspaceContext(workspace_id="ws-1")
 _WS2 = WorkspaceContext(workspace_id="ws-2")
 
 
+def _request(spec: ToolSpec, **overrides: Any) -> ToolCallRequest:
+    preview = bool(overrides.get("preview", False))
+    conversation_id = None if preview else overrides.get("conversation_id", "456")
+    return ToolCallRequest(
+        agent_id="12",
+        conversation_id=conversation_id,
+        call_id="call_1",
+        connector_id=spec.connector_id,
+        tool_id=spec.tool_id,
+        arguments=overrides.get("arguments") or {},
+        idem_key=overrides.get("idem_key", "idem-1"),
+        preview=preview,
+        side_effect_class=spec.side_effect_class,
+    )
+
+
 class FakeConnector:
-    """In-memory Connector keyed by ``workspace_id``.
+    """In-memory ``Connector`` keyed by ``workspace_id``.
 
     Each workspace receives only its own registered ``ToolSpec`` list.  Calls
-    record the exact forwarded ``tool``, ``args``, ``ctx``, and ``idem_key``.
-    Configured ``failing_tools`` return structured ``ToolResult(status="failed")``
+    record the exact forwarded ``request`` and ``ctx``.  Configured
+    ``failing_tools`` return structured ``ToolResult(status="failed")``
     envelopes without relying on magic sentinel tool names.
     """
 
@@ -109,38 +129,49 @@ class FakeConnector:
         self._failing_tools = dict(failing_tools or {})
         self.calls: list[dict[str, Any]] = []
 
-    async def list_tools(self, ctx: WorkspaceContext) -> list[ToolSpec]:
-        return list(self._tools_by_workspace.get(ctx.workspace_id, ()))
-
     async def call(
         self,
-        tool: str,
-        args: dict[str, Any],
+        request: ToolCallRequest,
         ctx: WorkspaceContext,
-        idem_key: str,
     ) -> ToolResult:
-        self.calls.append({"tool": tool, "args": args, "ctx": ctx, "idem_key": idem_key})
+        if not isinstance(request.idem_key, str) or not request.idem_key.strip():
+            raise ValueError("idem_key is required for every connector call")
+        if request.preview and request.side_effect_class is SideEffectClass.SIDE_EFFECTING:
+            raise ValueError("preview side-effecting calls must be mocked")
+        if not request.preview and not request.conversation_id:
+            raise ValueError("conversation_id is required for non-preview calls")
 
-        if tool in self._failing_tools:
-            return ToolResult(status="failed", data=None, error=self._failing_tools[tool])
+        self.calls.append({"request": request, "ctx": ctx})
+
+        if request.tool_id in self._failing_tools:
+            return ToolResult(
+                status="failed", data=None, error=self._failing_tools[request.tool_id]
+            )
 
         workspace_tool_ids = {
             spec.tool_id for spec in self._tools_by_workspace.get(ctx.workspace_id, ())
         }
-        if tool not in workspace_tool_ids:
+        if request.tool_id not in workspace_tool_ids:
             return ToolResult(
                 status="failed",
                 data=None,
                 error=ToolError(
                     code="connector_not_connected",
-                    message=f"tool '{tool}' is not available in workspace '{ctx.workspace_id}'",
+                    message=(
+                        f"tool '{request.tool_id}' is not available in workspace "
+                        f"'{ctx.workspace_id}'"
+                    ),
                     retryable=False,
                 ),
             )
 
         return ToolResult(
             status="succeeded",
-            data={"workspace_id": ctx.workspace_id, "tool_id": tool, "args": args},
+            data={
+                "workspace_id": ctx.workspace_id,
+                "tool_id": request.tool_id,
+                "args": dict(request.arguments),
+            },
             error=None,
         )
 
@@ -153,7 +184,7 @@ class FakeConnector:
 class TestConnectorProtocol:
     def test_is_structurally_compatible(self) -> None:
         connector: Connector = FakeConnector({_WS1.workspace_id: [_READ]})
-        assert connector is not None
+        assert isinstance(connector, Connector)
 
 
 # ---------------------------------------------------------------------------
@@ -172,12 +203,8 @@ class TestConnectorContract:
         )
 
     @pytest.fixture()
-    def failing_connector(self) -> tuple[Connector, str]:
-        """Return ``(connector, tool_id)`` whose call yields a structured failure.
-
-        Real adapter subclasses override this fixture to point at a failing or
-        disconnected tool on their test double.
-        """
+    def failing_connector(self) -> tuple[Connector, ToolCallRequest]:
+        """Return ``(connector, request)`` whose call yields a structured failure."""
         err = ToolError(
             code="connector_not_connected",
             message="QuickBooks connector is not connected.",
@@ -188,20 +215,42 @@ class TestConnectorContract:
                 {_WS1.workspace_id: [_WRITE]},
                 failing_tools={_WRITE.tool_id: err},
             ),
-            _WRITE.tool_id,
+            _request(_WRITE, idem_key="idem-fail-1"),
         )
 
+    def test_satisfies_protocol(self, connector: Connector) -> None:
+        assert isinstance(connector, Connector)
+
+    @pytest.mark.parametrize("idem_key", ["", "   ", "\t\n"])
     @pytest.mark.asyncio
-    async def test_list_tools_returns_the_exposed_specs(self, connector: Connector) -> None:
-        tools = await connector.list_tools(_WS1)
-
-        assert {tool.tool_id for tool in tools} == {"lookup_order", "send_invoice"}
+    async def test_blank_idem_key_is_rejected(
+        self, connector: Connector, idem_key: str
+    ) -> None:
+        bad_request = ToolCallRequest.model_construct(
+            agent_id="12",
+            conversation_id="456",
+            call_id="call_1",
+            connector_id="shopify",
+            tool_id="lookup_order",
+            arguments={},
+            idem_key=idem_key,
+            preview=False,
+            side_effect_class=SideEffectClass.READ_ONLY,
+        )
+        with pytest.raises(ValueError):
+            await connector.call(bad_request, _WS1)
 
     @pytest.mark.asyncio
-    async def test_read_only_call_accepts_required_idem_key(self, connector: Connector) -> None:
-        args = {"order_number": "#1042"}
+    async def test_read_only_call_accepts_required_idem_key(
+        self, connector: Connector
+    ) -> None:
+        request = _request(
+            _READ,
+            arguments={"order_number": "#1042"},
+            idem_key="idem-read-1",
+        )
 
-        result = await connector.call("lookup_order", args, _WS1, idem_key="idem-read-1")
+        result = await connector.call(request, _WS1)
 
         assert result.status == "succeeded"
         assert result.error is None
@@ -211,13 +260,34 @@ class TestConnectorContract:
     async def test_side_effecting_call_accepts_required_idem_key(
         self, connector: Connector
     ) -> None:
-        args = {
-            "invoice_number": "INV-2210",
-            "amount": 349.0,
-            "recipient_email": "sara.ali@example.com",
-        }
+        request = _request(
+            _WRITE,
+            arguments={
+                "invoice_number": "INV-2210",
+                "amount": 349.0,
+                "recipient_email": "sara.ali@example.com",
+            },
+            idem_key="idem-write-1",
+        )
 
-        result = await connector.call("send_invoice", args, _WS1, idem_key="idem-write-1")
+        result = await connector.call(request, _WS1)
+
+        assert result.status == "succeeded"
+        assert result.error is None
+        assert result.data is not None
+
+    @pytest.mark.asyncio
+    async def test_preview_read_omits_conversation_id_and_runs_live(
+        self, connector: Connector
+    ) -> None:
+        request = _request(
+            _READ,
+            arguments={"order_number": "#1042"},
+            idem_key="idem-preview-1",
+            preview=True,
+        )
+
+        result = await connector.call(request, _WS1)
 
         assert result.status == "succeeded"
         assert result.error is None
@@ -225,18 +295,21 @@ class TestConnectorContract:
 
     @pytest.mark.asyncio
     async def test_workspaces_are_isolated(self, connector: Connector) -> None:
-        """Tools and executions from one workspace are never visible from another (§2.3)."""
-        ws1_ids = {tool.tool_id for tool in await connector.list_tools(_WS1)}
-        ws2_ids = {tool.tool_id for tool in await connector.list_tools(_WS2)}
-
-        assert ws1_ids == {"lookup_order", "send_invoice"}
-        assert ws2_ids == {"get_case"}
+        """Tools in one workspace are never callable from another (§2.3)."""
+        ws1_ok = await connector.call(
+            _request(_READ, arguments={"order_number": "#1042"}, idem_key="idem-ws1"),
+            _WS1,
+        )
+        ws2_ok = await connector.call(
+            _request(_WS2_TOOL, arguments={"case_id": "CASE-5512"}, idem_key="idem-ws2"),
+            _WS2,
+        )
+        assert ws1_ok.status == "succeeded"
+        assert ws2_ok.status == "succeeded"
 
         cross_ws = await connector.call(
-            "lookup_order",
-            {"order_number": "#1042"},
+            _request(_READ, arguments={"order_number": "#1042"}, idem_key="idem-cross-ws"),
             _WS2,
-            idem_key="idem-cross-ws",
         )
         assert cross_ws.status == "failed"
         assert cross_ws.error is not None
@@ -244,11 +317,11 @@ class TestConnectorContract:
 
     @pytest.mark.asyncio
     async def test_tool_error_is_returned_not_raised(
-        self, failing_connector: tuple[Connector, str]
+        self, failing_connector: tuple[Connector, ToolCallRequest]
     ) -> None:
-        connector, tool_id = failing_connector
+        connector, request = failing_connector
 
-        result = await connector.call(tool_id, {}, _WS1, idem_key="idem-fail-1")
+        result = await connector.call(request, _WS1)
 
         assert result.status == "failed"
         assert result.data is None
@@ -265,20 +338,39 @@ class TestConnectorContract:
 
 class TestFakeConnectorForwarding:
     @pytest.mark.asyncio
-    async def test_forwards_arguments_context_and_idem_key_verbatim(self) -> None:
+    async def test_forwards_request_and_context_verbatim(self) -> None:
         fake = FakeConnector({_WS1.workspace_id: [_READ, _WRITE]})
         read_args = {"order_number": "#1042"}
+        read_req = _request(_READ, arguments=read_args, idem_key="idem-read-42")
+        write_req = _request(
+            _WRITE, arguments={"invoice_number": "INV-2210"}, idem_key="idem-99"
+        )
 
-        read_result = await fake.call("lookup_order", read_args, _WS1, idem_key="idem-read-42")
-        await fake.call("send_invoice", {"invoice_number": "INV-2210"}, _WS1, idem_key="idem-99")
+        read_result = await fake.call(read_req, _WS1)
+        await fake.call(write_req, _WS1)
 
         assert read_result.data is not None
         assert read_result.data["args"] == read_args
-        assert fake.calls[0] == {
-            "tool": "lookup_order",
-            "args": read_args,
-            "ctx": _WS1,
-            "idem_key": "idem-read-42",
-        }
-        assert fake.calls[1]["idem_key"] == "idem-99"
-        assert fake.calls[1]["ctx"] == _WS1
+        assert fake.calls[0] == {"request": read_req, "ctx": _WS1}
+        assert fake.calls[1] == {"request": write_req, "ctx": _WS1}
+
+    @pytest.mark.parametrize("idem_key", ["", "   ", "\t\n"])
+    @pytest.mark.asyncio
+    async def test_rejected_blank_idem_key_is_not_recorded(
+        self, idem_key: str
+    ) -> None:
+        fake = FakeConnector({_WS1.workspace_id: [_READ]})
+        bad_request = ToolCallRequest.model_construct(
+            agent_id="12",
+            conversation_id="456",
+            call_id="call_1",
+            connector_id="shopify",
+            tool_id="lookup_order",
+            arguments={},
+            idem_key=idem_key,
+            preview=False,
+            side_effect_class=SideEffectClass.READ_ONLY,
+        )
+        with pytest.raises(ValueError):
+            await fake.call(bad_request, _WS1)
+        assert fake.calls == []

@@ -1,0 +1,26 @@
+embedding:
+  model_id: BAAI/bge-m3
+  dim: 1024
+  batch_size: 32
+  timeout: 30.0
+  truncate: true
+
+vector:
+  collection_name: felops_knowledge
+  timeout: 60
+
+llm:
+  provider: groq
+  model: openai/gpt-oss-20b
+  timeout: 30.0
+  tools: true
+  json_mode: true
+  max_ctx: 131072
+
+prompts:
+  root: prompts
+
+backend:
+  timeout: 10.0
+  max_running_polls: 3
+  running_poll_interval: 0.25

@@ -28,11 +28,14 @@ from typing import Any
 from felops.domain.events import EventType
 from felops.domain.state import ToolCall
 from felops.domain.tools import (
+    ExecutionScope,
     SideEffectClass,
+    ToolCallRequest,
     ToolError,
     ToolOutcome,
     ToolResult,
     ToolSpec,
+    mock_preview_write,
 )
 from felops.domain.workspace import WorkspaceContext
 from felops.ports.connector import Connector
@@ -43,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 EventEmitter = Callable[[EventType, dict[str, Any]], None]
 Sleeper = Callable[[float], Awaitable[None]]
+DEFAULT_EXECUTION_SCOPE = ExecutionScope(agent_id="default", conversation_id="default")
 
 
 @dataclass(frozen=True)
@@ -97,8 +101,49 @@ class Executor:
         self._sleep = options.sleep
         self._ledger = options.ledger
 
-    async def execute(self, call: ToolCall, ctx: WorkspaceContext) -> ToolOutcome:
+    async def execute(
+        self,
+        call: ToolCall,
+        ctx: WorkspaceContext,
+        scope: ExecutionScope | None = None,
+    ) -> ToolOutcome:
         """Run *call* and return the outcome with attempt metadata."""
+        spec = self._preflight(call)
+        if isinstance(spec, ToolOutcome):
+            return spec
+
+        resolved_scope = scope if scope is not None else DEFAULT_EXECUTION_SCOPE
+        if resolved_scope.preview and spec.is_side_effecting:
+            self._emit_started(call, spec)
+            outcome = ToolOutcome(
+                call_id=call.call_id,
+                tool_id=call.tool_id,
+                side_effect_class=spec.side_effect_class,
+                attempts=0,
+                result=mock_preview_write(spec, call.arguments),
+            )
+            return self._record_outcome(call, spec, outcome, resolved_scope.initiated_by)
+
+        side_effect = spec.side_effect_class
+        cached = await self._lookup(call, ctx, side_effect)
+        if cached is not None:
+            return _replay(call, side_effect, cached)
+
+        request = ToolCallRequest.from_spec(spec, resolved_scope, call)
+        self._emit_started(call, spec)
+        result, attempts = await self._call_with_retry(request, ctx, side_effect)
+        outcome = ToolOutcome(
+            call_id=call.call_id,
+            tool_id=call.tool_id,
+            side_effect_class=side_effect,
+            attempts=attempts,
+            result=result,
+        )
+        self._record_outcome(call, spec, outcome, resolved_scope.initiated_by)
+        await self._store(call, ctx, side_effect, result)
+        return outcome
+
+    def _preflight(self, call: ToolCall) -> ToolSpec | ToolOutcome:
         spec = self._registry.get(call.tool_id)
         if spec is None:
             return _preflight_failure(
@@ -107,53 +152,33 @@ class Executor:
                 "unknown_tool",
                 f"unknown tool: {call.tool_id}",
             )
-        side_effect = spec.side_effect_class
         if spec.deprecated:
             return _preflight_failure(
                 call,
-                side_effect,
+                spec.side_effect_class,
                 "deprecated_tool",
                 f"deprecated tool: {call.tool_id}",
             )
         if not call.idem_key.strip():
             return _preflight_failure(
                 call,
-                side_effect,
+                spec.side_effect_class,
                 "invalid_idem_key",
                 "idem_key is required for every tool call",
             )
-
-        cached = await self._lookup(call, ctx, side_effect)
-        if cached is not None:
-            return _replay(call, side_effect, cached)
-
-        self._emit_started(call, spec)
-        result, attempts = await self._call_with_retry(call, ctx, spec, side_effect)
-        call.outcome = result.model_dump(mode="json")
-        self._emit_completed(call, spec, result)
-        await self._store(call, ctx, side_effect, result)
-        return ToolOutcome(
-            call_id=call.call_id,
-            tool_id=call.tool_id,
-            side_effect_class=side_effect,
-            attempts=attempts,
-            result=result,
-        )
+        return spec
 
     async def _call_with_retry(
         self,
-        call: ToolCall,
+        request: ToolCallRequest,
         ctx: WorkspaceContext,
-        spec: ToolSpec,
         side_effect: SideEffectClass,
     ) -> tuple[ToolResult, int]:
         policy = self._retry[side_effect]
         attempts = 0
         while True:
             attempts += 1
-            result = await self._connector.call(
-                call.tool_id, call.arguments, ctx, call.idem_key
-            )
+            result = await self._connector.call(request, ctx)
             if not _should_retry(result, attempts, policy):
                 return result, attempts
             await self._sleep(policy.delay_after(attempts))
@@ -196,6 +221,17 @@ class Executor:
                 exc,
             )
 
+    def _record_outcome(
+        self,
+        call: ToolCall,
+        spec: ToolSpec,
+        outcome: ToolOutcome,
+        initiated_by: str,
+    ) -> ToolOutcome:
+        call.outcome = outcome.result.model_dump(mode="json")
+        self._emit_completed(outcome, spec, initiated_by)
+        return outcome
+
     # -- events -------------------------------------------------------------
 
     def _emit_started(self, call: ToolCall, spec: ToolSpec) -> None:
@@ -211,14 +247,16 @@ class Executor:
             },
         )
 
-    def _emit_completed(self, call: ToolCall, spec: ToolSpec, result: ToolResult) -> None:
+    def _emit_completed(
+        self, outcome: ToolOutcome, spec: ToolSpec, initiated_by: str
+    ) -> None:
         self._emit_event(
             EventType.TOOL_COMPLETED,
             {
-                "call_id": call.call_id,
-                "status": result.status,
-                "result_summary": _summary(spec, result),
-                "initiated_by": "auto",
+                "call_id": outcome.call_id,
+                "status": outcome.result.status,
+                "result_summary": _summary(spec, outcome.result),
+                "initiated_by": initiated_by,
             },
         )
 
@@ -309,8 +347,17 @@ def _params_summary(spec: ToolSpec, arguments: Mapping[str, Any]) -> str:
 
 def _summary(spec: ToolSpec, result: ToolResult) -> str:
     if result.status == "succeeded":
-        return _render(spec.result_summary, result.data or {})
+        data = result.data or {}
+        if data.get("mocked") is True and spec.effect_summary:
+            return f"[Preview] {_render(spec.effect_summary, data)}"
+        return _render(spec.result_summary, data)
     return result.error.message if result.error is not None else ""
 
 
-__all__ = ["EventEmitter", "Executor", "ExecutorOptions", "RetryPolicy"]
+__all__ = [
+    "DEFAULT_EXECUTION_SCOPE",
+    "EventEmitter",
+    "Executor",
+    "ExecutorOptions",
+    "RetryPolicy",
+]

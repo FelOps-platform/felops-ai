@@ -24,9 +24,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StringConstraints, model_validator
+
+_NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 _CATALOG_FIELDS: tuple[str, ...] = (
     "tool_id",
@@ -45,7 +47,7 @@ class SideEffectClass(StrEnum):
 
     Derived solely from ``effect_summary``: ``None`` is read-only and a
     deterministic template is side-effecting.  The class drives preview
-    behaviour and the executor's retry policy; it never replaces the
+    behaviour and executor retry/ledger policy; it never replaces the
     idempotency key, which every call carries.
     """
 
@@ -79,12 +81,12 @@ class ToolSpec(BaseModel, frozen=True):
         ``True`` when retired from new use (ids are never reused).
     """
 
-    tool_id: str = Field(min_length=1)
-    connector_id: str = Field(min_length=1)
+    tool_id: _NonEmptyStr
+    connector_id: _NonEmptyStr
     description: str = ""
     parameters: dict[str, Any] = Field(default_factory=dict)
     result_summary: str = ""
-    effect_summary: str | None = Field(default=None, min_length=1)
+    effect_summary: _NonEmptyStr | None = None
     version: int = Field(default=1, ge=1)
     deprecated: bool = False
 
@@ -159,6 +161,8 @@ class ToolResult(BaseModel, frozen=True):
             raise ValueError("succeeded ToolResult must not carry an error")
         if self.status == "failed" and self.error is None:
             raise ValueError("failed ToolResult must carry a structured ToolError")
+        if self.status == "failed" and self.data is not None:
+            raise ValueError("failed ToolResult must not carry data")
         return self
 
 
@@ -230,8 +234,9 @@ class ToolOutcome(BaseModel, frozen=True):
 
     ``side_effect_class`` makes the read/write split explicit for callers and
     events; ``attempts`` records how many connector calls were made with the
-    same ``idem_key`` (0 for a pre-flight rejection or a ledger replay);
-    ``deduplicated`` marks a replay served from the idempotency ledger.
+    same ``idem_key`` (0 for a pre-flight rejection, preview write mock, or a
+    ledger replay); ``deduplicated`` marks a replay served from the idempotency
+    ledger.
     """
 
     call_id: str
@@ -240,3 +245,94 @@ class ToolOutcome(BaseModel, frozen=True):
     attempts: int = Field(ge=0)
     deduplicated: bool = False
     result: ToolResult
+
+
+class ExecutionScope(BaseModel, frozen=True):
+    """Run-scoped caller identity passed to tool execution and connectors."""
+
+    agent_id: _NonEmptyStr
+    conversation_id: _NonEmptyStr | None = None
+    preview: bool = False
+    initiated_by: _NonEmptyStr = "auto"
+
+    @model_validator(mode="after")
+    def _check_conversation_scope(self) -> ExecutionScope:
+        if not self.preview and self.conversation_id is None:
+            raise ValueError("conversation_id is required for non-preview execution")
+        return self
+
+
+class ToolCallRequest(BaseModel, frozen=True):
+    """Contract-level request passed to ``Connector.call`` (contract §4.1).
+
+    Carries the validated catalog ``tool_id`` and ``connector_id`` alongside
+    the run's ``agent_id``, optional ``conversation_id`` (omitted for preview
+    reads), ``call_id``, ``arguments``, and required ``idem_key``.
+    """
+
+    agent_id: _NonEmptyStr
+    call_id: _NonEmptyStr
+    connector_id: _NonEmptyStr
+    tool_id: _NonEmptyStr
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    idem_key: _NonEmptyStr
+    conversation_id: _NonEmptyStr | None = None
+    preview: bool = False
+    side_effect_class: SideEffectClass = SideEffectClass.READ_ONLY
+
+    @model_validator(mode="after")
+    def _check_preview_and_conversation(self) -> ToolCallRequest:
+        if self.preview:
+            if self.conversation_id is not None:
+                raise ValueError("conversation_id must be omitted for preview tool calls")
+            if self.side_effect_class is SideEffectClass.SIDE_EFFECTING:
+                raise ValueError(
+                    "side-effecting preview tool calls must be mocked, not sent to a connector"
+                )
+        elif self.conversation_id is None:
+            raise ValueError("conversation_id is required for non-preview tool calls")
+        return self
+
+    @classmethod
+    def from_spec(
+        cls, spec: ToolSpec, scope: ExecutionScope, call: Any
+    ) -> ToolCallRequest:
+        """Bind a proposed call to its validated catalog ``ToolSpec``."""
+        call_tool_id = getattr(call, "tool_id", spec.tool_id)
+        if call_tool_id != spec.tool_id:
+            raise ValueError(
+                f"tool_id mismatch: call has {call_tool_id!r}, spec has {spec.tool_id!r}"
+            )
+        return cls(
+            agent_id=scope.agent_id,
+            conversation_id=None if scope.preview else scope.conversation_id,
+            call_id=call.call_id,
+            connector_id=spec.connector_id,
+            tool_id=spec.tool_id,
+            arguments=dict(call.arguments),
+            idem_key=call.idem_key,
+            preview=scope.preview,
+            side_effect_class=spec.side_effect_class,
+        )
+
+
+def mock_preview_write(
+    spec: ToolSpec, arguments: Mapping[str, Any] | None = None
+) -> ToolResult:
+    """Return a deterministic mocked ``ToolResult`` for a side-effecting preview call (§8)."""
+    if spec.deprecated:
+        raise ValueError(f"deprecated tool cannot be preview-mocked: {spec.tool_id}")
+    if not spec.is_side_effecting:
+        raise ValueError(
+            f"read-only tool {spec.tool_id!r} must run live in preview, not be mocked"
+        )
+    return ToolResult(
+        status="succeeded",
+        data={
+            **dict(arguments or {}),
+            "tool_id": spec.tool_id,
+            "connector_id": spec.connector_id,
+            "mocked": True,
+        },
+        error=None,
+    )

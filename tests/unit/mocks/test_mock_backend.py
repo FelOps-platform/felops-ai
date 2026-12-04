@@ -8,6 +8,8 @@ between tests.
 
 from __future__ import annotations
 
+import http.client
+import io
 import json
 import urllib.error
 import urllib.request
@@ -422,6 +424,375 @@ def test_push_catalog_returns_502_on_url_error(monkeypatch: pytest.MonkeyPatch) 
         raise urllib.error.URLError("offline")
 
     monkeypatch.setattr(urllib.request, "urlopen", fail_urlopen)
-    with TestClient(create_app()) as test_client:
+    with TestClient(
+        create_app(MockBackendConfig(backend_identity_token="test-backend-token"))
+    ) as test_client:
         response = test_client.post("/catalog/push")
     assert response.status_code == 502
+
+
+def test_backend_identity_token_unset_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BACKEND_IDENTITY_TOKEN", raising=False)
+    monkeypatch.setattr(
+        urllib.request, "urlopen", lambda *args, **kwargs: pytest.fail("unexpected push")
+    )
+    with TestClient(create_app()) as test_client:
+        response = test_client.post("/catalog/push")
+    assert response.status_code == 500
+    assert response.json()["detail"] == "BACKEND_IDENTITY_TOKEN is not configured."
+
+
+@pytest.mark.parametrize("token", ["", "   "])
+def test_backend_identity_token_empty_or_whitespace_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, token: str
+) -> None:
+    monkeypatch.setenv("BACKEND_IDENTITY_TOKEN", "environment-token")
+    with TestClient(create_app(MockBackendConfig(backend_identity_token=token))) as test_client:
+        response = test_client.post("/catalog/push")
+    assert response.status_code == 500
+    assert response.json()["detail"] == "BACKEND_IDENTITY_TOKEN is not configured."
+
+
+def _fake_response(body: bytes, status: int = 200) -> io.BytesIO:
+    response = io.BytesIO(body)
+    response.status = status  # type: ignore[attr-defined]
+    return response
+
+
+def test_push_catalog_returns_502_on_non_json_200_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        urllib.request, "urlopen", lambda *args, **kwargs: _fake_response(b"not-json")
+    )
+    with TestClient(create_app(MockBackendConfig(backend_identity_token="token"))) as test_client:
+        response = test_client.post("/catalog/push")
+    assert response.status_code == 502
+    assert "invalid JSON response" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        http.client.RemoteDisconnected("closed"),
+        http.client.IncompleteRead(b"part"),
+        TimeoutError("timed out"),
+        UnicodeDecodeError("utf-8", b"\\xff", 0, 1, "bad"),
+    ],
+)
+def test_push_catalog_returns_502_on_http_client_and_timeout_errors(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise exc
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
+    with TestClient(create_app(MockBackendConfig(backend_identity_token="token"))) as test_client:
+        response = test_client.post("/catalog/push")
+    assert response.status_code == 502
+
+
+def test_push_catalog_accepts_empty_200_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: _fake_response(b""))
+    with TestClient(create_app(MockBackendConfig(backend_identity_token="token"))) as test_client:
+        response = test_client.post("/catalog/push")
+    assert response.status_code == 200
+    assert response.json()["response"] == {"status": 200}
+
+
+@pytest.mark.parametrize(
+    "target_url", ["", "   ", "not-a-url", "file:///etc/passwd", "ftp://example.com/catalog"]
+)
+def test_push_catalog_rejects_invalid_target_url(target_url: str) -> None:
+    with TestClient(create_app(MockBackendConfig(backend_identity_token="token"))) as test_client:
+        response = test_client.post("/catalog/push", json={"target_url": target_url})
+    assert response.status_code == 422
+
+
+def test_push_catalog_valid_target_stays_mock_open() -> None:
+    app = create_app(
+        MockBackendConfig(
+            backend_identity_token="token",
+            push_handler=lambda url, payload, headers: {"url": url},
+        )
+    )
+    with TestClient(app) as test_client:
+        response = test_client.post("/catalog/push", json={"target_url": "http://127.0.0.1:9999"})
+    assert response.status_code == 200
+    assert response.json()["target"] == "http://127.0.0.1:9999/catalog"
+
+
+def test_webhook_sink_preserves_null_envelope_fields(client: TestClient) -> None:
+    event = _webhook_event(event_id="evt-null", conversation_id=None, job_id=None)
+    omitted_event = _webhook_event(event_id="evt-omitted")
+    omitted_event.pop("conversation_id")
+    omitted_event.pop("job_id")
+    for event in (event, omitted_event):
+        response = client.post("/webhooks/ai", json=event, headers=_AI_AUTH_HEADERS)
+        assert response.status_code == 202
+    events = client.get("/webhooks/ai?type=job.completed").json()
+    assert len(events) == 2
+    for event in events:
+        assert "conversation_id" in event and event["conversation_id"] is None
+        assert "job_id" in event and event["job_id"] is None
+
+
+# ---------------------------------------------------------------------------
+# Internal tool execution (§4.1, §4.2, §4.3, #148)
+# ---------------------------------------------------------------------------
+
+
+def _tool_call_body(**overrides: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "agentId": 12,
+        "conversationId": 456,
+        "callId": "call_1",
+        "connectorId": "shopify",
+        "toolId": "lookup_order",
+        "arguments": {"order_number": "#1042"},
+        "idempotencyKey": "idem-1",
+    }
+    body.update(overrides)
+    return body
+
+
+def test_tool_call_requires_valid_ai_identity_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AI_IDENTITY_TOKEN", raising=False)
+    with TestClient(create_app()) as unconfigured:
+        resp = unconfigured.post("/internal/workspaces/ws-1/tools/call", json=_tool_call_body())
+        assert resp.status_code == 500
+
+    with TestClient(create_app(MockBackendConfig(ai_identity_token=_TEST_AI_TOKEN))) as authed:
+        assert (
+            authed.post("/internal/workspaces/ws-1/tools/call", json=_tool_call_body()).status_code
+            == 401
+        )
+        assert (
+            authed.post(
+                "/internal/workspaces/ws-1/tools/call",
+                json=_tool_call_body(),
+                headers={"Authorization": "Bearer wrong-token"},
+            ).status_code
+            == 401
+        )
+
+
+def test_tool_call_serves_all_six_catalog_examples(client: TestClient) -> None:
+    cases = [
+        ("shopify", "lookup_order", {"order_number": "#1042"}, {"tracking_number": "TRK8812"}),
+        (
+            "shopify",
+            "refund_order",
+            {"order_number": "#1042", "amount": 120.0, "reason": "damaged_on_arrival"},
+            {"refund_id": "RFD-3081"},
+        ),
+        (
+            "quickbooks",
+            "send_invoice",
+            {
+                "invoice_number": "INV-2210",
+                "amount": 349.0,
+                "recipient_email": "sara.ali@example.com",
+                "order_number": "#1042",
+            },
+            {"status": "sent"},
+        ),
+        ("quickbooks", "get_invoice", {"invoice_number": "INV-2210"}, {"amount": 349.0}),
+        (
+            "salesforce",
+            "create_case",
+            {
+                "subject": "Damaged lamp on order #1042",
+                "description": (
+                    "The ceramic base arrived cracked. The customer asks for a replacement "
+                    "or a refund."
+                ),
+                "contact_email": "sara.ali@example.com",
+                "priority": "high",
+                "order_number": "#1042",
+            },
+            {"case_id": "CASE-5512"},
+        ),
+        ("salesforce", "get_case", {"case_id": "CASE-5512"}, {"status": "open"}),
+    ]
+
+    for idx, (connector_id, tool_id, arguments, expected) in enumerate(cases):
+        resp = client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                connectorId=connector_id,
+                toolId=tool_id,
+                arguments=arguments,
+                idempotencyKey=f"idem-ex-{idx}",
+            ),
+            headers=_AI_AUTH_HEADERS,
+        )
+        assert resp.status_code == 200, tool_id
+        execution = resp.json()["data"]["execution"]
+        assert execution["status"] == "succeeded"
+        for key, value in expected.items():
+            assert execution["result"][key] == value, (tool_id, key)
+
+
+def test_tool_call_isolates_workspaces_and_disconnected_connectors() -> None:
+    app = create_app(
+        MockBackendConfig(
+            ai_identity_token=_TEST_AI_TOKEN,
+            workspace_tools={"ws-1": ("lookup_order", "send_invoice"), "ws-2": ("get_case",)},
+            disconnected_connectors={"ws-1": ("quickbooks",)},
+        )
+    )
+    with TestClient(app) as test_client:
+        cross_ws = test_client.post(
+            "/internal/workspaces/ws-2/tools/call",
+            json=_tool_call_body(idempotencyKey="idem-cross"),
+            headers=_AI_AUTH_HEADERS,
+        )
+        disconnected = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                connectorId="quickbooks",
+                toolId="send_invoice",
+                arguments={
+                    "invoice_number": "INV-2210",
+                    "amount": 349.0,
+                    "recipient_email": "sara.ali@example.com",
+                },
+                idempotencyKey="idem-disconnected",
+            ),
+            headers=_AI_AUTH_HEADERS,
+        )
+
+    assert cross_ws.status_code == 200
+    assert cross_ws.json()["data"]["execution"]["status"] == "failed"
+    assert cross_ws.json()["data"]["execution"]["error"]["code"] == "connector_not_connected"
+
+    assert disconnected.status_code == 200
+    assert disconnected.json()["data"]["execution"]["status"] == "failed"
+    assert disconnected.json()["data"]["execution"]["error"]["code"] == "connector_not_connected"
+
+
+def test_tool_call_replays_side_effecting_key_while_reads_run_live() -> None:
+    app = create_app(MockBackendConfig(ai_identity_token=_TEST_AI_TOKEN))
+    with TestClient(app) as test_client:
+        write_payload = _tool_call_body(
+            connectorId="shopify",
+            toolId="refund_order",
+            arguments={"order_number": "#1042", "amount": 120.0, "reason": "damaged_on_arrival"},
+            idempotencyKey="idem-write-replay",
+        )
+        first_write = test_client.post(
+            "/internal/workspaces/ws-1/tools/call", json=write_payload, headers=_AI_AUTH_HEADERS
+        ).json()
+        # Same workspace + idem key replays cached execution even with different args.
+        second_write = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json={**write_payload, "arguments": {"order_number": "#9999"}},
+            headers=_AI_AUTH_HEADERS,
+        ).json()
+        # Different workspace gets its own execution.
+        other_ws_write = test_client.post(
+            "/internal/workspaces/ws-2/tools/call",
+            json={**write_payload, "arguments": {"order_number": "#9999"}},
+            headers=_AI_AUTH_HEADERS,
+        ).json()
+
+        read_1 = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                arguments={"order_number": "#1042"}, idempotencyKey="idem-read-same"
+            ),
+            headers=_AI_AUTH_HEADERS,
+        ).json()
+        read_2 = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                arguments={"order_number": "#9999"}, idempotencyKey="idem-read-same"
+            ),
+            headers=_AI_AUTH_HEADERS,
+        ).json()
+
+    assert second_write == first_write
+    assert other_ws_write["data"]["execution"]["result"]["order_number"] == "#9999"
+    assert read_1["data"]["execution"]["result"]["tracking_number"] == "TRK8812"
+    assert read_2["data"]["execution"]["result"]["order_number"] == "#9999"
+    assert read_1["data"]["execution"]["id"] != read_2["data"]["execution"]["id"]
+
+
+def test_tool_call_handles_running_failures_connector_mismatch_and_preview_rules() -> None:
+    app = create_app(
+        MockBackendConfig(
+            ai_identity_token=_TEST_AI_TOKEN,
+            failures={
+                "create_case": {
+                    "code": "PROVIDER_ERROR",
+                    "message": "Salesforce 503",
+                    "retryable": True,
+                }
+            },
+            running_responses={"lookup_order": 1},
+        )
+    )
+    with TestClient(app) as test_client:
+        running = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(idempotencyKey="idem-running"),
+            headers=_AI_AUTH_HEADERS,
+        )
+        resolved = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(idempotencyKey="idem-running"),
+            headers=_AI_AUTH_HEADERS,
+        )
+        failed = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                connectorId="salesforce",
+                toolId="create_case",
+                arguments={"subject": "hi"},
+                idempotencyKey="idem-prov-fail",
+            ),
+            headers=_AI_AUTH_HEADERS,
+        )
+        mismatch = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                connectorId="shopify",
+                toolId="get_invoice",
+                arguments={"invoice_number": "INV-2210"},
+                idempotencyKey="idem-mismatch",
+            ),
+            headers=_AI_AUTH_HEADERS,
+        )
+        preview_read = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                connectorId="quickbooks",
+                toolId="get_invoice",
+                arguments={"invoice_number": "INV-2210"},
+                conversationId=None,
+                idempotencyKey="idem-prev-read",
+            ),
+            headers=_AI_AUTH_HEADERS,
+        )
+        preview_write = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                connectorId="shopify",
+                toolId="refund_order",
+                conversationId=None,
+                idempotencyKey="idem-prev-write",
+            ),
+            headers=_AI_AUTH_HEADERS,
+        )
+
+    assert running.status_code == 202
+    assert running.json()["data"]["execution"]["status"] == "running"
+    assert resolved.status_code == 200
+    assert resolved.json()["data"]["execution"]["status"] == "succeeded"
+    assert failed.json()["data"]["execution"]["error"] == {
+        "code": "PROVIDER_ERROR",
+        "message": "Salesforce 503",
+        "retryable": True,
+    }
+    assert mismatch.json()["data"]["execution"]["error"]["code"] == "invalid_connector"
+    assert preview_read.status_code == 200
+    assert preview_write.status_code == 400

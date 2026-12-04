@@ -219,4 +219,7 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-AGENTS.md
+# Agent harness (see .agents/README.md): keep the shared hook rules despite lib/ above;
+# ignore local hook state.
+!.agents/lib/
+.agents/.state/
