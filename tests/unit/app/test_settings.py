@@ -37,6 +37,11 @@ _EXTERNAL_ENV_KEYS = (
     "LLM__MAX_CTX",
     "PROMPTS__ROOT",
     "AUTH__BACKEND_IDENTITY_TOKEN",
+    "AUTH__AI_IDENTITY_TOKEN",
+    "BACKEND__URL",
+    "BACKEND__TIMEOUT",
+    "BACKEND__MAX_RUNNING_POLLS",
+    "BACKEND__RUNNING_POLL_INTERVAL",
 )
 
 
@@ -73,6 +78,11 @@ def test_loads_defaults_from_default_yaml() -> None:
     assert settings.prompts.resolve_root() == Path(__file__).resolve().parents[3] / "prompts"
 
     assert settings.auth.backend_identity_token is None
+    assert settings.auth.ai_identity_token is None
+    assert settings.backend.url is None
+    assert settings.backend.timeout == 10.0
+    assert settings.backend.max_running_polls == 5
+    assert settings.backend.running_poll_interval == 0.5
 
 
 def test_dotenv_and_env_override_yaml_defaults(
@@ -192,6 +202,11 @@ def test_empty_env_preserves_yaml_defaults_and_whitespace_normalizes_to_none(
     assert settings.llm.provider == "groq"
     assert settings.llm.model is None
     assert settings.auth.backend_identity_token is None
+    assert settings.auth.ai_identity_token is None
+    assert settings.backend.url is None
+    assert settings.backend.timeout == 10.0
+    assert settings.backend.max_running_polls == 5
+    assert settings.backend.running_poll_interval == 0.5
 
 
 def test_prompts_resolve_root_supports_absolute_and_repo_relative_paths(
@@ -250,6 +265,11 @@ def test_legacy_flat_env_names_are_ignored(monkeypatch: pytest.MonkeyPatch) -> N
     assert settings.vector.api_key is None
     assert settings.llm.api_key is None
     assert settings.auth.backend_identity_token is None
+    assert settings.auth.ai_identity_token is None
+    assert settings.backend.url is None
+    assert settings.backend.timeout == 10.0
+    assert settings.backend.max_running_polls == 5
+    assert settings.backend.running_poll_interval == 0.5
 
 
 def test_ingestion_fetch_nested_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -276,3 +296,46 @@ def test_blank_required_string_fields_are_rejected(
 
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
+
+
+def test_backend_connector_config_from_env_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("BACKEND__TIMEOUT", "7.5")
+    monkeypatch.setenv("BACKEND__MAX_RUNNING_POLLS", "5")
+    monkeypatch.setenv("BACKEND__RUNNING_POLL_INTERVAL", "0.5")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", "dev_backend_token")
+
+    settings = Settings(_env_file=None)
+    cfg = settings.backend.to_backend_connector_config(
+        ai_identity_token=settings.auth.ai_identity_token
+    )
+
+    assert cfg.url == "http://mock-backend:8080"
+    assert cfg.ai_identity_token == "dev_ai_token"
+    assert cfg.timeout == 7.5
+    assert cfg.max_running_polls == 5
+    assert cfg.running_poll_interval == 0.5
+    assert settings.auth.backend_identity_token == "dev_backend_token"
+
+
+@pytest.mark.parametrize("token", [None, "", "   ", "placeholder", "your_token_here"])
+def test_backend_connector_config_rejects_missing_or_placeholder_ai_token(
+    token: str | None,
+) -> None:
+    settings = Settings(_env_file=None, backend={"url": "http://mock-backend:8080"})
+
+    with pytest.raises(ValueError, match="AUTH__AI_IDENTITY_TOKEN"):
+        settings.backend.to_backend_connector_config(ai_identity_token=token)
+
+
+def test_backend_connector_config_rejects_missing_url() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.backend.timeout == 10.0
+    assert settings.backend.max_running_polls == 5
+    assert settings.backend.running_poll_interval == 0.5
+    with pytest.raises(ValueError, match="BACKEND__URL"):
+        settings.backend.to_backend_connector_config(ai_identity_token="dev_ai_token")

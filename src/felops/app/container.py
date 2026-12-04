@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 
+from felops.adapters.connector import BackendConnector
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.ingestion.chunker import FixedSizeChunker
 from felops.adapters.ingestion.fetcher import HttpTextFetcher
@@ -14,6 +15,7 @@ from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
 from felops.app.settings import Settings
 from felops.orchestrator.graph import build_graph
+from felops.ports.connector import Connector
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.llm import LLMProvider
 from felops.ports.prompts import PromptStore
@@ -33,8 +35,21 @@ class Container:
     message_service: MessageService
     embedding: EmbeddingModel | None = None
     vector_store: VectorStore | None = None
+    connector: Connector | None = None
     ingestion: IngestionPipeline | None = None
     knowledge_sources: KnowledgeSourceService | None = None
+
+
+def _resolve_connector(
+    settings: Settings,
+    connector: Connector | None,
+) -> Connector | None:
+    if connector is not None or settings.backend.url is None:
+        return connector
+    config = settings.backend.to_backend_connector_config(
+        ai_identity_token=settings.auth.ai_identity_token,
+    )
+    return BackendConnector(config)
 
 
 def init_container(
@@ -43,6 +58,7 @@ def init_container(
     checkpointer: BaseCheckpointSaver | None = None,
     embedding: EmbeddingModel | None = None,
     vector_store: VectorStore | None = None,
+    connector: Connector | None = None,
     llm: LLMProvider | None = None,
     prompt_store: PromptStore | None = None,
     retriever: RetrievalStrategy | None = None,
@@ -82,6 +98,8 @@ def init_container(
     resolved_vector_store = vector_store
     if resolved_vector_store is None and resolved_settings.vector.url is not None:
         resolved_vector_store = QdrantVectorStore(resolved_settings.vector.to_qdrant_config())
+
+    resolved_connector = _resolve_connector(resolved_settings, connector)
 
     resolved_retriever = retriever
     if (
@@ -129,6 +147,7 @@ def init_container(
         message_service=MessageService(graph),
         embedding=resolved_embedding,
         vector_store=resolved_vector_store,
+        connector=resolved_connector,
         ingestion=ingestion,
         knowledge_sources=knowledge_sources,
     )
