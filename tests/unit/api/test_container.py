@@ -11,10 +11,17 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.state import CompiledStateGraph
 
 import felops.app.container as container_module
+from felops.adapters.connector import BackendConnector
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
-from felops.api.deps import get_embedding_model, get_graph, get_message_service, get_vector_store
+from felops.api.deps import (
+    get_connector,
+    get_embedding_model,
+    get_graph,
+    get_message_service,
+    get_vector_store,
+)
 from felops.api.main import app
 from felops.app.container import Container, init_container
 from felops.app.settings import IngestionFetchSettings, IngestionSettings, Settings
@@ -57,6 +64,11 @@ def _isolate_developer_dotenv(
         "LLM__MAX_CTX",
         "PROMPTS__ROOT",
         "AUTH__BACKEND_IDENTITY_TOKEN",
+        "AUTH__AI_IDENTITY_TOKEN",
+        "BACKEND__URL",
+        "BACKEND__TIMEOUT",
+        "BACKEND__MAX_RUNNING_POLLS",
+        "BACKEND__RUNNING_POLL_INTERVAL",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -416,3 +428,47 @@ def test_get_message_service_missing_service_raises():
     req = Request({"type": "http", "app": partial_app})
     with pytest.raises(RuntimeError, match="MessageService has not been initialized"):
         get_message_service(req)
+
+
+def test_init_container_wires_backend_connector_and_closes_on_shutdown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.delenv("EMBEDDING__URL", raising=False)
+    monkeypatch.delenv("VECTOR__URL", raising=False)
+    monkeypatch.delenv("LLM__API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    closed: list[str] = []
+    orig_close = BackendConnector.close
+
+    async def _conn_close(self: BackendConnector) -> None:
+        closed.append("connector")
+        await orig_close(self)
+
+    monkeypatch.setattr(BackendConnector, "close", _conn_close)
+
+    with TestClient(app):
+        req = Request({"type": "http", "app": app})
+        connector = get_connector(req)
+        assert isinstance(connector, BackendConnector)
+        assert app.state.connector is connector
+
+    assert closed == ["connector"]
+    assert app.state.connector is None
+
+
+def test_init_container_rejects_backend_url_without_ai_token(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    with pytest.raises(ValueError, match="AUTH__AI_IDENTITY_TOKEN"):
+        init_container(settings=_unconfigured_settings(monkeypatch))
+
+
+def test_get_connector_uninitialized_raises():
+    empty_app = FastAPI()
+    req = Request({"type": "http", "app": empty_app})
+    with pytest.raises(RuntimeError, match="Connector has not been initialized"):
+        get_connector(req)

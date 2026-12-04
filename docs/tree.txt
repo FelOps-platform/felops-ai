@@ -7,7 +7,7 @@ felops-ai/
 │
 ├── docker/                   # container image, Compose stack, and Docker-only env
 │   ├── Dockerfile            # P0·0.2 — API service image
-│   ├── docker-compose.yml    # P0·0.2 — api, postgres, qdrant, tei, mock-mcp, mock-backend
+│   ├── docker-compose.yml    # P0·0.2 — api, postgres, qdrant, tei, mock-backend
 │   └── .env.example          # Compose orchestration defaults (DB, TEI tags, profiles)
 │
 ├── config/                   # swap by config, not code (§5.2). Factory input.
@@ -21,8 +21,7 @@ felops-ai/
 ├── fixtures/                 # P0·0.10 — AR+EN docs, 20 Q&A, 6 action specs. Fixed seed data.
 │
 ├── mocks/                    # our stubs for the backend team's side. Never blocked.
-│   ├── mock_backend/         # P0·0.8 — token endpoint, webhook sink, config fixtures (§7.1)
-│   └── mock_mcp/             # P0·0.2 health stub · P1·1.10 — 6 actions · +billing P9 · +sales P10
+│   └── mock_backend/         # P0·0.8, #148 — catalog, tools/call, webhook sink, files, config fixtures (§7.1)
 │
 ├── scripts/                  # one-command demos and failure drills
 │   └── demo_p1.sh            # P1 — then seed/reset/kill P5
@@ -48,12 +47,13 @@ felops-ai/
     │   ├── prompts.py        # P0·0.4 — PromptStore
     │   ├── vector.py         # P0·0.5 — VectorStore
     │   ├── embedding.py      # P0·0.5 — EmbeddingModel
-    │   ├── connector.py      # P0·0.6 — Connector (idem_key iff side-effecting)
+    │   ├── connector.py      # P0·0.6, #148 — Connector (Backend REST call, idem_key required for all calls)
     │   └── memory.py         # P0·0.6 — MemoryStore
     │   # grows: retrieval, parsing P1 · repos P2 · guardrails P4 · rerank P8 · subagents P9 ·
     │   # service Protocols (tool_registry, policy, executor, planner, verifier, conversation) as each service lands
     │
     ├── adapters/             # vendor SDKs live here only. Swap = new subfolder + config line.
+    │   ├── connector/        # P1·1.10, #148 — BackendConnector (REST /internal/.../tools/call)
     │   ├── llm/              # P0·0.7 — litellm, fake (tests) · vllm P8
     │   └── prompts/          # P0·0.7 — file_store · postgres_store P4
     │   # grows: vector, embedding, connector, retrieval P1 · parsing P2 · chunking P3 ·
