@@ -190,8 +190,8 @@ class PromptSettings(BaseModel):
 class AuthSettings(BaseModel):
     """Service-to-service authentication configuration."""
 
-    backend_identity_token: OptionalStr = None
-    ai_identity_token: OptionalStr = None
+    backend_identity_token: OptionalStr = Field(default=None, repr=False)
+    ai_identity_token: OptionalStr = Field(default=None, repr=False)
 
 
 class BackendSettings(BaseModel):

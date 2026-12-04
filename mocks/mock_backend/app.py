@@ -368,6 +368,8 @@ class _MockBackendState:
         execution = self._build_execution(workspace_id, body, exec_id)
         if is_side_effecting:
             self._executions[key] = copy.deepcopy(execution)
+        else:
+            self._exec_ids.pop(key, None)
         return JSONResponse(status_code=200, content={"data": {"execution": execution}})
 
     def _record_tool_call(self, workspace_id: str, body: ToolCallBody) -> None:

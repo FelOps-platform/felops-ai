@@ -714,6 +714,7 @@ def test_tool_call_replays_side_effecting_key_while_reads_run_live() -> None:
     assert other_ws_write["data"]["execution"]["result"]["order_number"] == "#9999"
     assert read_1["data"]["execution"]["result"]["tracking_number"] == "TRK8812"
     assert read_2["data"]["execution"]["result"]["order_number"] == "#9999"
+    assert read_1["data"]["execution"]["id"] != read_2["data"]["execution"]["id"]
 
 
 def test_tool_call_handles_running_failures_connector_mismatch_and_preview_rules() -> None:

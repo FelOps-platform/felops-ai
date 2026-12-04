@@ -95,25 +95,21 @@ async def _open_connector(
 def _make_request(
     tool_id: str = "lookup_order",
     connector_id: str = "shopify",
-    *,
-    agent_id: str = "12",
-    conversation_id: str | None = "456",
-    call_id: str = "call_1",
-    arguments: dict[str, Any] | None = None,
-    idem_key: str = "idem-1",
-    preview: bool = False,
-    side_effect_class: SideEffectClass = SideEffectClass.READ_ONLY,
+    **overrides: Any,
 ) -> ToolCallRequest:
+    preview = bool(overrides.get("preview", False))
+    conversation_id = None if preview else overrides.get("conversation_id", "456")
+    arguments = overrides.get("arguments")
     return ToolCallRequest(
-        agent_id=agent_id,
-        conversation_id=None if preview else conversation_id,
-        call_id=call_id,
+        agent_id=overrides.get("agent_id", "12"),
+        conversation_id=conversation_id,
+        call_id=overrides.get("call_id", "call_1"),
         connector_id=connector_id,
         tool_id=tool_id,
         arguments=arguments if arguments is not None else {"order_number": "#1042"},
-        idem_key=idem_key,
+        idem_key=overrides.get("idem_key", "idem-1"),
         preview=preview,
-        side_effect_class=side_effect_class,
+        side_effect_class=overrides.get("side_effect_class", SideEffectClass.READ_ONLY),
     )
 
 

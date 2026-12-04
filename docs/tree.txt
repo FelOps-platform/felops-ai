@@ -40,7 +40,7 @@ felops-ai/
     │   ├── agent.py          # P0·0.3 — AgentRef, constant customer_support
     │   ├── state.py          # P0·0.3 — AgentState (§6.1)
     │   └── events.py         # P0·0.3 — event envelope (§7.2)
-    │   # grows: tools.py P1 (pure effective_tools) · policy P2 · jobs P3 · model_policy P9
+    │   # grows: policy P2 · jobs P3 · model_policy P9 (tools.py covers P1 + #148 ToolCallRequest)
     │
     ├── ports/                # Protocols only (§5.1). The swap points. Import-linter anchor.
     │   ├── llm.py            # P0·0.4 — LLMProvider

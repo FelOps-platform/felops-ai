@@ -93,22 +93,17 @@ _WS1 = WorkspaceContext(workspace_id="ws-1")
 _WS2 = WorkspaceContext(workspace_id="ws-2")
 
 
-def _request(
-    spec: ToolSpec,
-    *,
-    arguments: dict[str, Any] | None = None,
-    idem_key: str = "idem-1",
-    conversation_id: str | None = "456",
-    preview: bool = False,
-) -> ToolCallRequest:
+def _request(spec: ToolSpec, **overrides: Any) -> ToolCallRequest:
+    preview = bool(overrides.get("preview", False))
+    conversation_id = None if preview else overrides.get("conversation_id", "456")
     return ToolCallRequest(
         agent_id="12",
-        conversation_id=None if preview else conversation_id,
+        conversation_id=conversation_id,
         call_id="call_1",
         connector_id=spec.connector_id,
         tool_id=spec.tool_id,
-        arguments=arguments or {},
-        idem_key=idem_key,
+        arguments=overrides.get("arguments") or {},
+        idem_key=overrides.get("idem_key", "idem-1"),
         preview=preview,
         side_effect_class=spec.side_effect_class,
     )
