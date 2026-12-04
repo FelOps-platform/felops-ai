@@ -113,3 +113,43 @@ def test_verify_backend_identity_uses_container_settings_singleton(monkeypatch):
         == 200
     )
     assert client.get("/protected", headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+
+def test_verify_backend_identity_container_none_fails_closed_even_when_env_set(
+    monkeypatch,
+):
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", "env-token")
+    test_app = FastAPI()
+    test_app.state.container = SimpleNamespace(
+        settings=Settings(_env_file=None, auth={"backend_identity_token": None})
+    )
+
+    @test_app.get("/protected", dependencies=[Depends(verify_backend_identity)])
+    async def protected():
+        return {"ok": True}
+
+    resp = TestClient(test_app).get(
+        "/protected", headers={"Authorization": "Bearer env-token"}
+    )
+    assert resp.status_code == 500
+    assert "AUTH__BACKEND_IDENTITY_TOKEN" in resp.json()["detail"]
+
+
+def test_verify_backend_identity_falls_back_to_env_when_container_has_no_settings(
+    monkeypatch,
+):
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", "env-fallback-token")
+    test_app = FastAPI()
+    test_app.state.container = SimpleNamespace(settings=None)
+
+    @test_app.get("/protected", dependencies=[Depends(verify_backend_identity)])
+    async def protected():
+        return {"ok": True}
+
+    client = TestClient(test_app)
+    assert (
+        client.get(
+            "/protected", headers={"Authorization": "Bearer env-fallback-token"}
+        ).status_code
+        == 200
+    )

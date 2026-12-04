@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from felops.app.settings import Settings
 from felops.ports.llm import ProviderCaps
@@ -15,12 +16,25 @@ _EXTERNAL_ENV_KEYS = (
     "EMBEDDING__MODEL_ID",
     "EMBEDDING__DIM",
     "EMBEDDING__BATCH_SIZE",
+    "EMBEDDING__TIMEOUT",
+    "EMBEDDING__TRUNCATE",
     "VECTOR__URL",
     "VECTOR__API_KEY",
     "VECTOR__COLLECTION_NAME",
+    "VECTOR__TIMEOUT",
+    "INGESTION__FETCH__TIMEOUT_SECONDS",
+    "INGESTION__FETCH__MAX_BYTES",
+    "INGESTION__FETCH__REQUIRE_HTTPS",
+    "INGESTION__FETCH__ALLOWED_HOSTS",
+    "INGESTION__FETCH__ALLOW_PRIVATE_HOSTS",
+    "INGESTION__FETCH__ALLOWED_CONTENT_TYPES",
     "LLM__API_KEY",
     "LLM__PROVIDER",
     "LLM__MODEL",
+    "LLM__TIMEOUT",
+    "LLM__TOOLS",
+    "LLM__JSON_MODE",
+    "LLM__MAX_CTX",
     "PROMPTS__SOURCE",
     "PROMPTS__ROOT",
     "AUTH__BACKEND_IDENTITY_TOKEN",
@@ -222,3 +236,45 @@ def test_felops_config_path_override(
     assert settings.vector.collection_name == "custom_yaml_collection"
     assert settings.vector.timeout == 15
     assert settings.prompts.resolve_root() == Path(__file__).resolve().parents[3] / "prompts"
+
+
+def test_legacy_flat_env_names_are_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EMBEDDING_URL", "http://legacy-tei:80")
+    monkeypatch.setenv("QDRANT_URL", "http://legacy-qdrant:6333")
+    monkeypatch.setenv("QDRANT_API_KEY", "legacy-qdrant-key")
+    monkeypatch.setenv("API_KEY", "legacy-llm-key")
+    monkeypatch.setenv("BACKEND_IDENTITY_TOKEN", "legacy-token")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.embedding.url is None
+    assert settings.vector.url is None
+    assert settings.vector.api_key is None
+    assert settings.llm.api_key is None
+    assert settings.auth.backend_identity_token is None
+
+
+def test_ingestion_fetch_nested_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INGESTION__FETCH__REQUIRE_HTTPS", "false")
+    monkeypatch.setenv("INGESTION__FETCH__ALLOWED_HOSTS", '["mock-backend", "docs.example"]')
+
+    settings = Settings(_env_file=None)
+
+    assert settings.ingestion.fetch.require_https is False
+    assert settings.ingestion.fetch.allowed_hosts == ["mock-backend", "docs.example"]
+
+
+@pytest.mark.parametrize(
+    ("env_key", "env_val"),
+    [
+        ("EMBEDDING__MODEL_ID", "   "),
+        ("VECTOR__COLLECTION_NAME", "   "),
+    ],
+)
+def test_blank_required_string_fields_are_rejected(
+    monkeypatch: pytest.MonkeyPatch, env_key: str, env_val: str
+) -> None:
+    monkeypatch.setenv(env_key, env_val)
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)

@@ -75,7 +75,8 @@ felops-ai/
     │   # sub_agent_selector P10 (§6.6 seam)
     │
     ├── app/                  # composition root (Factory §5.3). ONLY place importing adapters.
-    │   └── container.py      # P0 — build from config, cache per config_version, inject into nodes
+    │   ├── container.py      # P0 — build from config, cache per config_version, inject into nodes
+    │   └── settings.py       # Pydantic settings merging config/default.yaml and __ env overrides
     │   # grows: run_manager P1 (§2.2) · event_bus P1 · use_cases P1 · webhooks P3 · startup P5
     │
     ├── api/                  # thin FastAPI transport (§7). No logic.

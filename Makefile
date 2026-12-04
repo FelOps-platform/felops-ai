@@ -1,4 +1,10 @@
 COMPOSE_FILE := docker/docker-compose.yml
+ifeq ($(origin COMPOSE_PROFILES), undefined)
+_ENV_COMPOSE_PROFILES := $(strip $(if $(wildcard docker/.env),$(shell sed -n 's/^[[:space:]]*COMPOSE_PROFILES[[:space:]]*=[[:space:]]*//p' docker/.env | tail -n 1 | sed 's/[[:space:]]*#.*//' | tr -d '"'\'' ')))
+ifneq ($(_ENV_COMPOSE_PROFILES),)
+COMPOSE_PROFILES := $(_ENV_COMPOSE_PROFILES)
+endif
+endif
 COMPOSE_PROFILES ?= cpu
 export COMPOSE_PROFILES
 

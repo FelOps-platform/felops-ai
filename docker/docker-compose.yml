@@ -1,3 +1,5 @@
+name: felops
+
 x-tei-common: &tei-common
   command:
     - "--model-id"
@@ -103,10 +105,8 @@ services:
       - BACKEND_URL=http://mock-backend:8080
       - AUTH__BACKEND_IDENTITY_TOKEN=${BACKEND_IDENTITY_TOKEN:-dev_backend_token}
       - AI_IDENTITY_TOKEN=${AI_IDENTITY_TOKEN:-dev_ai_token}
-      # Pass host-shell LLM overrides through only when explicitly exported.
-      - LLM__API_KEY
-      - LLM__PROVIDER
-      - LLM__MODEL
+      # LLM__API_KEY, LLM__PROVIDER, and LLM__MODEL come from ../.env (or
+      # host env when exported) without bare overrides that null out ../.env.
       # Development ingestion fetch access for the local mock backend.
       - INGESTION__FETCH__REQUIRE_HTTPS=false
       - 'INGESTION__FETCH__ALLOWED_HOSTS=["mock-backend"]'

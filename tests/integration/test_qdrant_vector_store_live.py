@@ -19,6 +19,7 @@ import pytest_asyncio
 from qdrant_client import AsyncQdrantClient
 
 from felops.adapters.vector import QdrantConfig, QdrantVectorStore
+from felops.app.settings import Settings
 from tests.unit.ports.test_vector_contract import (
     TestVectorStoreContract as _VectorStoreContract,
 )
@@ -34,16 +35,29 @@ class TestQdrantVectorStoreLive(_VectorStoreContract):
 
     @pytest_asyncio.fixture
     async def store(self) -> AsyncIterator[QdrantVectorStore]:
-        url = os.environ["VECTOR__URL"]
-        client = AsyncQdrantClient(url=url, timeout=10)
+        qdrant_cfg = Settings().vector.to_qdrant_config()
+        client = AsyncQdrantClient(
+            url=qdrant_cfg.url,
+            api_key=qdrant_cfg.api_key,
+            timeout=qdrant_cfg.timeout,
+        )
         try:
             await client.collection_exists("__felops_health__")
         except Exception as exc:  # pragma: no cover - depends on the environment
             await client.close()
-            pytest.skip(f"Qdrant is not reachable at {url}: {exc}")
+            pytest.skip(f"Qdrant is not reachable at {qdrant_cfg.url}: {exc}")
 
         collection = f"felops_test_{uuid.uuid4().hex}"
-        adapter = QdrantVectorStore(QdrantConfig(collection_name=collection), client=client)
+        adapter = QdrantVectorStore(
+            QdrantConfig(
+                collection_name=collection,
+                url=qdrant_cfg.url,
+                api_key=qdrant_cfg.api_key,
+                timeout=qdrant_cfg.timeout,
+                distance=qdrant_cfg.distance,
+            ),
+            client=client,
+        )
         try:
             yield adapter
         finally:

@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, Field, StringConstraints
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -75,13 +75,14 @@ def _is_placeholder(value: str | None) -> bool:
 
 
 OptionalStr = Annotated[str | None, BeforeValidator(_blank_to_none)]
+NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class EmbeddingSettings(BaseModel):
     """Embedding model defaults (YAML) and endpoint configuration (env)."""
 
     url: OptionalStr = None
-    model_id: str = Field(min_length=1)
+    model_id: NonBlankStr
     dim: int = Field(gt=0)
     batch_size: int = Field(gt=0)
     timeout: float = Field(gt=0)
@@ -108,7 +109,7 @@ class VectorSettings(BaseModel):
 
     url: OptionalStr = None
     api_key: OptionalStr = None
-    collection_name: str = Field(min_length=1)
+    collection_name: NonBlankStr
     timeout: int = Field(gt=0)
 
     def to_qdrant_config(self) -> QdrantConfig:

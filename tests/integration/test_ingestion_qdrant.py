@@ -236,15 +236,28 @@ class TestIngestionQdrantLive:
     async def pipeline_and_source(
         self,
     ) -> AsyncIterator[tuple[IngestionPipeline, QdrantVectorStore, IngestionSource]]:
-        url = os.environ["VECTOR__URL"]
-        client = AsyncQdrantClient(url=url, timeout=10)
+        qdrant_cfg = Settings().vector.to_qdrant_config()
+        client = AsyncQdrantClient(
+            url=qdrant_cfg.url,
+            api_key=qdrant_cfg.api_key,
+            timeout=qdrant_cfg.timeout,
+        )
         try:
             await client.collection_exists("__felops_health__")
         except Exception as exc:  # pragma: no cover - depends on external service
             await client.close()
-            pytest.skip(f"Qdrant is not reachable at {url}: {exc}")
+            pytest.skip(f"Qdrant is not reachable at {qdrant_cfg.url}: {exc}")
         collection = f"felops_test_{uuid.uuid4().hex}"
-        store = QdrantVectorStore(QdrantConfig(collection_name=collection), client=client)
+        store = QdrantVectorStore(
+            QdrantConfig(
+                collection_name=collection,
+                url=qdrant_cfg.url,
+                api_key=qdrant_cfg.api_key,
+                timeout=qdrant_cfg.timeout,
+                distance=qdrant_cfg.distance,
+            ),
+            client=client,
+        )
         try:
             yield _pipeline(store), store, _source("en", source_id=f"live-{uuid.uuid4().hex}")
         finally:
