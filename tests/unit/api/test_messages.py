@@ -35,7 +35,7 @@ def _valid_payload(**overrides) -> dict:
 
 @pytest.fixture
 def client(monkeypatch):
-    monkeypatch.setenv("BACKEND_IDENTITY_TOKEN", "test-backend-token")
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", "test-backend-token")
     with TestClient(app) as c:
         yield c
 

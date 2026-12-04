@@ -228,23 +228,36 @@ async def test_ingestion_delete_is_scoped_to_workspace_agent_and_source() -> Non
 
 
 @pytest.mark.skipif(
-    not os.getenv("QDRANT_URL"),
-    reason="QDRANT_URL is not set; start Qdrant with `docker compose up -d qdrant`",
+    not os.getenv("VECTOR__URL"),
+    reason="VECTOR__URL is not set; start Qdrant with `make up`",
 )
 class TestIngestionQdrantLive:
     @pytest_asyncio.fixture
     async def pipeline_and_source(
         self,
     ) -> AsyncIterator[tuple[IngestionPipeline, QdrantVectorStore, IngestionSource]]:
-        url = os.environ["QDRANT_URL"]
-        client = AsyncQdrantClient(url=url, timeout=10)
+        qdrant_cfg = Settings().vector.to_qdrant_config()
+        client = AsyncQdrantClient(
+            url=qdrant_cfg.url,
+            api_key=qdrant_cfg.api_key,
+            timeout=qdrant_cfg.timeout,
+        )
         try:
             await client.collection_exists("__felops_health__")
         except Exception as exc:  # pragma: no cover - depends on external service
             await client.close()
-            pytest.skip(f"Qdrant is not reachable at {url}: {exc}")
+            pytest.skip(f"Qdrant is not reachable at {qdrant_cfg.url}: {exc}")
         collection = f"felops_test_{uuid.uuid4().hex}"
-        store = QdrantVectorStore(QdrantConfig(collection_name=collection), client=client)
+        store = QdrantVectorStore(
+            QdrantConfig(
+                collection_name=collection,
+                url=qdrant_cfg.url,
+                api_key=qdrant_cfg.api_key,
+                timeout=qdrant_cfg.timeout,
+                distance=qdrant_cfg.distance,
+            ),
+            client=client,
+        )
         try:
             yield _pipeline(store), store, _source("en", source_id=f"live-{uuid.uuid4().hex}")
         finally:
@@ -270,24 +283,24 @@ class TestIngestionQdrantLive:
 
 
 @pytest.mark.skipif(
-    not (os.getenv("EMBEDDING_URL") and os.getenv("QDRANT_URL")),
-    reason="EMBEDDING_URL and QDRANT_URL are required for live ingestion",
+    not (os.getenv("EMBEDDING__URL") and os.getenv("VECTOR__URL")),
+    reason="EMBEDDING__URL and VECTOR__URL are required for live ingestion",
 )
 class TestIngestionFullLive:
     @pytest.mark.asyncio
     async def test_real_tei_and_qdrant_ingest_bilingual_fixtures(self) -> None:
         settings = Settings()
         collection = f"felops_test_{uuid.uuid4().hex}"
-        client = AsyncQdrantClient(url=os.environ["QDRANT_URL"], timeout=10)
-        embedding = TeiEmbeddingModel(settings.to_tei_config())
+        client = AsyncQdrantClient(url=os.environ["VECTOR__URL"], timeout=10)
+        embedding = TeiEmbeddingModel(settings.embedding.to_tei_config())
         store: QdrantVectorStore | None = None
         try:
             try:
                 await client.collection_exists("__felops_health__")
             except Exception as exc:  # pragma: no cover - depends on external service
-                pytest.skip(f"Qdrant is not reachable at {os.environ['QDRANT_URL']}: {exc}")
+                pytest.skip(f"Qdrant is not reachable at {os.environ['VECTOR__URL']}: {exc}")
 
-            qdrant_config = settings.to_qdrant_config()
+            qdrant_config = settings.vector.to_qdrant_config()
             store = QdrantVectorStore(
                 QdrantConfig(
                     collection_name=collection,

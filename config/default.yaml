@@ -11,6 +11,7 @@ vector:
 
 llm:
   provider: groq
+  model: openai/gpt-oss-20b
   timeout: 30.0
   tools: true
   json_mode: true

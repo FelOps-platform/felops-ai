@@ -1,11 +1,11 @@
 """Real round-trips through `LiteLLMProvider`.
 
-Skipped unless API_KEY is set (shell or repo-root `.env`).
+Skipped unless LLM__API_KEY is set (shell or repo-root `.env`).
 
     pytest tests/unit/adapters/test_litellm_live.py -v
 
 Optional overrides:
-    LLM_PROVIDER                  LiteLLM provider prefix (default: groq; e.g. openrouter)
+    LLM__PROVIDER                 LiteLLM provider prefix (default: groq; e.g. openrouter)
     FELOPS_LIVE_LLM_MODEL         model to use (default: openai/gpt-oss-20b,
                                   which supports tools and JSON mode on Groq)
     FELOPS_LIVE_LLM_OVERRIDE_MODEL
@@ -103,16 +103,16 @@ def _load_env_file(path: Path) -> None:
 
 _load_env_file(_ENV_FILE)
 
-_API_KEY = os.getenv("API_KEY", "").strip()
+_API_KEY = os.getenv("LLM__API_KEY", "").strip()
 pytestmark = [
     pytest.mark.live,
     pytest.mark.skipif(
         not _API_KEY or _API_KEY == "your_api_key_here",
-        reason="API_KEY not set",
+        reason="LLM__API_KEY not set",
     ),
 ]
 
-PROVIDER = os.getenv("LLM_PROVIDER", "groq").strip() or "groq"
+PROVIDER = os.getenv("LLM__PROVIDER", "groq").strip() or "groq"
 MODEL = os.getenv("FELOPS_LIVE_LLM_MODEL", "openai/gpt-oss-20b")
 OVERRIDE_MODEL = os.getenv(
     "FELOPS_LIVE_LLM_OVERRIDE_MODEL",
@@ -137,9 +137,9 @@ T = TypeVar("T")
 
 def _provider(**kw: Any) -> LiteLLMProvider:
     # LiteLLM reads provider-specific env vars (e.g. GROQ_API_KEY,
-    # OPENROUTER_API_KEY), not API_KEY, so pass the key explicitly.
+    # OPENROUTER_API_KEY), not LLM__API_KEY, so pass the key explicitly.
     # A caller-supplied api_key (the bad-key tests) still wins.
-    kw.setdefault("api_key", os.getenv("API_KEY"))
+    kw.setdefault("api_key", os.getenv("LLM__API_KEY"))
     return LiteLLMProvider(provider=PROVIDER, capabilities=CAPS, default_model=MODEL, **kw)
 
 

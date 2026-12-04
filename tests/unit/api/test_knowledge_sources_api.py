@@ -23,7 +23,7 @@ HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 
 @pytest.fixture(autouse=True)
 def backend_token(monkeypatch):
-    monkeypatch.setenv("BACKEND_IDENTITY_TOKEN", TOKEN)
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", TOKEN)
 
 
 def make_client(pipeline=None) -> TestClient:
@@ -158,21 +158,21 @@ def test_ingestion_not_configured_is_503_after_authentication():
 
 
 def test_container_builds_service_when_ingestion_is_configured(monkeypatch):
-    monkeypatch.setenv("EMBEDDING_URL", "http://tei:80")
-    monkeypatch.setenv("QDRANT_URL", "http://qdrant:6333")
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
     container = init_container(settings=Settings(_env_file=None))
     assert isinstance(container.knowledge_sources, KnowledgeSourceService)
 
 
 def test_container_has_no_service_without_ingestion(monkeypatch):
-    monkeypatch.delenv("EMBEDDING_URL", raising=False)
-    monkeypatch.delenv("QDRANT_URL", raising=False)
+    monkeypatch.delenv("EMBEDDING__URL", raising=False)
+    monkeypatch.delenv("VECTOR__URL", raising=False)
     assert init_container(settings=Settings(_env_file=None)).knowledge_sources is None
 
 
 def test_real_app_registers_routes_and_closes_the_service_first(monkeypatch):
-    monkeypatch.setenv("EMBEDDING_URL", "http://tei:80")
-    monkeypatch.setenv("QDRANT_URL", "http://qdrant:6333")
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
     closed: list[str] = []
     record_close(monkeypatch, KnowledgeSourceService, "knowledge_sources", closed)
     record_close(monkeypatch, TeiEmbeddingModel, "embedding", closed)
