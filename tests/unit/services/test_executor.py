@@ -15,7 +15,14 @@ import pytest
 
 from felops.domain.events import EventType
 from felops.domain.state import ToolCall
-from felops.domain.tools import CatalogSnapshot, SideEffectClass, ToolError, ToolResult
+from felops.domain.tools import (
+    CatalogSnapshot,
+    ExecutionScope,
+    SideEffectClass,
+    ToolCallRequest,
+    ToolError,
+    ToolResult,
+)
 from felops.domain.workspace import WorkspaceContext
 from felops.services.executor import Executor, ExecutorOptions, RetryPolicy, _render
 from felops.services.tool_registry import ToolRegistry, load_subagent_specs
@@ -33,18 +40,19 @@ class ScriptedConnector:
         self._results = results
         self.calls: list[dict[str, Any]] = []
 
-    async def list_tools(self, ctx: WorkspaceContext) -> list[Any]:
-        return []
-
     async def call(
         self,
-        tool: str,
-        args: dict[str, Any],
+        request: ToolCallRequest,
         ctx: WorkspaceContext,
-        idem_key: str,
     ) -> ToolResult:
         self.calls.append(
-            {"tool": tool, "args": args, "ctx": ctx, "idem_key": idem_key}
+            {
+                "request": request,
+                "tool": request.tool_id,
+                "args": request.arguments,
+                "ctx": ctx,
+                "idem_key": request.idem_key,
+            }
         )
         index = min(len(self.calls) - 1, len(self._results) - 1)
         return self._results[index]
@@ -132,14 +140,13 @@ async def test_lookup_runs_through_the_connector() -> None:
     assert outcome.result.data["tracking_number"] == "TRK8812"
     assert outcome.side_effect_class is SideEffectClass.READ_ONLY
     assert outcome.attempts == 1
-    assert connector.calls == [
-        {
-            "tool": "lookup_order",
-            "args": {"order_number": "#1042"},
-            "ctx": _CTX,
-            "idem_key": "idem-1",
-        }
-    ]
+    assert len(connector.calls) == 1
+    recorded = connector.calls[0]
+    assert recorded["tool"] == "lookup_order"
+    assert recorded["args"] == {"order_number": "#1042"}
+    assert recorded["ctx"] == _CTX
+    assert recorded["idem_key"] == "idem-1"
+    assert recorded["request"].connector_id == "shopify"
     assert call.outcome == outcome.result.model_dump(mode="json")
 
 
@@ -345,7 +352,9 @@ async def test_retry_policy_is_selected_by_side_effect_class() -> None:
 async def test_blank_idem_key_fails_closed() -> None:
     events: list[tuple[EventType, dict[str, Any]]] = []
     connector = ScriptedConnector([_success({})])
-    call = ToolCall(tool_id="lookup_order", idem_key="  ")
+    call = ToolCall.model_construct(
+        call_id="call-blank-idem", tool_id="lookup_order", arguments={}, idem_key="  "
+    )
 
     outcome = await _executor(
         connector, options=_options(emit=lambda kind, data: events.append((kind, data)))
@@ -382,7 +391,9 @@ async def test_unknown_tool_fails_closed() -> None:
 @pytest.mark.asyncio
 async def test_empty_tool_id_fails_closed_without_a_schema_error() -> None:
     connector = ScriptedConnector([_success({})])
-    call = ToolCall(tool_id="", idem_key="idem-1")
+    call = ToolCall.model_construct(
+        call_id="call-empty-tool", tool_id="", arguments={}, idem_key="idem-1"
+    )
 
     outcome = await _executor(connector).execute(call, _CTX)
 
@@ -470,3 +481,85 @@ def test_render_only_substitutes_flat_placeholders(
     template: str | None, values: dict[str, Any], expected: str
 ) -> None:
     assert _render(template, values) == expected
+
+
+# ---------------------------------------------------------------------------
+# Request binding, preview mode, and scope metadata (#148)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_builds_request_from_catalog_connector_id_and_scope() -> None:
+    events: list[tuple[EventType, dict[str, Any]]] = []
+    connector = ScriptedConnector([_success({"order_number": "#1042", "status": "shipped"})])
+    call = ToolCall(
+        call_id="call-42",
+        tool_id="lookup_order",
+        connector_id="hallucinated-connector",
+        arguments={"order_number": "#1042"},
+        idem_key="idem-42",
+    )
+    scope = ExecutionScope(
+        agent_id="agent-7",
+        conversation_id="conv-9",
+        initiated_by="approver-3",
+    )
+
+    await _executor(
+        connector, options=_options(emit=lambda kind, data: events.append((kind, data)))
+    ).execute(call, _CTX, scope=scope)
+
+    request = connector.calls[0]["request"]
+    assert request.connector_id == "shopify"
+    assert request.agent_id == "agent-7"
+    assert request.conversation_id == "conv-9"
+    assert request.call_id == "call-42"
+    assert request.idem_key == "idem-42"
+    assert events[-1][1]["initiated_by"] == "approver-3"
+
+
+@pytest.mark.asyncio
+async def test_preview_read_calls_connector_without_conversation_id() -> None:
+    connector = ScriptedConnector([_success({"order_number": "#1042", "status": "shipped"})])
+    call = _call("lookup_order", order_number="#1042")
+    scope = ExecutionScope(agent_id="agent-7", conversation_id=None, preview=True)
+
+    outcome = await _executor(connector).execute(call, _CTX, scope=scope)
+
+    assert outcome.result.status == "succeeded"
+    assert outcome.attempts == 1
+    request = connector.calls[0]["request"]
+    assert request.preview is True
+    assert request.conversation_id is None
+
+
+@pytest.mark.asyncio
+async def test_preview_write_mocks_result_without_calling_connector() -> None:
+    events: list[tuple[EventType, dict[str, Any]]] = []
+    connector = ScriptedConnector([_failure(retryable=False)])
+    call = _call(
+        "refund_order",
+        order_number="#1042",
+        amount=120.0,
+        reason="damaged_on_arrival",
+    )
+    scope = ExecutionScope(agent_id="agent-7", conversation_id=None, preview=True)
+
+    outcome = await _executor(
+        connector, options=_options(emit=lambda kind, data: events.append((kind, data)))
+    ).execute(call, _CTX, scope=scope)
+
+    assert connector.calls == []
+    assert outcome.attempts == 0
+    assert outcome.side_effect_class is SideEffectClass.SIDE_EFFECTING
+    assert outcome.result.status == "succeeded"
+    assert outcome.result.data is not None
+    assert outcome.result.data["mocked"] is True
+    assert call.outcome == outcome.result.model_dump(mode="json")
+    assert [kind for kind, _ in events] == [
+        EventType.TOOL_STARTED,
+        EventType.TOOL_COMPLETED,
+    ]
+    assert events[-1][1]["result_summary"].startswith(
+        "[Preview] Refund AED 120.0 on order #1042"
+    )
