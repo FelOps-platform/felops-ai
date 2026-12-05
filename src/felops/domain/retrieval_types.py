@@ -11,7 +11,7 @@ VectorItem      A document chunk prepared for upsert into a vector store.
 HybridQuery     A query carrying both dense and optional sparse vectors.
 Filter          Metadata filter applied during vector search.
 Hit             A single search result returned from the vector store.
-Query           A retrieval request scoped to one agent's knowledge.
+Query           A retrieval request over one workspace's knowledge.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ class VectorItem(BaseModel, frozen=True):
 
     Carries the embedding and arbitrary metadata (source_id, headings,
     language, …).  The original text lives inside *payload* as ``payload["text"]``.
-    ``payload`` is untyped, so that key is not validated here.  
+    ``payload`` is untyped, so that key is not validated here.
     The ``id`` must be deterministic so that re-ingesting the same content is idempotent.
     """
 
@@ -102,30 +102,29 @@ class Hit(BaseModel, frozen=True):
 
 
 class Query(BaseModel, frozen=True):
-    """A retrieval request scoped to one agent's knowledge.
+    """A retrieval request over one workspace's knowledge.
 
-    ``text``     The user question to embed and search for.
-    ``agent_id`` The agent whose knowledge is searched.  A source belongs to
-                 exactly one agent, so this is the retrieval boundary (§3.2).
-    ``source_id``Optional.  ``None`` searches every source of the agent, which
-                 is the normal chat path.  Set it to restrict retrieval to one
-                 source (for example a preview of a single document).
-    ``k``        Maximum number of chunks to return (dense top-k).
-    ``filter``   Optional payload metadata filter (for example language).
-                 Workspace scoping comes from ``WorkspaceContext`` and agent
-                 scoping from ``agent_id``, never from this filter.
+    ``text``      The user question to embed and search for.
+    ``source_id`` Optional.  ``None`` searches every source of the workspace,
+                  which is the normal chat path.  Set it to restrict retrieval
+                  to one source (for example a preview of a single document).
+    ``k``         Maximum number of chunks to return (dense top-k).
+    ``filter``    Optional payload metadata filter (for example language).
+                  Workspace scoping comes from ``WorkspaceContext``, never from
+                  this filter.
 
     The workspace is not part of ``Query``: ``RetrievalStrategy.retrieve``
-    receives it as a ``WorkspaceContext`` (§5.1).
+    receives it as a ``WorkspaceContext`` (§5.1).  Limiting retrieval to the
+    sources an agent selected (``agent_config.knowledge_source_ids``, contract
+    §3.2) is a follow-up; until it lands, retrieval covers the whole workspace.
     """
 
     text: str = Field(min_length=1)
-    agent_id: str = Field(min_length=1)
     source_id: str | None = Field(default=None, min_length=1)
     k: int = Field(default=8, gt=0)
     filter: Filter = Field(default_factory=Filter)
 
-    @field_validator("text", "agent_id")
+    @field_validator("text")
     @classmethod
     def _reject_blank(cls, value: str) -> str:
         if not value.strip():

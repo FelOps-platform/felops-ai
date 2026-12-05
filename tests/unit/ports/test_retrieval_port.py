@@ -29,7 +29,7 @@ def _chunk(
 
 
 def _query(**values: object) -> Query:
-    return Query(**{"text": "q", "agent_id": "ag-1", **values})
+    return Query(**{"text": "q", **values})
 
 
 def _ctx(workspace_id: str = "ws-1") -> WorkspaceContext:
@@ -38,9 +38,8 @@ def _ctx(workspace_id: str = "ws-1") -> WorkspaceContext:
 
 class TestQuery:
     def test_defaults(self) -> None:
-        query = Query(text="shipping policy", agent_id="agent-1")
+        query = Query(text="shipping policy")
         assert query.text == "shipping policy"
-        assert query.agent_id == "agent-1"
         assert query.source_id is None
         assert query.k == 8
         assert query.filter == Filter()
@@ -49,7 +48,6 @@ class TestQuery:
         query_filter = Filter(must=[{"key": "language", "match": {"value": "en"}}])
         query = Query(
             text="shipping",
-            agent_id="agent-1",
             source_id="source-1",
             k=3,
             filter=query_filter,
@@ -61,26 +59,17 @@ class TestQuery:
     @pytest.mark.parametrize("text", ["", "   ", "\t\n", "\u00a0"])
     def test_blank_text_rejected(self, text: str) -> None:
         with pytest.raises(ValidationError):
-            Query(text=text, agent_id="agent-1")
-
-    @pytest.mark.parametrize("agent_id", ["", "   ", "\t\n", "\u00a0"])
-    def test_blank_agent_id_rejected(self, agent_id: str) -> None:
-        with pytest.raises(ValidationError):
-            Query(text="q", agent_id=agent_id)
-
-    def test_required_agent_id(self) -> None:
-        with pytest.raises(ValidationError):
-            Query(text="q")  # type: ignore[call-arg]
+            Query(text=text)
 
     @pytest.mark.parametrize("source_id", ["", "   ", "\t\n", "\u00a0"])
     def test_blank_source_id_rejected(self, source_id: str) -> None:
         with pytest.raises(ValidationError):
-            Query(text="q", agent_id="agent-1", source_id=source_id)
+            Query(text="q", source_id=source_id)
 
     @pytest.mark.parametrize("k", [0, -1, -100])
     def test_non_positive_k_rejected(self, k: int) -> None:
         with pytest.raises(ValidationError):
-            Query(text="q", agent_id="agent-1", k=k)
+            Query(text="q", k=k)
 
     def test_frozen(self) -> None:
         query = _query()
@@ -88,7 +77,7 @@ class TestQuery:
             query.k = 9  # type: ignore[misc]
 
     def test_text_is_not_mutated(self) -> None:
-        query = Query(text="  padded question  ", agent_id="agent-1")
+        query = Query(text="  padded question  ")
         assert query.text == "  padded question  "
 
 
@@ -174,46 +163,34 @@ class TestFakeRetriever:
         assert [chunk.chunk_id for chunk in chunks] == ["first", "second", "third"]
 
     @pytest.mark.asyncio
-    async def test_scoped_chunks_are_isolated_by_workspace_and_agent(self) -> None:
+    async def test_scoped_chunks_are_isolated_by_workspace(self) -> None:
         retriever = FakeRetriever()
-        retriever.seed([_chunk("ws1-agent1")], workspace_id="ws-1", agent_id="ag-1")
-        retriever.seed([_chunk("ws1-agent2")], workspace_id="ws-1", agent_id="ag-2")
-        retriever.seed([_chunk("ws2-agent1")], workspace_id="ws-2", agent_id="ag-1")
+        retriever.seed([_chunk("ws1")], workspace_id="ws-1")
+        retriever.seed([_chunk("ws2")], workspace_id="ws-2")
 
         assert [chunk.chunk_id for chunk in await retriever.retrieve(_query(), _ctx("ws-1"))] == [
-            "ws1-agent1"
+            "ws1"
         ]
-        assert [
-            chunk.chunk_id
-            for chunk in await retriever.retrieve(_query(agent_id="ag-2"), _ctx("ws-1"))
-        ] == ["ws1-agent2"]
         assert [chunk.chunk_id for chunk in await retriever.retrieve(_query(), _ctx("ws-2"))] == [
-            "ws2-agent1"
+            "ws2"
         ]
-        assert await retriever.retrieve(_query(agent_id="ag-2"), _ctx("ws-2")) == []
+        assert await retriever.retrieve(_query(), _ctx("ws-3")) == []
 
     @pytest.mark.asyncio
     async def test_scoped_bucket_shadows_default_with_default_fallback_elsewhere(self) -> None:
         retriever = FakeRetriever([_chunk("default")])
-        retriever.add(_chunk("scoped"), workspace_id="ws-1", agent_id="ag-1")
+        retriever.add(_chunk("scoped"), workspace_id="ws-1")
 
         assert [chunk.chunk_id for chunk in await retriever.retrieve(_query(), _ctx())] == [
             "scoped"
         ]
         assert [
-            chunk.chunk_id
-            for chunk in await retriever.retrieve(_query(), _ctx("ws-other"))
+            chunk.chunk_id for chunk in await retriever.retrieve(_query(), _ctx("ws-other"))
         ] == ["default"]
-
-    def test_seed_requires_both_scope_ids(self) -> None:
-        with pytest.raises(ValueError):
-            FakeRetriever().seed([_chunk("c")], workspace_id="ws-1")
 
     @pytest.mark.asyncio
     async def test_source_id_narrows_results(self) -> None:
-        retriever = FakeRetriever(
-            [_chunk("a", source_id="src-a"), _chunk("b", source_id="src-b")]
-        )
+        retriever = FakeRetriever([_chunk("a", source_id="src-a"), _chunk("b", source_id="src-b")])
         chunks = await retriever.retrieve(_query(source_id="src-b"), _ctx())
         assert [chunk.chunk_id for chunk in chunks] == ["b"]
 
@@ -245,12 +222,10 @@ class TestFakeRetriever:
         retriever.seed(
             [_chunk("ws1", metadata={"workspace_id": "ws-1"})],
             workspace_id="ws-1",
-            agent_id="ag-1",
         )
         retriever.seed(
             [_chunk("ws2", metadata={"workspace_id": "ws-2"})],
             workspace_id="ws-2",
-            agent_id="ag-1",
         )
 
         chunks = await retriever.retrieve(
@@ -262,7 +237,7 @@ class TestFakeRetriever:
     @pytest.mark.asyncio
     async def test_records_query_and_workspace_context(self) -> None:
         retriever = FakeRetriever([_chunk("c-1")])
-        query = Query(text="shipping", agent_id="ag-1", k=2)
+        query = Query(text="shipping", k=2)
         ctx = _ctx()
         await retriever.retrieve(query, ctx)
 

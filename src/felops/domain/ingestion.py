@@ -35,7 +35,6 @@ class IngestionSource(BaseModel, frozen=True):
     """A source submitted for ingestion."""
 
     workspace_id: str = Field(min_length=1)
-    agent_id: str = Field(min_length=1)
     source_id: str = Field(min_length=1)
     type: SourceType
     name: str = Field(min_length=1)
@@ -43,7 +42,7 @@ class IngestionSource(BaseModel, frozen=True):
 
     @model_validator(mode="after")
     def validate_nonblank_strings(self) -> IngestionSource:
-        for field_name in ("workspace_id", "agent_id", "source_id", "name"):
+        for field_name in ("workspace_id", "source_id", "name"):
             if not getattr(self, field_name).strip():
                 raise ValueError(f"{field_name} must not be blank")
         if self.type != SourceType.TEXT and not self.ref.strip():
@@ -109,7 +108,6 @@ class IngestionResult(BaseModel, frozen=True):
     """Outcome of ingesting one source."""
 
     source_id: str = Field(min_length=1)
-    agent_id: str = Field(min_length=1)
     status: IngestionStatus
     chunks: int = Field(default=0, ge=0)
     content_hash: str | None = None
@@ -118,8 +116,8 @@ class IngestionResult(BaseModel, frozen=True):
 
     @model_validator(mode="after")
     def validate_invariants(self) -> IngestionResult:
-        if not self.source_id.strip() or not self.agent_id.strip():
-            raise ValueError("source_id and agent_id must not be blank")
+        if not self.source_id.strip():
+            raise ValueError("source_id must not be blank")
         if self.status is not IngestionStatus.FAILED and self.retryable:
             raise ValueError("only failed results may be retryable")
         if self.status is IngestionStatus.READY:

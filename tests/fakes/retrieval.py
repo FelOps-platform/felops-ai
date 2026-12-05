@@ -86,28 +86,28 @@ class FakeVectorStore(VectorStore):
     """Namespace-scoped in-memory vector store with cosine search."""
 
     def __init__(self, forced_exception: Exception | None = None) -> None:
-        self._data: dict[tuple[str, str, str | None], dict[str, VectorItem]] = {}
+        self._data: dict[tuple[str, str | None], dict[str, VectorItem]] = {}
         self.forced_exception = forced_exception
         self.upsert_calls = 0
         self.search_calls = 0
         self.delete_calls = 0
 
     @staticmethod
-    def _ns_key(ns: NameSpace) -> tuple[str, str, str | None]:
-        return ns.workspace_id, ns.agent_id, ns.source_id
+    def _ns_key(ns: NameSpace) -> tuple[str, str | None]:
+        return ns.workspace_id, ns.source_id
 
     def _read_buckets(self, ns: NameSpace) -> list[dict[str, VectorItem]]:
         """Return the buckets a read covers.
 
-        ``source_id=None`` means every source of that workspace and agent, so
-        an agent-wide search spans all of the agent's source buckets (§3.2).
+        ``source_id=None`` means every source of that workspace, so a
+        workspace-wide search spans all of the workspace's source buckets (§3.2).
         """
         if ns.source_id is not None:
             return [self._data.get(self._ns_key(ns), {})]
         return [
             bucket
-            for (workspace_id, agent_id, _), bucket in self._data.items()
-            if workspace_id == ns.workspace_id and agent_id == ns.agent_id
+            for (workspace_id, _), bucket in self._data.items()
+            if workspace_id == ns.workspace_id
         ]
 
     def _raise_if_forced(self) -> None:
@@ -151,9 +151,7 @@ class FakeVectorStore(VectorStore):
         if not bucket:
             return 0
         kept = {
-            item_id: item
-            for item_id, item in bucket.items()
-            if not _matches(item.payload, flt)
+            item_id: item for item_id, item in bucket.items() if not _matches(item.payload, flt)
         }
         deleted = len(bucket) - len(kept)
         if kept:

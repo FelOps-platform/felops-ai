@@ -21,7 +21,6 @@ from tests.unit.services.retrieval.helpers import (
 )
 
 WORKSPACE_ID = "ws-1"
-AGENT_ID = "support"
 DOC_IDS = [
     "shipping-delivery",
     "returns-refunds",
@@ -41,7 +40,6 @@ async def test_recall_at_5_on_the_qa_seed() -> None:
         embedding,
         DOC_IDS,
         workspace_id=WORKSPACE_ID,
-        agent_id=AGENT_ID,
     )
     retriever = DenseRetriever(embedding, store)
     rows = load_qa(QA_IDS)
@@ -49,7 +47,7 @@ async def test_recall_at_5_on_the_qa_seed() -> None:
     recalled = 0
     for row in rows:
         chunks = await retriever.retrieve(
-            Query(text=row["question"]["en"], agent_id=AGENT_ID, k=5),
+            Query(text=row["question"]["en"], k=5),
             WorkspaceContext(workspace_id=WORKSPACE_ID),
         )
         if row["doc_id"] in {chunk.source_id for chunk in chunks}:

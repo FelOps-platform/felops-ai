@@ -73,12 +73,10 @@ def test_preserves_arabic_and_mixed_text_losslessly() -> None:
 
 def source(
     workspace_id: str = "workspace",
-    agent_id: str = "agent",
     source_id: str = "source",
 ) -> IngestionSource:
     return IngestionSource(
         workspace_id=workspace_id,
-        agent_id=agent_id,
         source_id=source_id,
         type=SourceType.TEXT,
         name="test",
@@ -110,9 +108,12 @@ def test_chunk_boundaries(
 
 @pytest.mark.parametrize("text", ["", "   ", " \t\n "])
 def test_chunker_omits_empty_or_whitespace_input(text: str) -> None:
-    assert FixedSizeChunker(ChunkingConfig(chunk_size=4, chunk_overlap=0)).chunk(
-        text, source=source(), content_hash="hash"
-    ) == []
+    assert (
+        FixedSizeChunker(ChunkingConfig(chunk_size=4, chunk_overlap=0)).chunk(
+            text, source=source(), content_hash="hash"
+        )
+        == []
+    )
 
 
 def test_chunker_skips_whitespace_only_intermediate_and_trailing_slices() -> None:
@@ -133,7 +134,6 @@ def test_chunk_ids_are_deterministic_and_isolated_by_source_scope() -> None:
     assert [chunk.id for chunk in base] == [chunk.id for chunk in again]
     for other in (
         source(workspace_id="other-workspace"),
-        source(agent_id="other-agent"),
         source(source_id="other-source"),
     ):
         other_chunks = chunker.chunk("abcdefgh", source=other, content_hash="hash")

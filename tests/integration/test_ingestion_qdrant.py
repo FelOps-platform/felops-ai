@@ -24,7 +24,6 @@ from tests.fakes.retrieval import FakeEmbeddingModel
 ROOT = Path(__file__).resolve().parents[2]
 REQUIRED_PAYLOAD = {
     "workspace_id",
-    "agent_id",
     "source_id",
     "content_hash",
     "model_id",
@@ -54,7 +53,6 @@ def _source(
         ref = str(path)
     return IngestionSource(
         workspace_id=workspace,
-        agent_id="support",
         source_id=source_id or f"shipping-{locale}",
         type=source_type,
         name=path.name,
@@ -89,7 +87,6 @@ async def test_ingestion_of_bilingual_fixtures_searches_and_is_idempotent() -> N
             assert result.chunks > 0
             namespace = NameSpace(
                 workspace_id=source.workspace_id,
-                agent_id=source.agent_id,
                 source_id=source.source_id,
             )
             points, _ = await client.scroll(
@@ -99,10 +96,6 @@ async def test_ingestion_of_bilingual_fixtures_searches_and_is_idempotent() -> N
                         models.FieldCondition(
                             key="workspace_id",
                             match=models.MatchValue(value=namespace.workspace_id),
-                        ),
-                        models.FieldCondition(
-                            key="agent_id",
-                            match=models.MatchValue(value=namespace.agent_id),
                         ),
                         models.FieldCondition(
                             key="source_id",
@@ -120,7 +113,6 @@ async def test_ingestion_of_bilingual_fixtures_searches_and_is_idempotent() -> N
                 assert REQUIRED_PAYLOAD <= payload.keys()
                 assert payload["text"].strip()
                 assert payload["workspace_id"] == namespace.workspace_id
-                assert payload["agent_id"] == namespace.agent_id
                 assert payload["source_id"] == namespace.source_id
                 assert payload["content_hash"] == result.content_hash
                 assert payload["model_id"] == "fake-bge-m3"
@@ -153,7 +145,6 @@ async def test_reingest_same_source_id_replaces_old_chunks_in_qdrant() -> None:
     pipeline = _pipeline(store)
     initial = IngestionSource(
         workspace_id="demo",
-        agent_id="support",
         source_id="updated-policy",
         type=SourceType.TEXT,
         name="policy.txt",
@@ -185,7 +176,7 @@ async def test_reingest_same_source_id_replaces_old_chunks_in_qdrant() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ingestion_delete_is_scoped_to_workspace_agent_and_source() -> None:
+async def test_ingestion_delete_is_scoped_to_workspace_and_source() -> None:
     client = AsyncQdrantClient(location=":memory:")
     collection = f"ingestion_{uuid.uuid4().hex}"
     store = QdrantVectorStore(QdrantConfig(collection_name=collection), client=client)
@@ -195,26 +186,17 @@ async def test_ingestion_delete_is_scoped_to_workspace_agent_and_source() -> Non
             _source("en", source_id="target", workspace="workspace-a"),
             _source("en", source_id="other-source", workspace="workspace-a"),
             _source("en", source_id="target", workspace="workspace-b"),
-            IngestionSource(
-                workspace_id="workspace-a",
-                agent_id="other-agent",
-                source_id="target",
-                type=SourceType.TEXT,
-                name="other agent",
-                ref=_source("en").ref,
-            ),
         ]
         results = [await pipeline.ingest(source) for source in sources]
         assert all(result.status is IngestionStatus.READY for result in results)
         before = await _count(client, collection)
-        ns = NameSpace(workspace_id="workspace-a", agent_id="support", source_id="target")
+        ns = NameSpace(workspace_id="workspace-a", source_id="target")
 
         assert await store.delete(ns, Filter()) == results[0].chunks
         assert await _count(client, collection) == before - results[0].chunks
         for source in sources[1:]:
             other_ns = NameSpace(
                 workspace_id=source.workspace_id,
-                agent_id=source.agent_id,
                 source_id=source.source_id,
             )
             query_text = _source("en").ref[:240]
@@ -274,7 +256,6 @@ class TestIngestionQdrantLive:
         assert result.status is IngestionStatus.READY
         ns = NameSpace(
             workspace_id=source.workspace_id,
-            agent_id=source.agent_id,
             source_id=source.source_id,
         )
         text = source.ref[:240]
@@ -332,7 +313,6 @@ class TestIngestionFullLive:
                 assert result.chunks > 0
                 namespace = NameSpace(
                     workspace_id=source.workspace_id,
-                    agent_id=source.agent_id,
                     source_id=source.source_id,
                 )
                 query = HybridQuery(

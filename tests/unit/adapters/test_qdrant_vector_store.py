@@ -32,7 +32,7 @@ pytestmark = pytest.mark.filterwarnings(
     "ignore:Payload indexes have no effect in the local Qdrant:UserWarning"
 )
 
-_NS = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
+_NS = NameSpace(workspace_id="ws-1", source_id="src-1")
 
 
 def _vector(dense: list[float] | None = None, sparse: dict[int, float] | None = None) -> Vector:
@@ -63,7 +63,7 @@ def _query(flt: Filter | None = None, sparse: dict[int, float] | None = None) ->
 
 def _unscoped(workspace_id: str = "") -> NameSpace:
     """Build a namespace that bypasses pydantic validation, like a bad caller."""
-    return NameSpace.model_construct(workspace_id=workspace_id, agent_id="ag-1", source_id="src-1")
+    return NameSpace.model_construct(workspace_id=workspace_id, source_id="src-1")
 
 
 @pytest_asyncio.fixture
@@ -163,26 +163,20 @@ class TestUnscopedCallsAreRejected:
             await store.delete(_unscoped(), Filter())
 
     @pytest.mark.asyncio
-    async def test_rejects_missing_agent(self, store: QdrantVectorStore) -> None:
-        ns = NameSpace.model_construct(workspace_id="ws-1", agent_id="", source_id="src-1")
-        with pytest.raises(ValueError, match="agent_id"):
-            await store.search(ns, _query(), k=10)
-
-    @pytest.mark.asyncio
     async def test_rejects_blank_source(self, store: QdrantVectorStore) -> None:
-        ns = NameSpace.model_construct(workspace_id="ws-1", agent_id="ag-1", source_id=" ")
+        ns = NameSpace.model_construct(workspace_id="ws-1", source_id=" ")
         with pytest.raises(ValueError, match="source_id"):
             await store.delete(ns, Filter())
 
     @pytest.mark.asyncio
     async def test_upsert_rejects_missing_source(self, store: QdrantVectorStore) -> None:
-        ns = NameSpace.model_construct(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        ns = NameSpace.model_construct(workspace_id="ws-1", source_id=None)
         with pytest.raises(ValueError, match="source_id"):
             await store.upsert(ns, [_item()])
 
     @pytest.mark.asyncio
     async def test_delete_rejects_missing_source(self, store: QdrantVectorStore) -> None:
-        ns = NameSpace.model_construct(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+        ns = NameSpace.model_construct(workspace_id="ws-1", source_id=None)
         with pytest.raises(ValueError, match="source_id"):
             await store.delete(ns, Filter())
 
@@ -190,51 +184,40 @@ class TestUnscopedCallsAreRejected:
     async def test_upsert_rejects_duck_typed_namespace(self, store: QdrantVectorStore) -> None:
         class DuckNamespace:
             workspace_id = "ws-1"
-            agent_id = "ag-1"
             source_id = " "
 
         with pytest.raises(ValueError, match="source_id"):
             await store.upsert(DuckNamespace(), [_item()])  # type: ignore[arg-type]
 
 
-class TestAgentWideSearch:
-    """``source_id=None`` reads every source of one agent (§3.2)."""
+class TestWorkspaceWideSearch:
+    """``source_id=None`` reads every source of one workspace (§3.2)."""
 
     @pytest.mark.asyncio
-    async def test_search_reads_all_agent_sources(self, store: QdrantVectorStore) -> None:
-        ns_a = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-a")
-        ns_b = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-b")
+    async def test_search_reads_all_workspace_sources(self, store: QdrantVectorStore) -> None:
+        ns_a = NameSpace(workspace_id="ws-1", source_id="src-a")
+        ns_b = NameSpace(workspace_id="ws-1", source_id="src-b")
         await store.upsert(ns_a, [_item("a", payload={"text": "a"})])
         await store.upsert(ns_b, [_item("b", payload={"text": "b"})])
 
-        agent_ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id=None)
-        hits = await store.search(agent_ns, _query(), k=10)
+        workspace_ns = NameSpace(workspace_id="ws-1", source_id=None)
+        hits = await store.search(workspace_ns, _query(), k=10)
 
         assert {hit.id for hit in hits} == {"a", "b"}
 
     @pytest.mark.asyncio
-    async def test_search_without_source_stays_inside_the_agent(
+    async def test_search_without_source_stays_inside_the_workspace(
         self, store: QdrantVectorStore
     ) -> None:
-        own = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
-        other_agent = NameSpace(workspace_id="ws-1", agent_id="ag-2", source_id="src-1")
-        other_workspace = NameSpace(workspace_id="ws-2", agent_id="ag-1", source_id="src-1")
+        own = NameSpace(workspace_id="ws-1", source_id="src-1")
+        other_workspace = NameSpace(workspace_id="ws-2", source_id="src-1")
         await store.upsert(own, [_item("own", payload={"text": "own"})])
-        await store.upsert(other_agent, [_item("other-agent", payload={"text": "x"})])
         await store.upsert(other_workspace, [_item("other-workspace", payload={"text": "y"})])
 
-        agent_ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id=None)
-        hits = await store.search(agent_ns, _query(), k=10)
+        workspace_ns = NameSpace(workspace_id="ws-1", source_id=None)
+        hits = await store.search(workspace_ns, _query(), k=10)
 
         assert [hit.id for hit in hits] == ["own"]
-
-    @pytest.mark.asyncio
-    async def test_search_without_source_still_rejects_blank_agent(
-        self, store: QdrantVectorStore
-    ) -> None:
-        ns = NameSpace.model_construct(workspace_id="ws-1", agent_id="", source_id=None)
-        with pytest.raises(ValueError, match="agent_id"):
-            await store.search(ns, _query(), k=10)
 
 
 class TestPayloadIsolation:
@@ -255,7 +238,7 @@ class TestPayloadIsolation:
         await store.upsert(_NS, [_item(payload={"text": "secret", "workspace_id": "ws-evil"})])
 
         own = await store.search(_NS, _query(), k=10)
-        other_ns = NameSpace(workspace_id="ws-evil", agent_id="ag-1", source_id="src-1")
+        other_ns = NameSpace(workspace_id="ws-evil", source_id="src-1")
         other = await store.search(other_ns, _query(), k=10)
 
         assert [hit.id for hit in own] == ["item-1"]
@@ -266,8 +249,8 @@ class TestPayloadIsolation:
     async def test_same_item_id_in_two_namespaces_does_not_collide(
         self, store: QdrantVectorStore
     ) -> None:
-        ns_a = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-a")
-        ns_b = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-b")
+        ns_a = NameSpace(workspace_id="ws-1", source_id="src-a")
+        ns_b = NameSpace(workspace_id="ws-1", source_id="src-b")
 
         await store.upsert(ns_a, [_item("same", payload={"text": "a"})])
         await store.upsert(ns_b, [_item("same", payload={"text": "b"})])
@@ -282,8 +265,8 @@ class TestPayloadIsolation:
     async def test_same_item_id_in_two_workspaces_does_not_collide(
         self, store: QdrantVectorStore
     ) -> None:
-        ns_a = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
-        ns_b = NameSpace(workspace_id="ws-2", agent_id="ag-1", source_id="src-1")
+        ns_a = NameSpace(workspace_id="ws-1", source_id="src-1")
+        ns_b = NameSpace(workspace_id="ws-2", source_id="src-1")
 
         await store.upsert(ns_a, [_item("same", payload={"text": "ws-1"})])
         await store.upsert(ns_b, [_item("same", payload={"text": "ws-2"})])

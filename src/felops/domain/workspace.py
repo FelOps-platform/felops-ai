@@ -38,20 +38,19 @@ def make_thread_id(workspace_id: str, conversation_id: str) -> str:
 
 
 class NameSpace(BaseModel, frozen=True):
-    """Knowledge namespace: workspace + agent + source .
+    """Knowledge namespace: workspace + source.
 
-    Knowledge is agent-level and shared by all of the agent's sub-agents.
+    Knowledge sources belong to the workspace (contract §6.1); an agent only
+    selects which sources it uses, so the agent is not part of the namespace.
     Default: shared collection per embedding model with indexed workspace_id
     payload.  Enterprise tier: dedicated collection.
 
     ``source_id`` is required for writes (upsert/delete), where a source is the
     unit of ownership.  It is optional for reads: ``None`` means "every source
-    of this agent", which is how chat retrieval is scoped (§3.2: workspace +
-    agent).  A blank string is never accepted.
+    of this workspace".  A blank string is never accepted.
     """
 
     workspace_id: str = Field(min_length=1)
-    agent_id: str = Field(min_length=1)
     source_id: str | None = Field(default=None, min_length=1)
 
     @field_validator("source_id")
@@ -65,15 +64,14 @@ class NameSpace(BaseModel, frozen=True):
 def validate_namespace(ns: object, *, require_source: bool) -> None:
     """Validate vector operation scope, including runtime or duck-typed values.
 
-    Reads require workspace and agent scope and may use ``source_id=None``
-    for agent-wide retrieval. Writes also require a nonblank source identifier.
+    Reads require workspace scope and may use ``source_id=None`` for
+    workspace-wide retrieval. Writes also require a nonblank source identifier.
     """
-    for field in ("workspace_id", "agent_id"):
-        value = getattr(ns, field, None)
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(
-                f"namespace {field} is required; workspace scoping is derived from NameSpace"
-            )
+    workspace_id = getattr(ns, "workspace_id", None)
+    if not isinstance(workspace_id, str) or not workspace_id.strip():
+        raise ValueError(
+            "namespace workspace_id is required; workspace scoping is derived from NameSpace"
+        )
 
     source_id = getattr(ns, "source_id", None)
     if source_id is None:

@@ -159,41 +159,36 @@ class TestHit:
 
 class TestQuery:
     def test_creation_with_defaults(self):
-        q = Query(text="how long is delivery?", agent_id="ag-1")
+        q = Query(text="how long is delivery?")
         assert q.text == "how long is delivery?"
-        assert q.agent_id == "ag-1"
         assert q.source_id is None
         assert q.k == 8
         assert q.filter.must == []
 
     def test_creation_with_source_and_k(self):
-        q = Query(text="q", agent_id="ag-1", source_id="src-1", k=3)
+        q = Query(text="q", source_id="src-1", k=3)
         assert q.source_id == "src-1"
         assert q.k == 3
 
     def test_blank_text_rejected(self):
         with pytest.raises(ValidationError):
-            Query(text="   ", agent_id="ag-1")
+            Query(text="   ")
 
     def test_empty_text_rejected(self):
         with pytest.raises(ValidationError):
-            Query(text="", agent_id="ag-1")
-
-    def test_blank_agent_id_rejected(self):
-        with pytest.raises(ValidationError):
-            Query(text="q", agent_id=" ")
+            Query(text="")
 
     def test_blank_source_id_rejected(self):
         with pytest.raises(ValidationError):
-            Query(text="q", agent_id="ag-1", source_id="  ")
+            Query(text="q", source_id="  ")
 
     @pytest.mark.parametrize("k", [0, -1])
     def test_non_positive_k_rejected(self, k: int):
         with pytest.raises(ValidationError):
-            Query(text="q", agent_id="ag-1", k=k)
+            Query(text="q", k=k)
 
     def test_frozen_rejects_mutation(self):
-        q = Query(text="q", agent_id="ag-1")
+        q = Query(text="q")
         with pytest.raises(ValidationError):
             q.k = 4  # type: ignore[misc]
 

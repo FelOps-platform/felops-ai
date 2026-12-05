@@ -48,60 +48,55 @@ class TestWorkspaceContext:
 
 class TestNamespace:
     def test_creation(self):
-        ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
+        ns = NameSpace(workspace_id="ws-1", source_id="src-1")
         assert ns.workspace_id == "ws-1"
-        assert ns.agent_id == "ag-1"
         assert ns.source_id == "src-1"
 
     def test_empty_workspace_id_rejected(self):
         with pytest.raises(ValidationError):
-            NameSpace(workspace_id="", agent_id="ag-1", source_id="src-1")
-
-    def test_empty_agent_id_rejected(self):
-        with pytest.raises(ValidationError):
-            NameSpace(workspace_id="ws-1", agent_id="", source_id="src-1")
+            NameSpace(workspace_id="", source_id="src-1")
 
     def test_empty_source_id_rejected(self):
         with pytest.raises(ValidationError):
-            NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="")
+            NameSpace(workspace_id="ws-1", source_id="")
 
     def test_blank_source_id_rejected(self):
         with pytest.raises(ValidationError):
-            NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="   ")
+            NameSpace(workspace_id="ws-1", source_id="   ")
 
-    def test_source_id_defaults_to_none_for_agent_wide_reads(self):
-        ns = NameSpace(workspace_id="ws-1", agent_id="ag-1")
+    def test_source_id_defaults_to_none_for_workspace_wide_reads(self):
+        ns = NameSpace(workspace_id="ws-1")
         assert ns.source_id is None
 
     def test_source_id_none_is_hashable_and_distinct_from_a_source(self):
-        agent_ns = NameSpace(workspace_id="ws-1", agent_id="ag-1")
-        source_ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
-        assert agent_ns != source_ns
-        assert len({agent_ns, agent_ns}) == 1
+        workspace_ns = NameSpace(workspace_id="ws-1")
+        source_ns = NameSpace(workspace_id="ws-1", source_id="src-1")
+        assert workspace_ns != source_ns
+        assert len({workspace_ns, workspace_ns}) == 1
 
     def test_frozen_rejects_mutation(self):
-        ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
+        ns = NameSpace(workspace_id="ws-1", source_id="src-1")
         with pytest.raises(ValidationError):
             ns.workspace_id = "ws-2"  # type: ignore[misc]
 
     def test_hashable(self):
-        ns = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
+        ns = NameSpace(workspace_id="ws-1", source_id="src-1")
         d = {ns: "ok"}
         assert d[ns] == "ok"
 
     def test_equality(self):
-        a = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
-        b = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
+        a = NameSpace(workspace_id="ws-1", source_id="src-1")
+        b = NameSpace(workspace_id="ws-1", source_id="src-1")
         assert a == b
 
     def test_inequality_on_source(self):
-        a = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
-        b = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-2")
+        a = NameSpace(workspace_id="ws-1", source_id="src-1")
+        b = NameSpace(workspace_id="ws-1", source_id="src-2")
         assert a != b
 
     def test_usable_in_set(self):
-        a = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
-        b = NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id="src-1")
+        a = NameSpace(workspace_id="ws-1", source_id="src-1")
+        b = NameSpace(workspace_id="ws-1", source_id="src-1")
         assert len({a, b}) == 1
 
 

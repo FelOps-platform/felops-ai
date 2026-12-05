@@ -51,9 +51,7 @@ def _dedupe_sources(chunks: Sequence[RetrievedChunk]) -> list[dict[str, str]]:
             continue
         seen.add(chunk.source_id)
         source_name = chunk.metadata.get("source_name") or chunk.source_id
-        sources.append(
-            {"source_id": chunk.source_id, "source_name": str(source_name)}
-        )
+        sources.append({"source_id": chunk.source_id, "source_name": str(source_name)})
     return sources
 
 
@@ -80,7 +78,7 @@ def make_retriever_node(
 
         try:
             chunks = await retriever.retrieve(
-                Query(text=query_text, agent_id=state.agent_id, k=k),
+                Query(text=query_text, k=k),
                 WorkspaceContext(workspace_id=state.workspace_id),
             )
         except Exception as exc:  # adapter transport failures must not crash the job
@@ -94,9 +92,7 @@ def make_retriever_node(
 
         return {
             "retrieved_context": list(chunks),
-            "execution_trace": [
-                _retrieval_event(_dedupe_sources(chunks), len(chunks))
-            ],
+            "execution_trace": [_retrieval_event(_dedupe_sources(chunks), len(chunks))],
         }
 
     return retriever_node

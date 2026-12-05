@@ -9,25 +9,25 @@ this adapter raises instead of silently dropping it.
 
 Isolation (§2.3)
 ----------------
-Every point stores the three namespace fields as payload:
+Every point stores the two namespace fields as payload:
 
-    workspace_id, agent_id, source_id
+    workspace_id, source_id
 
 Every `search` and `delete` ANDs those fields into the Qdrant filter, built
 from the `NameSpace` argument.  `Filter` is payload-only: a ``workspace_id``
 condition inside it is ignored, never trusted.  The adapter refuses a
-namespace whose workspace or agent id is missing or blank, so an unscoped
-read or delete cannot be issued by accident.
+namespace whose workspace id is missing or blank, so an unscoped read or
+delete cannot be issued by accident.
 
-`search` accepts ``source_id=None`` and then filters only by workspace and
-agent, which is how chat retrieval is scoped (§3.2).  Writes (`upsert`,
-`delete`) still require a source id: a source is the unit of ownership.
+`search` accepts ``source_id=None`` and then filters only by workspace, which
+is how chat retrieval is scoped (§3.2).  Writes (`upsert`, `delete`) still
+require a source id: a source is the unit of ownership.
 
 Point ids
 ---------
 Qdrant accepts only unsigned integers or UUIDs as point ids.  `VectorItem.id`
 is an arbitrary string, so the adapter derives a deterministic UUIDv5 from
-``(workspace_id, agent_id, source_id, item.id)`` and stores the original id in
+``(workspace_id, source_id, item.id)`` and stores the original id in
 the payload.  Deriving from the full namespace means the same content id in
 two workspaces or sources maps to different points and cannot overwrite
 another namespace's data.
@@ -64,9 +64,10 @@ async def _remote_call(operation: Awaitable[_T]) -> _T:
     except (ApiException, httpx.HTTPError) as exc:
         raise VectorStoreError(str(exc) or "Qdrant request failed", retryable=True) from exc
 
+
 # Namespace fields are written after the caller payload, so a payload key with
 # the same name can never spoof another workspace.
-_NAMESPACE_FIELDS = ("workspace_id", "agent_id", "source_id")
+_NAMESPACE_FIELDS = ("workspace_id", "source_id")
 
 # Original `VectorItem.id` is kept here because Qdrant needs a UUID/int id.
 _ITEM_ID_KEY = "_felops_item_id"
@@ -122,7 +123,7 @@ def _dense_values(vector: Vector) -> list[float]:
 def _point_id(ns: NameSpace, item_id: str) -> str:
     """Deterministic Qdrant point id, unique per namespace and item id."""
     key = json.dumps(
-        [ns.workspace_id, ns.agent_id, ns.source_id, item_id],
+        [ns.workspace_id, ns.source_id, item_id],
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -240,11 +241,13 @@ class QdrantVectorStore:
 
         dim = self._validated_dim(items)
         await self._ensure_collection(dim)
-        await _remote_call(self._client.upsert(
-            collection_name=self.collection_name,
-            points=[self._point(ns, item) for item in items],
-            wait=True,
-        ))
+        await _remote_call(
+            self._client.upsert(
+                collection_name=self.collection_name,
+                points=[self._point(ns, item) for item in items],
+                wait=True,
+            )
+        )
 
     async def search(self, ns: NameSpace, q: HybridQuery, k: int) -> list[Hit]:
         validate_namespace(ns, require_source=False)
@@ -255,14 +258,16 @@ class QdrantVectorStore:
         if not await self._has_collection():
             return []
 
-        response = await _remote_call(self._client.query_points(
-            collection_name=self.collection_name,
-            query=dense,
-            query_filter=query_filter,
-            limit=k,
-            with_payload=True,
-            with_vectors=False,
-        ))
+        response = await _remote_call(
+            self._client.query_points(
+                collection_name=self.collection_name,
+                query=dense,
+                query_filter=query_filter,
+                limit=k,
+                with_payload=True,
+                with_vectors=False,
+            )
+        )
         return [_to_hit(point) for point in response.points]
 
     async def delete(self, ns: NameSpace, flt: Filter) -> int:
@@ -271,11 +276,13 @@ class QdrantVectorStore:
         if not await self._has_collection():
             return 0
 
-        count = await _remote_call(self._client.count(
-            collection_name=self.collection_name,
-            count_filter=query_filter,
-            exact=True,
-        ))
+        count = await _remote_call(
+            self._client.count(
+                collection_name=self.collection_name,
+                count_filter=query_filter,
+                exact=True,
+            )
+        )
         removed = int(count.count)
         if removed == 0:
             return 0
@@ -283,11 +290,13 @@ class QdrantVectorStore:
         # Qdrant does not return the number of deleted points, so count first.
         # Concurrent writes can make this a best-effort number, as the port
         # allows.
-        await _remote_call(self._client.delete(
-            collection_name=self.collection_name,
-            points_selector=query_filter,
-            wait=True,
-        ))
+        await _remote_call(
+            self._client.delete(
+                collection_name=self.collection_name,
+                points_selector=query_filter,
+                wait=True,
+            )
+        )
         return removed
 
     # -- collection lifecycle ---------------------------------------------
@@ -304,7 +313,6 @@ class QdrantVectorStore:
     def _point(self, ns: NameSpace, item: VectorItem) -> models.PointStruct:
         payload = dict(item.payload)
         payload["workspace_id"] = ns.workspace_id
-        payload["agent_id"] = ns.agent_id
         payload["source_id"] = ns.source_id
         payload[_ITEM_ID_KEY] = item.id
         return models.PointStruct(
@@ -316,9 +324,7 @@ class QdrantVectorStore:
     async def _has_collection(self) -> bool:
         if self._exists:
             return True
-        self._exists = await _remote_call(
-            self._client.collection_exists(self.collection_name)
-        )
+        self._exists = await _remote_call(self._client.collection_exists(self.collection_name))
         return self._exists
 
     async def _ensure_collection(self, dim: int) -> None:
@@ -327,17 +333,17 @@ class QdrantVectorStore:
         async with self._lock:
             if self._exists:
                 return
-            exists = await _remote_call(
-                self._client.collection_exists(self.collection_name)
-            )
+            exists = await _remote_call(self._client.collection_exists(self.collection_name))
             if not exists:
-                await _remote_call(self._client.create_collection(
+                await _remote_call(
+                    self._client.create_collection(
                         collection_name=self.collection_name,
                         vectors_config=models.VectorParams(
                             size=dim,
                             distance=self._distance,
                         ),
-                    ))
+                    )
+                )
             # Create the indexes on every fresh process, not only when this
             # process created the collection.  Qdrant ignores an index that
             # already exists, so this is idempotent.
@@ -346,8 +352,10 @@ class QdrantVectorStore:
 
     async def _create_namespace_indexes(self) -> None:
         for field in _NAMESPACE_FIELDS:
-            await _remote_call(self._client.create_payload_index(
-                collection_name=self.collection_name,
-                field_name=field,
-                field_schema=models.PayloadSchemaType.KEYWORD,
-            ))
+            await _remote_call(
+                self._client.create_payload_index(
+                    collection_name=self.collection_name,
+                    field_name=field,
+                    field_schema=models.PayloadSchemaType.KEYWORD,
+                )
+            )

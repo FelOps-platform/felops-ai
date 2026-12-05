@@ -5,7 +5,7 @@ vector stores): this fake speaks the graph-facing ``RetrievalStrategy`` port
 and returns domain ``RetrievedChunk`` values directly, so retriever/reasoner
 node tests need no vector store, embedding model, or Qdrant.
 
-Chunks can be seeded per ``(workspace_id, agent_id)`` scope or as unscoped
+Chunks can be seeded per ``workspace_id`` scope or as unscoped
 defaults used when no scoped bucket exists.  Results are ordered by score
 descending (optionally boosted by simple keyword overlap) with stable
 insertion-order tie-breaking, then truncated to ``query.k``.
@@ -21,7 +21,7 @@ from felops.domain.workspace import WorkspaceContext
 
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
-Scope = tuple[str, str]
+Scope = str
 
 
 def _tokens(text: str) -> set[str]:
@@ -66,29 +66,21 @@ class FakeRetriever:
         chunks: Iterable[RetrievedChunk],
         *,
         workspace_id: str | None = None,
-        agent_id: str | None = None,
     ) -> None:
-        """Add chunks to a scope bucket, or to the unscoped defaults.
-
-        Both ids must be given together; giving only one is a programming
-        error, since a half-scoped bucket could leak across agents.
-        """
-        if (workspace_id is None) != (agent_id is None):
-            raise ValueError("workspace_id and agent_id must be provided together")
-        if workspace_id is None or agent_id is None:
+        """Add chunks to a workspace bucket, or to the unscoped defaults."""
+        if workspace_id is None:
             self._default.extend(chunks)
             return
-        self._scoped.setdefault((workspace_id, agent_id), []).extend(chunks)
+        self._scoped.setdefault(workspace_id, []).extend(chunks)
 
     def add(
         self,
         chunk: RetrievedChunk,
         *,
         workspace_id: str | None = None,
-        agent_id: str | None = None,
     ) -> None:
         """Seed a single chunk (see ``seed``)."""
-        self.seed([chunk], workspace_id=workspace_id, agent_id=agent_id)
+        self.seed([chunk], workspace_id=workspace_id)
 
     # ------------------------------------------------------------------
     # RetrievalStrategy
@@ -99,7 +91,7 @@ class FakeRetriever:
         if self.forced_exception is not None:
             raise self.forced_exception
 
-        pool = self._scoped.get((ctx.workspace_id, q.agent_id), self._default)
+        pool = self._scoped.get(ctx.workspace_id, self._default)
         if not pool:
             return []
 
