@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (`dev` at `ffa6fa3`, 4 December 2026)
+## Verified technical state (updated for #148 from `dev` at `bda530e`, 4 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route needs
   `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a mismatch, 500 when the
@@ -33,13 +33,15 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `DATABASE_URL` or opens Postgres, so the Postgres checkpointer (task 3.1) is not built.
 - **Wiring** ([`container.py`](../src/felops/app/container.py)): the file prompt store when the
   prompts root exists, LiteLLM when a real key and provider are set, TEI embeddings and Qdrant when
-  their URLs are set, a dense retriever over both, and an ingestion pipeline (HTTP fetcher, fixed-size
-  chunker). It builds no connector, tool registry or executor
-  ([#148](https://github.com/FelOps-platform/felops-ai/issues/148)).
+  their URLs are set, `BackendConnector` when `BACKEND__URL` and `AUTH__AI_IDENTITY_TOKEN` are set,
+  a dense retriever over embeddings/vector store, and an ingestion pipeline (HTTP fetcher, fixed-size
+  chunker). It does not yet wire Tool Registry or Executor, and no runtime
+  node or route calls `container.connector` yet
+  ([#148](https://github.com/FelOps-platform/felops-ai/issues/148) remains in progress: it wired `BackendConnector` and `container.connector`, while runtime invocation waits on #131–#136 / task 2.4).
 - **Settings** ([`settings.py`](../src/felops/app/settings.py)): priority is constructor arguments,
   environment (nested with `__`), the root `.env`, then [`config/default.yaml`](../config/default.yaml)
   ([#145](https://github.com/FelOps-platform/felops-ai/pull/145)). Groups: `embedding`, `vector`,
-  `ingestion`, `llm`, `prompts`, `auth`. `docker/.env` is read only by
+  `ingestion`, `llm`, `prompts`, `auth`, `backend`. `docker/.env` is read only by
   Compose and the [`Makefile`](../Makefile), never by the app.
 - **Prompts** ([`file_store.py`](../src/felops/adapters/prompts/file_store.py)): files under
   [`prompts/`](../prompts/) keyed by `sub_agent_id`, falling back to `prompts/platform/`; the version
@@ -47,25 +49,28 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   ([#147](https://github.com/FelOps-platform/felops-ai/pull/147)). The reasoner resolves `default`,
   `persona` and `wizard_block` ([`reasoner.py`](../src/felops/orchestrator/nodes/reasoner.py)); no
   node loads `router.md` or `responder.md`.
-- **Tool domain, defined but not wired into the app** ([`domain/tools.py`](../src/felops/domain/tools.py)):
-  `ToolSpec`, `ToolResult`, `ToolError`, the pure `effective_tools(P, S)` (task 1.11) and the
-  `CatalogSnapshot` loader schema (task 1.12). Only tests use the last two.
+- **Tool domain, defined but not yet wired into graph nodes** ([`domain/tools.py`](../src/felops/domain/tools.py)):
+  `SideEffectClass`, `ToolSpec`, `ExecutionScope`, `ToolCallRequest`, `ToolResult`, `ToolError`,
+  `mock_preview_write`, the pure `effective_tools(P, S)` (task 1.11) and the `CatalogSnapshot` loader
+  schema (task 1.12).
+- **Backend connector** ([`connector/backend.py`](../src/felops/adapters/connector/backend.py)):
+  `BackendConnector` implements the `Connector` port over `POST /internal/workspaces/{workspace_id}/tools/call`
+  with `AUTH__AI_IDENTITY_TOKEN`, omits `conversationId` for preview reads, and polls bounded `202 running`
+  responses with the same `idempotencyKey` ([#148](https://github.com/FelOps-platform/felops-ai/issues/148)).
+  The direct `McpConnector` and `MOCK_MCP_URL` path have been removed.
 - **Tool registry** ([`tool_registry.py`](../src/felops/services/tool_registry.py), [`agent.py`](../src/felops/domain/agent.py), [`customer_support.json`](../config/subagents/customer_support.json)):
   `ToolRegistry` (task 2.1) loads the sub-agent manifests (`SubAgentSpec`), derives the effective
   tool set `E_s = P_s ∩ S` for usable tools, and validates call arguments against each tool's
   JSON Schema. Not wired into [`container.py`](../src/felops/app/container.py) yet.
-- **MCP connector** ([`connector/mcp.py`](../src/felops/adapters/connector/mcp.py)): `McpConnector`
-  implements the `Connector` port over MCP JSON-RPC. Only its tests construct it; no setting reads
-  `MOCK_MCP_URL`.
 - **Ports** ([`ports/`](../src/felops/ports/)): connector, embedding, ingestion, llm, memory, prompts,
   retrieval, vector. No memory adapter exists.
 - **Mocks** ([`mocks/`](../mocks/)): the mock backend serves `/catalog`, `/catalog/push`, config
-  fixtures, `/files` and the `/webhooks/ai` sink ([`app.py`](../mocks/mock_backend/app.py)); the mock
-  MCP server serves `POST /mcp` over the six catalog tools ([`server.py`](../mocks/mock_mcp/server.py)).
+  fixtures, `/files`, `/webhooks/ai`, and `POST /internal/workspaces/{workspace_id}/tools/call`
+  ([`app.py`](../mocks/mock_backend/app.py)).
 - **Fixtures** ([`fixtures/`](../fixtures/)): five EN and five AR knowledge-base documents, 20
   bilingual Q&A items, and six catalog tools in [`catalog.json`](../fixtures/catalog/catalog.json).
 - **Local stack** ([`docker/docker-compose.yml`](../docker/docker-compose.yml)): `api`, `postgres`,
-  `qdrant`, `mock-mcp`, `mock-backend`, and `tei-cpu` or `tei-gpu` by profile; `make up` defaults to `cpu`.
+  `qdrant`, `mock-backend`, and `tei-cpu` or `tei-gpu` by profile; `make up` defaults to `cpu`.
 - **Checks** ([`ci.yml`](../.github/workflows/ci.yml)): ruff, import-linter, pytest and the Compose
   config check on pushes and pull requests to `dev` and `main`. CI sets no `LLM__API_KEY`, so the
   `live` tests skip ([`test_litellm_live.py`](../tests/unit/adapters/test_litellm_live.py)).
@@ -148,8 +153,11 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## In flight
 
-- **[#148](https://github.com/FelOps-platform/felops-ai/issues/148)** (open, 4 December): route tool execution through the Backend's REST
-  tool-call endpoint and retire the direct Mock MCP runtime path ([ADR-0003](adr/ADR-0003-backend-executes-tool-calls.md)).
+- **[#148](https://github.com/FelOps-platform/felops-ai/issues/148) (still open / in progress)**: routed tool execution through
+  `BackendConnector` and `mocks/mock_backend` (`POST /internal/workspaces/{workspace_id}/tools/call`),
+  added `settings.backend` / `AUTH__AI_IDENTITY_TOKEN`, wired `container.connector`, and retired
+  `McpConnector` and `mocks/mock_mcp/` ([ADR-0003](adr/ADR-0003-backend-executes-tool-calls.md)).
+  No runtime caller invokes `container.connector` yet; end-to-end tool calls and approval resume stay open until `ToolRegistry`, `PolicyEngine`, and `Executor` are wired (#131–#136, task 2.4).
 - **[#144](https://github.com/FelOps-platform/felops-ai/pull/144)** (task 1.8) and the stacked
   **[#131](https://github.com/FelOps-platform/felops-ai/pull/131)–[#136](https://github.com/FelOps-platform/felops-ai/pull/136)** (tasks 2.1, 2.3, 3.3, 2.2, 3.6, 3.7) are open; see
   the tables above.
@@ -158,19 +166,12 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## Known gaps
 
-Each gap below is visible in the code at `ffa6fa3` and named in
-[#148](https://github.com/FelOps-platform/felops-ai/issues/148).
-
-- **No Backend client settings:** `Settings` has no Backend URL or outbound AI identity token
-  ([`settings.py`](../src/felops/app/settings.py)). Compose sets `BACKEND_URL`, `MOCK_MCP_URL` and
-  `AI_IDENTITY_TOKEN` on `api`, and the app ignores all three.
-- **No tool-call route in the mock backend:** it has no `/internal/workspaces/{workspace_id}/tools/call`
-  ([`app.py`](../mocks/mock_backend/app.py)).
-- **Thin connector call:** `Connector.call` takes only `tool`, `args`, `ctx` and `idem_key`, and
-  `WorkspaceContext` holds only `workspace_id` ([`connector.py`](../src/felops/ports/connector.py),
-  [`workspace.py`](../src/felops/domain/workspace.py)).
-- **Two tool outcomes only:** `ToolResult.status` is `succeeded` or `failed`, with no running state
-  ([`tools.py`](../src/felops/domain/tools.py)).
+- **Tool Registry & Executor graph wiring:** `ToolRegistry`, `PolicyEngine`, and `Executor` (tasks
+  2.1–2.4) are not yet wired into `container.py` or `graph.py`.
+- **`202 running` status contract detail:** [`BackendConnector`](../src/felops/adapters/connector/backend.py)
+  polls `POST .../tools/call` with the same `idempotencyKey` up to `backend.max_running_polls` times
+  and returns `execution_in_progress` (`retryable=True`) if still running; a dedicated Backend execution
+  status endpoint is not defined in the contract.
 
 ## Unknown
 

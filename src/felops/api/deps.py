@@ -9,6 +9,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from felops.app.settings import Settings
 from felops.domain.workspace import WorkspaceContext, workspace_ctx_var
+from felops.ports.connector import Connector
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
 from felops.services.knowledge_sources import KnowledgeSourceService
@@ -95,6 +96,13 @@ def get_vector_store(request: Request) -> VectorStore:
     if vector_store is None:
         raise RuntimeError("VectorStore has not been initialized on app.state.")
     return vector_store
+
+
+def get_connector(request: Request) -> Connector:
+    connector = getattr(request.app.state, "connector", None)
+    if connector is None:
+        raise RuntimeError("Connector has not been initialized on app.state.")
+    return connector
 
 
 def get_knowledge_sources(request: Request) -> KnowledgeSourceService:
