@@ -54,6 +54,9 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `ToolRegistry` (task 2.1) loads the sub-agent manifests (`SubAgentSpec`), derives the effective
   tool set `E_s = P_s ∩ S` for usable tools, and validates call arguments against each tool's
   JSON Schema. Not wired into [`container.py`](../src/felops/app/container.py) yet.
+- **Policy engine** ([`policy.py`](../src/felops/services/policy.py), [`domain/policy.py`](../src/felops/domain/policy.py)):
+  `PolicyEngine` v0 (task 2.3) evaluates proposed tool calls against `ToolRegistry.effective_for`
+  and returns `ALLOW` or `DENY` (not wired into the graph yet).
 - **MCP connector** ([`connector/mcp.py`](../src/felops/adapters/connector/mcp.py)): `McpConnector`
   implements the `Connector` port over MCP JSON-RPC. Only its tests construct it; no setting reads
   `MOCK_MCP_URL`.
