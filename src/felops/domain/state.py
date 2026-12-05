@@ -222,6 +222,7 @@ class AgentState(BaseModel):
     audience: Literal["external", "internal"] = DEFAULT_AUDIENCE
     channel: str = ""
     conversation_id: str = ""
+    preview: bool = False
     agent_config: AgentConfig | None = None
 
     # Conversation  LangGraph's add_messages deduplicates by message .id
