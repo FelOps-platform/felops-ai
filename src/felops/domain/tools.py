@@ -23,6 +23,7 @@ is derived from ``effect_summary`` (§4.3).
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from enum import StrEnum
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
@@ -39,6 +40,19 @@ _CATALOG_FIELDS: tuple[str, ...] = (
     "version",
     "deprecated",
 )
+
+
+class SideEffectClass(StrEnum):
+    """Whether a tool call can change external state (§4.3).
+
+    Derived solely from ``effect_summary``: ``None`` is read-only and a
+    deterministic template is side-effecting.  The class drives preview
+    behaviour and executor retry/ledger policy; it never replaces the
+    idempotency key, which every call carries.
+    """
+
+    READ_ONLY = "read_only"
+    SIDE_EFFECTING = "side_effecting"
 
 
 class ToolSpec(BaseModel, frozen=True):
@@ -77,9 +91,16 @@ class ToolSpec(BaseModel, frozen=True):
     deprecated: bool = False
 
     @property
+    def side_effect_class(self) -> SideEffectClass:
+        """Return the class implied by ``effect_summary`` (§4.3)."""
+        if self.effect_summary is None:
+            return SideEffectClass.READ_ONLY
+        return SideEffectClass.SIDE_EFFECTING
+
+    @property
     def is_side_effecting(self) -> bool:
         """Return ``True`` when the tool declares a non-null ``effect_summary``."""
-        return self.effect_summary is not None
+        return self.side_effect_class is SideEffectClass.SIDE_EFFECTING
 
 
 def effective_tools(
@@ -206,3 +227,98 @@ class CatalogSnapshot(BaseModel, frozen=True):
     def get(self, tool_id: str) -> ToolSpec | None:
         """Return the catalog entry for *tool_id*, or ``None`` when absent."""
         return next((tool for tool in self.tools if tool.tool_id == tool_id), None)
+
+
+class ExecutionScope(BaseModel, frozen=True):
+    """Run-scoped caller identity passed to tool execution and connectors."""
+
+    agent_id: _NonEmptyStr
+    conversation_id: _NonEmptyStr | None = None
+    preview: bool = False
+    initiated_by: _NonEmptyStr = "auto"
+
+    @model_validator(mode="after")
+    def _check_conversation_scope(self) -> ExecutionScope:
+        if not self.preview and self.conversation_id is None:
+            raise ValueError("conversation_id is required for non-preview execution")
+        return self
+
+
+class ToolCallRequest(BaseModel, frozen=True):
+    """Contract-level request passed to ``Connector.call`` (contract §4.1).
+
+    Carries the validated catalog ``tool_id`` and ``connector_id`` alongside
+    the run's ``agent_id``, optional ``conversation_id`` (omitted for preview
+    reads), ``call_id``, ``arguments``, and required ``idem_key``.
+    """
+
+    agent_id: _NonEmptyStr
+    call_id: _NonEmptyStr
+    connector_id: _NonEmptyStr
+    tool_id: _NonEmptyStr
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    idem_key: _NonEmptyStr
+    conversation_id: _NonEmptyStr | None = None
+    preview: bool = False
+    side_effect_class: SideEffectClass
+
+    @model_validator(mode="after")
+    def _check_preview_and_conversation(self) -> ToolCallRequest:
+        if self.preview:
+            if self.conversation_id is not None:
+                raise ValueError("conversation_id must be omitted for preview tool calls")
+            if self.side_effect_class is SideEffectClass.SIDE_EFFECTING:
+                raise ValueError(
+                    "side-effecting preview tool calls must be mocked, not sent to a connector"
+                )
+        elif self.conversation_id is None:
+            raise ValueError("conversation_id is required for non-preview tool calls")
+        return self
+
+    @classmethod
+    def from_spec(
+        cls, spec: ToolSpec, scope: ExecutionScope, call: Any
+    ) -> ToolCallRequest:
+        """Bind a proposed call to its validated catalog ``ToolSpec``.
+
+        Upstream deprecation filtering belongs to ``ToolRegistry`` (task 2.1);
+        the Backend also enforces ``tool_deprecated`` at execution time.
+        """
+        call_tool_id = getattr(call, "tool_id", spec.tool_id)
+        if call_tool_id != spec.tool_id:
+            raise ValueError(
+                f"tool_id mismatch: call has {call_tool_id!r}, spec has {spec.tool_id!r}"
+            )
+        return cls(
+            agent_id=scope.agent_id,
+            conversation_id=None if scope.preview else scope.conversation_id,
+            call_id=call.call_id,
+            connector_id=spec.connector_id,
+            tool_id=spec.tool_id,
+            arguments=dict(call.arguments),
+            idem_key=call.idem_key,
+            preview=scope.preview,
+            side_effect_class=spec.side_effect_class,
+        )
+
+
+def mock_preview_write(
+    spec: ToolSpec, arguments: Mapping[str, Any] | None = None
+) -> ToolResult:
+    """Return a deterministic mocked ``ToolResult`` for a side-effecting preview call (§8)."""
+    if spec.deprecated:
+        raise ValueError(f"deprecated tool cannot be preview-mocked: {spec.tool_id}")
+    if not spec.is_side_effecting:
+        raise ValueError(
+            f"read-only tool {spec.tool_id!r} must run live in preview, not be mocked"
+        )
+    return ToolResult(
+        status="succeeded",
+        data={
+            **dict(arguments or {}),
+            "tool_id": spec.tool_id,
+            "connector_id": spec.connector_id,
+            "mocked": True,
+        },
+        error=None,
+    )

@@ -62,17 +62,6 @@ services:
       interval: 5s
       retries: 10
 
-  mock-mcp:
-    build:
-      context: ..
-      dockerfile: mocks/mock_mcp/Dockerfile
-    ports:
-      - "9000:9000"
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health')"]
-      interval: 5s
-      retries: 10
-
   mock-backend:
     build:
       context: ..
@@ -101,11 +90,10 @@ services:
       - VECTOR__URL=http://qdrant:6333
       - EMBEDDING__URL=http://tei:80
       - EMBEDDING__MODEL_ID=${TEI_MODEL_ID:-BAAI/bge-m3}
-      - MOCK_MCP_URL=http://mock-mcp:9000
-      - BACKEND_URL=http://mock-backend:8080
+      - BACKEND__URL=http://mock-backend:8080
       - AUTH__BACKEND_IDENTITY_TOKEN=${BACKEND_IDENTITY_TOKEN:-dev_backend_token}
-      - AI_IDENTITY_TOKEN=${AI_IDENTITY_TOKEN:-dev_ai_token}
-      # LLM__MODEL, LLM__API_KEY and LLM__PROVIDER come from ../.env (or
+      - AUTH__AI_IDENTITY_TOKEN=${AI_IDENTITY_TOKEN:-dev_ai_token}
+      # LLM__API_KEY, LLM__PROVIDER, and LLM__MODEL come from ../.env (or
       # host env when exported) without bare overrides that null out ../.env.
       # Development ingestion fetch access for the local mock backend.
       - INGESTION__FETCH__REQUIRE_HTTPS=false
@@ -117,8 +105,6 @@ services:
       postgres:
         condition: service_healthy
       qdrant:
-        condition: service_healthy
-      mock-mcp:
         condition: service_healthy
       mock-backend:
         condition: service_healthy
