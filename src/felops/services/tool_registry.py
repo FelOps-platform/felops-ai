@@ -50,18 +50,14 @@ def _check_manifest_dir(manifest_dir: Path) -> None:
     if not manifest_dir.exists():
         raise FileNotFoundError(f"sub-agent manifest directory not found: {manifest_dir}")
     if not manifest_dir.is_dir():
-        raise NotADirectoryError(
-            f"sub-agent manifest path is not a directory: {manifest_dir}"
-        )
+        raise NotADirectoryError(f"sub-agent manifest path is not a directory: {manifest_dir}")
 
 
 def _load_subagent_spec(path: Path) -> SubAgentSpec:
     return SubAgentSpec.model_validate(json.loads(path.read_text(encoding="utf-8")))
 
 
-def _add_subagent_spec(
-    specs: dict[str, SubAgentSpec], spec: SubAgentSpec
-) -> None:
+def _add_subagent_spec(specs: dict[str, SubAgentSpec], spec: SubAgentSpec) -> None:
     if spec.sub_agent_id in specs:
         raise ValueError(f"duplicate sub_agent_id in manifests: {spec.sub_agent_id}")
     specs[spec.sub_agent_id] = spec
@@ -73,9 +69,7 @@ def _validate_schemas(catalog: CatalogSnapshot) -> None:
         try:
             Draft202012Validator.check_schema(tool.parameters)
         except SchemaError as exc:
-            raise ValueError(
-                f"invalid JSON Schema for tool {tool.tool_id}: {exc.message}"
-            ) from exc
+            raise ValueError(f"invalid JSON Schema for tool {tool.tool_id}: {exc.message}") from exc
 
 
 def _error_sort_key(error: ValidationError) -> tuple[tuple[str, ...], str]:
@@ -125,9 +119,7 @@ class ToolRegistry:
         """Return the catalog entry for *tool_id*, or ``None`` when absent."""
         return self._catalog.get(tool_id)
 
-    def effective_for(
-        self, agent_ref: AgentRef, agent_config: AgentConfig
-    ) -> frozenset[str]:
+    def effective_for(self, agent_ref: AgentRef, agent_config: AgentConfig) -> frozenset[str]:
         """Return ``E_s = P_s ∩ S`` for the sub-agent, minus unusable tools.
 
         Tools that are missing from the catalog or deprecated are dropped

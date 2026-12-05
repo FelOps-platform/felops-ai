@@ -164,9 +164,7 @@ def test_deprecated_tool_is_dropped_from_the_effective_set() -> None:
 
 def test_tool_missing_from_the_catalog_is_dropped() -> None:
     payload = _catalog_payload()
-    payload["tools"] = [
-        tool for tool in payload["tools"] if tool["tool_id"] != "send_invoice"
-    ]
+    payload["tools"] = [tool for tool in payload["tools"] if tool["tool_id"] != "send_invoice"]
     registry = ToolRegistry(CatalogSnapshot.model_validate(payload), _manifest())
 
     effective = registry.effective_for(AgentRef(agent_id="agent-1"), _config(*_TOOL_IDS))
@@ -178,17 +176,13 @@ def test_tool_missing_from_the_catalog_is_dropped() -> None:
 def test_apply_catalog_replaces_the_snapshot_atomically() -> None:
     registry = _registry()
     payload = _catalog_payload()
-    payload["tools"] = [
-        tool for tool in payload["tools"] if tool["tool_id"] != "refund_order"
-    ]
+    payload["tools"] = [tool for tool in payload["tools"] if tool["tool_id"] != "refund_order"]
 
     registry.apply_catalog(payload)
 
     assert registry.get("refund_order") is None
     agent_ref = AgentRef(agent_id="agent-1")
-    assert registry.effective_for(agent_ref, _config(*_TOOL_IDS)) == _TOOL_IDS - {
-        "refund_order"
-    }
+    assert registry.effective_for(agent_ref, _config(*_TOOL_IDS)) == _TOOL_IDS - {"refund_order"}
 
     with pytest.raises(ValidationError):
         registry.apply_catalog({})
@@ -224,9 +218,7 @@ def test_validate_args_reports_missing_required_field() -> None:
 
 
 def test_validate_args_rejects_additional_properties() -> None:
-    errors = _registry().validate_args(
-        _call("lookup_order", order_number="#1042", surprise="nope")
-    )
+    errors = _registry().validate_args(_call("lookup_order", order_number="#1042", surprise="nope"))
 
     assert any("surprise" in error for error in errors)
 
