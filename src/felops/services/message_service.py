@@ -263,13 +263,16 @@ class MessageService:
                 stream_mode=["updates", "custom"],
             ):
                 if mode == "updates":
-                    final_published = self._emit_node_updates(
-                        job,
-                        channel,
-                        payload,
-                        sub_agent_id,
-                        streamed=streamed,
-                    ) or final_published
+                    final_published = (
+                        self._emit_node_updates(
+                            job,
+                            channel,
+                            payload,
+                            sub_agent_id,
+                            streamed=streamed,
+                        )
+                        or final_published
+                    )
                 elif mode == "custom" and channel != "whatsapp":
                     if isinstance(payload, dict) and isinstance(payload.get("text"), str):
                         self._publish(
@@ -329,13 +332,16 @@ class MessageService:
                 if not isinstance(trace_event, TraceEvent):
                     logger.warning("Malformed execution trace entry; skipping.")
                     continue
-                final_published = self._emit_trace_event(
-                    job,
-                    channel,
-                    trace_event,
-                    sub_agent_id,
-                    streamed=streamed,
-                ) or final_published
+                final_published = (
+                    self._emit_trace_event(
+                        job,
+                        channel,
+                        trace_event,
+                        sub_agent_id,
+                        streamed=streamed,
+                    )
+                    or final_published
+                )
         return final_published
 
     def _emit_trace_event(

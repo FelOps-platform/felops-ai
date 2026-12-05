@@ -896,7 +896,7 @@ def test_answer_stream_parser_handles_split_escape_and_unicode_characters() -> N
         "\\",
         "n",
         "\\n",
-        "\\u2019\u2011\"}",
+        '\\u2019\u2011"}',
     ]
     document = "".join(chunks)
     parser = _AnswerStreamParser()
@@ -954,16 +954,12 @@ async def test_fenced_json_stream_emits_one_buffered_delta(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     answer = "Fenced answer is accepted."
-    llm = RecordingJSONLLMProvider(
-        f"```json\n{_answer_document(answer)}\n```"
-    )
+    llm = RecordingJSONLLMProvider(f"```json\n{_answer_document(answer)}\n```")
     llm.stream_chunks = list(f"```json\n{_answer_document(answer)}\n```")
     writer_events: list[dict[str, str]] = []
     monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
 
-    result = await make_reasoner_node(llm=llm)(
-        _make_state(retrieved_context=[_chunk("c1")])
-    )
+    result = await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
 
     assert result["draft_answer"] == answer
     assert [event["text"] for event in writer_events] == [answer]
@@ -977,9 +973,7 @@ async def test_non_json_prose_stream_hands_off_without_delta(
     writer_events: list[dict[str, str]] = []
     monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
 
-    result = await make_reasoner_node(llm=llm)(
-        _make_state(retrieved_context=[_chunk("c1")])
-    )
+    result = await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
 
     assert result["draft_answer"] is None
     assert result["handoff"] is HandoffReason.LOW_CONFIDENCE
@@ -996,9 +990,7 @@ async def test_streamed_reasoner_coalesces_many_fragments(
     writer_events: list[dict[str, str]] = []
     monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
 
-    result = await make_reasoner_node(llm=llm)(
-        _make_state(retrieved_context=[_chunk("c1")])
-    )
+    result = await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
 
     emitted_text = "".join(event["text"] for event in writer_events)
     assert result["draft_answer"] == answer
@@ -1044,9 +1036,7 @@ async def test_duplicate_metadata_before_delta_hands_off_without_output(
     writer_events: list[dict[str, str]] = []
     monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
 
-    result = await make_reasoner_node(llm=llm)(
-        _make_state(retrieved_context=[_chunk("c1")])
-    )
+    result = await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
 
     assert result["draft_answer"] is None
     assert result["handoff"] is HandoffReason.LOW_CONFIDENCE
@@ -1063,9 +1053,7 @@ async def test_duplicate_citations_before_answer_hands_off_without_output(
     writer_events: list[dict[str, str]] = []
     monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
 
-    result = await make_reasoner_node(llm=llm)(
-        _make_state(retrieved_context=[_chunk("c1")])
-    )
+    result = await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
 
     assert result["draft_answer"] is None
     assert result["handoff"] is HandoffReason.LOW_CONFIDENCE
@@ -1099,9 +1087,7 @@ async def test_stream_size_limit_before_first_delta_hands_off(
     writer_events: list[dict[str, str]] = []
     monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
 
-    result = await make_reasoner_node(llm=llm)(
-        _make_state(retrieved_context=[_chunk("c1")])
-    )
+    result = await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
 
     assert result["draft_answer"] is None
     assert result["handoff"] is HandoffReason.LOW_CONFIDENCE
@@ -1120,9 +1106,7 @@ async def test_stream_size_limit_after_delta_raises(
     monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
 
     with pytest.raises(ValueError, match="maximum response size"):
-        await make_reasoner_node(llm=llm)(
-            _make_state(retrieved_context=[_chunk("c1")])
-        )
+        await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
 
     assert "".join(event["text"] for event in writer_events) == "x" * 30
 
@@ -1182,11 +1166,8 @@ async def test_streamed_reasoner_keeps_valid_mixed_citations(
     nonstream_state = _make_state(retrieved_context=[_chunk("c1")])
     nonstream_state.channel = "whatsapp"
     nonstream_result = await make_reasoner_node(llm=nonstream_llm)(nonstream_state)
-    assert {
-        key: result[key] for key in ("draft_answer", "citations", "confidence", "handoff")
-    } == {
-        key: nonstream_result[key]
-        for key in ("draft_answer", "citations", "confidence", "handoff")
+    assert {key: result[key] for key in ("draft_answer", "citations", "confidence", "handoff")} == {
+        key: nonstream_result[key] for key in ("draft_answer", "citations", "confidence", "handoff")
     }
 
 

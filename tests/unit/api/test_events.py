@@ -532,9 +532,7 @@ async def test_live_sse_receives_model_delta_before_generation_finishes(
                 while True:
                     frame = await _read_frame(lines)
                     frames.append(frame)
-                    event_name = next(
-                        line[7:] for line in frame if line.startswith("event: ")
-                    )
+                    event_name = next(line[7:] for line in frame if line.startswith("event: "))
                     if event_name == EventType.MESSAGE_DELTA.value:
                         break
                     assert event_name not in {
@@ -547,9 +545,7 @@ async def test_live_sse_receives_model_delta_before_generation_finishes(
                 while True:
                     frame = await _read_frame(lines)
                     frames.append(frame)
-                    event_name = next(
-                        line[7:] for line in frame if line.startswith("event: ")
-                    )
+                    event_name = next(line[7:] for line in frame if line.startswith("event: "))
                     if event_name == EventType.JOB_COMPLETED.value:
                         break
 

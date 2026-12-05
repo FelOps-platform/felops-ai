@@ -663,9 +663,7 @@ async def test_malformed_reasoner_stream_emits_sanitized_error_and_fails_job(
         EventType.MESSAGE_DELTA,
         EventType.ERROR,
     ]
-    assert events[1].data == {
-        "text": "This partial answer was sent before malformed JSON"
-    }
+    assert events[1].data == {"text": "This partial answer was sent before malformed JSON"}
     assert events[2].data == {
         "code": ERROR_INTERNAL,
         "retryable": False,
@@ -683,10 +681,7 @@ async def test_fenced_reasoner_output_emits_one_delta_matching_final(
 
     async def fenced_stream(_request):
         yield LLMChunk(
-            delta=(
-                '```json\n{"confidence":0.95,"citations":[1],'
-                f'"answer":"{answer}"}}\n```'
-            )
+            delta=(f'```json\n{{"confidence":0.95,"citations":[1],"answer":"{answer}"}}\n```')
         )
         yield LLMChunk(finish_reason="stop")
 

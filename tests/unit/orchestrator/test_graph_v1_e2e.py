@@ -139,18 +139,14 @@ async def test_greeting_task_assistance_and_human_control_branches():
         result = await graph.ainvoke(state, config=config)
         assert expected.lower() in result["messages"][-1].content.lower()
         assert not any(
-            event.event_type == "retrieval.completed"
-            for event in result["execution_trace"]
+            event.event_type == "retrieval.completed" for event in result["execution_trace"]
         )
 
     # assistance branch must emit handoff.requested
     graph = build_graph()
     state, config = _state("I want to speak to a human", thread="assist-handoff")
     result = await graph.ainvoke(state, config=config)
-    handoff_events = [
-        e for e in result["execution_trace"]
-        if e.event_type == "handoff.requested"
-    ]
+    handoff_events = [e for e in result["execution_trace"] if e.event_type == "handoff.requested"]
     assert len(handoff_events) == 1
     assert handoff_events[0].data["reason"] == "assistance_requested"
 
@@ -158,9 +154,7 @@ async def test_greeting_task_assistance_and_human_control_branches():
     graph = build_graph()
     state, config = _state("Can you cancel my order?", thread="task-no-handoff")
     result = await graph.ainvoke(state, config=config)
-    assert not any(
-        e.event_type == "handoff.requested" for e in result["execution_trace"]
-    )
+    assert not any(e.event_type == "handoff.requested" for e in result["execution_trace"])
 
     graph = build_graph()
     state, config = _state("What is the return window?", thread="human-mode")
@@ -213,4 +207,3 @@ async def test_multi_turn_graph_resets_low_confidence_state_across_turns():
     assert second_result["confidence"] == 0.0
     assert second_result["guardrails_blocked"] is False
     assert second_result["messages"][-1].content == "Hello! How can I help you today?"
-

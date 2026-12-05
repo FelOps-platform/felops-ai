@@ -566,8 +566,7 @@ async def _stream_reasoner_output(
                             raise ValueError("LLM stream contained invalid JSON")
                         possible_fence = parser.raw_text.lstrip()
                         if not (
-                            possible_fence.startswith("```")
-                            or "```".startswith(possible_fence)
+                            possible_fence.startswith("```") or "```".startswith(possible_fence)
                         ):
                             logger.warning("reasoner stream contained invalid JSON")
                             return {
@@ -771,11 +770,7 @@ def make_reasoner_node(
 
         request = LLMRequest(
             messages=tuple(llm_messages),
-            json_mode=(
-                bool(llm.capabilities.json_mode)
-                if state.channel == "whatsapp"
-                else False
-            ),
+            json_mode=(bool(llm.capabilities.json_mode) if state.channel == "whatsapp" else False),
             metadata={
                 "workspace_id": state.workspace_id,
                 "agent_id": state.agent_id,
