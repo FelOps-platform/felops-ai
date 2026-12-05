@@ -105,7 +105,8 @@ services:
       - BACKEND_URL=http://mock-backend:8080
       - AUTH__BACKEND_IDENTITY_TOKEN=${BACKEND_IDENTITY_TOKEN:-dev_backend_token}
       - AI_IDENTITY_TOKEN=${AI_IDENTITY_TOKEN:-dev_ai_token}
-      # LLM__API_KEY, LLM__PROVIDER, and LLM__MODEL come from ../.env (or
+      - LLM__MODEL=${LLM__MODEL:-}
+      # LLM__API_KEY and LLM__PROVIDER come from ../.env (or
       # host env when exported) without bare overrides that null out ../.env.
       # Development ingestion fetch access for the local mock backend.
       - INGESTION__FETCH__REQUIRE_HTTPS=false

@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 # Sanitized values stored in Job.error. Never store str(exc): it can leak secrets.
 ERROR_INTERNAL = "internal_error"
 ERROR_CANCELLED = "cancelled"
+_TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (TimeoutError, ConnectionError)
 
 
 def _iter_text_deltas(text: str) -> Iterator[str]:
@@ -54,6 +55,13 @@ def _iter_text_deltas(text: str) -> Iterator[str]:
         return
     for match in re.finditer(r"\S+\s*|\s+", text):
         yield match.group(0)
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    flag = getattr(exc, "retryable", None)
+    if isinstance(flag, bool):
+        return flag
+    return isinstance(exc, _TRANSIENT_ERRORS)
 
 
 @dataclass(frozen=True)
@@ -204,6 +212,27 @@ class MessageService:
         if self._active_jobs.get(conv_key) is job:
             del self._active_jobs[conv_key]
 
+    def _publish(
+        self,
+        job: Job,
+        event_type: EventType,
+        data: dict[str, Any],
+        sub_agent_id: str = DEFAULT_SUB_AGENT_ID,
+    ) -> None:
+        """Publish one event for this job without allowing bus errors to fail it."""
+        try:
+            self._event_bus.publish(
+                event_type=event_type,
+                workspace_id=job.workspace_id,
+                agent_id=job.agent_id,
+                conversation_id=job.conversation_id,
+                job_id=job.job_id,
+                sub_agent_id=sub_agent_id,
+                data=data,
+            )
+        except Exception:
+            logger.exception("Failed to publish %s for job %s.", event_type.value, job.job_id)
+
     async def _run_graph(
         self,
         job: Job,
@@ -219,17 +248,41 @@ class MessageService:
         """
         job.status = JobStatus.RUNNING
         channel = str(turn_input.get("channel", ""))
+        raw_sub_agent_id = turn_input.get("sub_agent_id")
+        sub_agent_id = (
+            raw_sub_agent_id.strip()
+            if isinstance(raw_sub_agent_id, str) and raw_sub_agent_id.strip()
+            else DEFAULT_SUB_AGENT_ID
+        )
         try:
-            async for update in self._graph.astream(
+            streamed = False
+            final_published = False
+            async for mode, payload in self._graph.astream(
                 turn_input,
                 config=thread_config,
-                stream_mode="updates",
+                stream_mode=["updates", "custom"],
             ):
-                self._emit_node_updates(job, channel, update)
+                if mode == "updates":
+                    final_published = self._emit_node_updates(
+                        job,
+                        channel,
+                        payload,
+                        sub_agent_id,
+                        streamed=streamed,
+                    ) or final_published
+                elif mode == "custom" and channel != "whatsapp":
+                    if isinstance(payload, dict) and isinstance(payload.get("text"), str):
+                        self._publish(
+                            job,
+                            EventType.MESSAGE_DELTA,
+                            {"text": payload["text"]},
+                            sub_agent_id,
+                        )
+                        streamed = True
         except asyncio.CancelledError:
             self._finish(job, JobStatus.FAILED, ERROR_CANCELLED)
             raise
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "Job %s failed (workspace=%s, conversation=%s).",
                 job.job_id,
@@ -237,17 +290,26 @@ class MessageService:
                 job.conversation_id,
             )
             self._finish(job, JobStatus.FAILED, ERROR_INTERNAL)
-            self._event_bus.publish(
-                event_type=EventType.ERROR,
-                workspace_id=job.workspace_id,
-                agent_id=job.agent_id,
-                conversation_id=job.conversation_id,
-                job_id=job.job_id,
-                sub_agent_id=DEFAULT_SUB_AGENT_ID,
-                data={"code": ERROR_INTERNAL, "retryable": False, "message": "Internal error"},
+            self._publish(
+                job,
+                EventType.ERROR,
+                {
+                    "code": ERROR_INTERNAL,
+                    "retryable": _is_retryable(exc),
+                    "message": "Internal error",
+                },
+                sub_agent_id,
             )
         else:
-            self._finish(job, JobStatus.DONE)
+            if job.status is JobStatus.RUNNING:
+                self._finish(job, JobStatus.DONE)
+            if job.status is JobStatus.DONE and final_published:
+                self._publish(
+                    job,
+                    EventType.JOB_COMPLETED,
+                    {"status": job.status.value},
+                    sub_agent_id,
+                )
             logger.info("Job %s completed successfully.", job.job_id)
 
     def _emit_node_updates(
@@ -255,41 +317,58 @@ class MessageService:
         job: Job,
         channel: str,
         update: dict[str, Any],
-    ) -> None:
+        sub_agent_id: str,
+        *,
+        streamed: bool = False,
+    ) -> bool:
+        final_published = False
         for node_output in update.values():
             if not isinstance(node_output, dict):
                 continue
             for trace_event in node_output.get("execution_trace") or ():
-                self._emit_trace_event(job, channel, trace_event)
+                if not isinstance(trace_event, TraceEvent):
+                    logger.warning("Malformed execution trace entry; skipping.")
+                    continue
+                final_published = self._emit_trace_event(
+                    job,
+                    channel,
+                    trace_event,
+                    sub_agent_id,
+                    streamed=streamed,
+                ) or final_published
+        return final_published
 
-    def _emit_trace_event(self, job: Job, channel: str, trace_event: TraceEvent) -> None:
+    def _emit_trace_event(
+        self,
+        job: Job,
+        channel: str,
+        trace_event: TraceEvent,
+        sub_agent_id: str,
+        *,
+        streamed: bool = False,
+    ) -> bool:
         try:
             event_type = EventType(trace_event.event_type)
         except ValueError:
             logger.warning("Unknown trace event type %r; skipping.", trace_event.event_type)
-            return
+            return False
 
         data = dict(trace_event.data)
-        if event_type is EventType.MESSAGE_FINAL and channel != "whatsapp":
+        if event_type is EventType.MESSAGE_FINAL:
+            self._finish(job, JobStatus.DONE)
+
+        if event_type is EventType.MESSAGE_FINAL and channel != "whatsapp" and not streamed:
             text = data.get("text")
             if isinstance(text, str):
+                # NOTE: post-completion chunking, NOT token streaming (Task 1.8 Phase D
+                # replaces this).
                 for chunk in _iter_text_deltas(text):
-                    self._event_bus.publish(
-                        event_type=EventType.MESSAGE_DELTA,
-                        workspace_id=job.workspace_id,
-                        agent_id=job.agent_id,
-                        conversation_id=job.conversation_id,
-                        job_id=job.job_id,
-                        sub_agent_id=DEFAULT_SUB_AGENT_ID,
-                        data={"text": chunk},
+                    self._publish(
+                        job,
+                        EventType.MESSAGE_DELTA,
+                        {"text": chunk},
+                        sub_agent_id,
                     )
 
-        self._event_bus.publish(
-            event_type=event_type,
-            workspace_id=job.workspace_id,
-            agent_id=job.agent_id,
-            conversation_id=job.conversation_id,
-            job_id=job.job_id,
-            sub_agent_id=DEFAULT_SUB_AGENT_ID,
-            data=data,
-        )
+        self._publish(job, event_type, data, sub_agent_id)
+        return event_type is EventType.MESSAGE_FINAL

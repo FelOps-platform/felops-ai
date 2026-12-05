@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import AsyncIterator
 from typing import Annotated
 
@@ -18,6 +19,10 @@ from felops.domain.workspace import WorkspaceContext
 from felops.services.event_bus import EventBus
 
 router = APIRouter()
+
+_KEEPALIVE_SECONDS = 15.0
+_KEEPALIVE_FRAME = ": keepalive\n\n"
+_RETRY_FRAME = "retry: 3000\n\n"
 
 
 @router.get(
@@ -40,31 +45,41 @@ async def stream_events(
         after_seq = 0
     else:
         stripped = last_event_id.strip()
-        if not stripped.isascii() or not stripped.isdigit():
+        if not stripped:
+            after_seq = 0
+        elif not stripped.isascii() or not stripped.isdigit():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Last-Event-ID must be a non-negative integer.",
             )
-        after_seq = int(stripped)
+        else:
+            after_seq = int(stripped)
 
     async def event_stream() -> AsyncIterator[str]:
-        async for envelope in event_bus.subscribe(
-            workspace.workspace_id,
-            safe_conversation_id,
-            after_seq=after_seq,
-        ):
-            yield (
-                f"id: {envelope.seq}\n"
-                f"event: {envelope.type.value}\n"
-                f"data: {envelope.model_dump_json()}\n\n"
+        yield _RETRY_FRAME
+        async with contextlib.aclosing(
+            event_bus.subscribe(
+                workspace.workspace_id,
+                safe_conversation_id,
+                after_seq=after_seq,
+                keepalive_seconds=_KEEPALIVE_SECONDS,
             )
+        ) as events:
+            async for envelope in events:
+                if envelope is None:
+                    yield _KEEPALIVE_FRAME
+                else:
+                    yield (
+                        f"id: {envelope.seq}\n"
+                        f"event: {envelope.type.value}\n"
+                        f"data: {envelope.model_dump_json()}\n\n"
+                    )
 
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
     )

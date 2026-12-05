@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+import copy
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -12,17 +13,63 @@ from felops.domain.events import EventEnvelope, EventType
 
 
 class EventBus:
-    """Publish events to live subscribers and retain replayable history."""
+    """Publish events to live subscribers and retain replayable history.
 
-    def __init__(self, *, max_history_per_conversation: int = 1000) -> None:
+    Single-process only: state lives in this process's event loop, so run exactly one API
+    worker (Design §2.2).
+    """
+
+    def __init__(
+        self,
+        *,
+        max_history_per_conversation: int = 1000,
+        max_subscriber_queue: int = 512,
+        max_conversations: int = 1000,
+    ) -> None:
         if max_history_per_conversation <= 0:
             raise ValueError("max_history_per_conversation must be greater than zero")
+        if max_subscriber_queue <= 0:
+            raise ValueError("max_subscriber_queue must be > 0")
+        if max_conversations <= 0:
+            raise ValueError("max_conversations must be > 0")
 
-        self._max_history_per_conversation = max_history_per_conversation
-        self._seq: dict[tuple[str, str], int] = {}
+        self._max_history = max_history_per_conversation
+        self._max_queue = max_subscriber_queue
+        self._max_conversations = max_conversations
+        self._seq: OrderedDict[tuple[str, str], int] = OrderedDict()
         self._history: dict[tuple[str, str], deque[EventEnvelope]] = {}
         self._subscribers: dict[tuple[str, str], set[asyncio.Queue[EventEnvelope | None]]] = {}
         self._closed = False
+
+    def _remove_subscriber(
+        self, key: tuple[str, str], queue: asyncio.Queue[EventEnvelope | None]
+    ) -> None:
+        subscribers = self._subscribers.get(key)
+        if subscribers is None:
+            return
+        subscribers.discard(queue)
+        if not subscribers:
+            del self._subscribers[key]
+
+    @staticmethod
+    def _stop(queue: asyncio.Queue[EventEnvelope | None]) -> None:
+        """End a subscriber: drop pending events, then push the stop sentinel.
+
+        Draining first guarantees the sentinel fits even in a full queue.
+        """
+        while not queue.empty():
+            queue.get_nowait()
+        queue.put_nowait(None)
+
+    def _evict_idle_conversations(self, keep: tuple[str, str]) -> None:
+        """Drop oldest conversations over the cap; never one with live subscribers."""
+        for key in list(self._seq):
+            if len(self._seq) <= self._max_conversations:
+                break
+            if key == keep or key in self._subscribers:
+                continue
+            del self._seq[key]
+            self._history.pop(key, None)
 
     def publish(
         self,
@@ -38,7 +85,6 @@ class EventBus:
         """Create and publish an event, assigning a sequence per conversation."""
         key = (workspace_id, conversation_id)
         seq = self._seq.get(key, 0) + 1
-        self._seq[key] = seq
         envelope = EventEnvelope(
             seq=seq,
             type=event_type,
@@ -47,21 +93,31 @@ class EventBus:
             sub_agent_id=sub_agent_id,
             conversation_id=conversation_id,
             job_id=job_id,
-            data=dict(data or {}),
+            data=copy.deepcopy(dict(data or {})),
         )
+        envelope.model_dump_json()
 
         if self._closed:
             return envelope
 
+        self._seq[key] = seq
+        self._seq.move_to_end(key)
+        if len(self._seq) > self._max_conversations:
+            self._evict_idle_conversations(keep=key)
+
         if event_type is not EventType.MESSAGE_DELTA:
             history = self._history.get(key)
             if history is None:
-                history = deque(maxlen=self._max_history_per_conversation)
+                history = deque(maxlen=self._max_history)
                 self._history[key] = history
             history.append(envelope)
 
-        for queue in self._subscribers.get(key, set()):
-            queue.put_nowait(envelope)
+        for queue in list(self._subscribers.get(key, ())):
+            try:
+                queue.put_nowait(envelope)
+            except asyncio.QueueFull:
+                self._stop(queue)
+                self._remove_subscriber(key, queue)
         return envelope
 
     async def subscribe(
@@ -70,41 +126,46 @@ class EventBus:
         conversation_id: str,
         *,
         after_seq: int = 0,
-    ) -> AsyncIterator[EventEnvelope]:
+        keepalive_seconds: float | None = None,
+    ) -> AsyncIterator[EventEnvelope | None]:
         """Yield replayable events after a sequence, followed by live events."""
         if after_seq < 0:
             raise ValueError("after_seq must be non-negative")
+        if keepalive_seconds is not None and keepalive_seconds <= 0:
+            raise ValueError("keepalive_seconds must be > 0")
         if self._closed:
             return
 
         key = (workspace_id, conversation_id)
-        queue: asyncio.Queue[EventEnvelope | None] = asyncio.Queue()
+        after_seq = min(after_seq, self._seq.get(key, 0))
+        queue: asyncio.Queue[EventEnvelope | None] = asyncio.Queue(maxsize=self._max_queue)
         self._subscribers.setdefault(key, set()).add(queue)
         last_sent_seq = after_seq
         try:
-            history = [e for e in self._history.get(key, ()) if e.seq > after_seq]
-            for envelope in history:
+            for envelope in [e for e in self._history.get(key, ()) if e.seq > after_seq]:
+                if self._closed:
+                    return
                 last_sent_seq = envelope.seq
                 yield envelope
 
-            while True:
-                envelope = await queue.get()
-                if envelope is None or self._closed:
+            while not self._closed:
+                try:
+                    envelope = await asyncio.wait_for(queue.get(), keepalive_seconds)
+                except TimeoutError:
+                    yield None
+                    continue
+                if envelope is None:
                     break
                 if envelope.seq <= last_sent_seq:
                     continue
                 last_sent_seq = envelope.seq
                 yield envelope
         finally:
-            subscribers = self._subscribers.get(key)
-            if subscribers is not None:
-                subscribers.discard(queue)
-                if not subscribers:
-                    self._subscribers.pop(key, None)
+            self._remove_subscriber(key, queue)
 
     async def close(self) -> None:
         """Stop the bus and wake all active subscribers."""
         self._closed = True
         for queues in self._subscribers.values():
             for queue in queues:
-                queue.put_nowait(None)
+                self._stop(queue)

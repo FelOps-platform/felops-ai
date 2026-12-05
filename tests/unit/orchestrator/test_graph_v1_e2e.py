@@ -13,7 +13,7 @@ from felops.domain.agent import HandoffReason
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentConfig, AgentInstructions, AgentState
 from felops.orchestrator.graph import build_graph, make_thread_config
-from felops.ports.llm import LLMRequest
+from felops.ports.llm import LLMChunk, LLMRequest
 from tests.fakes.llm import StubLLMProvider
 from tests.fakes.retriever import FakeRetriever
 
@@ -30,6 +30,11 @@ class JsonAnswerLLM(StubLLMProvider):
     async def complete(self, req: LLMRequest):
         self.requests.append(req)
         return await super().complete(req)
+
+    async def stream(self, req: LLMRequest):
+        self.requests.append(req)
+        yield LLMChunk(delta=self._reply(req))
+        yield LLMChunk(finish_reason="stop")
 
     @staticmethod
     def _reply(req):

@@ -25,7 +25,7 @@ from felops.api.main import app
 from felops.app.container import Container, init_container
 from felops.app.settings import IngestionFetchSettings, IngestionSettings, Settings
 from felops.orchestrator.graph import make_thread_config
-from felops.ports.prompts import PromptContext, PromptScope
+from felops.ports.prompts import PromptScope
 from felops.services.event_bus import EventBus
 from felops.services.ingestion import IngestionPipeline
 from felops.services.message_service import MessageService
