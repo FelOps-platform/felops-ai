@@ -15,6 +15,7 @@ dependencies = [
     "pyyaml==6.0.3",
     "langchain-core==1.6.12",
     "langgraph==1.2.16",
+    "jsonschema==4.26.0",
     "litellm==1.106.4",
     "qdrant-client==1.18.0",
 ]

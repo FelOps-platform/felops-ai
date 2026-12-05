@@ -58,6 +58,10 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   with `AUTH__AI_IDENTITY_TOKEN`, omits `conversationId` for preview reads, and polls bounded `202 running`
   responses with the same `idempotencyKey` ([#148](https://github.com/FelOps-platform/felops-ai/issues/148)).
   The direct `McpConnector` and `MOCK_MCP_URL` path have been removed.
+- **Tool registry** ([`tool_registry.py`](../src/felops/services/tool_registry.py), [`agent.py`](../src/felops/domain/agent.py), [`customer_support.json`](../config/subagents/customer_support.json)):
+  `ToolRegistry` (task 2.1) loads the sub-agent manifests (`SubAgentSpec`), derives the effective
+  tool set `E_s = P_s ∩ S` for usable tools, and validates call arguments against each tool's
+  JSON Schema. Not wired into [`container.py`](../src/felops/app/container.py) yet.
 - **Ports** ([`ports/`](../src/felops/ports/)): connector, embedding, ingestion, llm, memory, prompts,
   retrieval, vector. No memory adapter exists.
 - **Mocks** ([`mocks/`](../mocks/)): the mock backend serves `/catalog`, `/catalog/push`, config
