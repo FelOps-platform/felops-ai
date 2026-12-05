@@ -184,9 +184,12 @@ def test_apply_catalog_replaces_the_snapshot_atomically() -> None:
     agent_ref = AgentRef(agent_id="agent-1")
     assert registry.effective_for(agent_ref, _config(*_TOOL_IDS)) == _TOOL_IDS - {"refund_order"}
 
-    with pytest.raises(ValidationError):
-        registry.apply_catalog({})
+    invalid = _catalog_payload()
+    invalid["tools"][0]["parameters"] = {"type": "not-a-json-schema-type"}
+    with pytest.raises(ValueError, match="invalid JSON Schema"):
+        registry.apply_catalog(invalid)
     assert registry.get("lookup_order") is not None
+    assert registry.get("refund_order") is None
 
 
 def test_invalid_json_schema_is_rejected_at_load() -> None:
