@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from importlib import import_module
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
@@ -11,7 +12,11 @@ from langchain_core.messages import AIMessage, HumanMessage
 from felops.domain.agent import HandoffReason
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentConfig, AgentInstructions, AgentState
-from felops.orchestrator.nodes.reasoner import make_reasoner_node, reasoner
+from felops.orchestrator.nodes.reasoner import (
+    _AnswerStreamParser,
+    make_reasoner_node,
+    reasoner,
+)
 from felops.ports.llm import (
     LLMChunk,
     LLMError,
@@ -22,6 +27,8 @@ from felops.ports.llm import (
 from felops.ports.prompts import PromptScope, PromptVersion
 from tests.fakes.llm import StubLLMProvider
 from tests.fakes.prompt import StubPromptStore
+
+reasoner_module = import_module("felops.orchestrator.nodes.reasoner")
 
 
 class RecordingJSONLLMProvider:
@@ -40,8 +47,12 @@ class RecordingJSONLLMProvider:
         self.finish_reason = finish_reason
         self.error = error
         self.requests: list[LLMRequest] = []
+        self.stream_chunks: list[str] | None = None
+        self.complete_calls = 0
+        self.stream_calls = 0
 
     async def complete(self, req: LLMRequest) -> LLMResponse:
+        self.complete_calls += 1
         self.requests.append(req)
         if self.error is not None:
             raise self.error
@@ -52,7 +63,13 @@ class RecordingJSONLLMProvider:
         )
 
     async def stream(self, req: LLMRequest) -> AsyncIterator[LLMChunk]:
-        yield LLMChunk(delta=self.response_text, finish_reason="stop")
+        self.stream_calls += 1
+        self.requests.append(req)
+        if self.error is not None:
+            raise self.error
+        for delta in self.stream_chunks or [self.response_text]:
+            yield LLMChunk(delta=delta)
+        yield LLMChunk(finish_reason=self.finish_reason)
 
 
 class SpyPromptStore(StubPromptStore):
@@ -183,7 +200,7 @@ async def test_prompt_composition_includes_instructions_history_chunks_and_warni
 
     assert len(llm.requests) == 1
     req = llm.requests[0]
-    assert req.json_mode is True
+    assert req.json_mode is False
     assert req.metadata == {
         "workspace_id": "ws-1",
         "agent_id": "agent-1",
@@ -202,7 +219,12 @@ async def test_prompt_composition_includes_instructions_history_chunks_and_warni
     assert "[2]" in system_msg.content
     assert "[3]" not in system_msg.content
     assert "Should be truncated." not in system_msg.content
-    assert '{"answer"' in system_msg.content
+    assert '{"confidence"' in system_msg.content
+    assert '"citations"' in system_msg.content
+    assert '"answer"' in system_msg.content
+    assert "ONLY one valid JSON object" in system_msg.content
+    assert "no prose, preamble, markdown, or code fences" in system_msg.content
+    assert "exactly this field order: confidence, citations, answer" in system_msg.content
 
     history_msgs = req.messages[1:]
     assert [(m.role, m.content) for m in history_msgs] == [
@@ -817,3 +839,426 @@ async def test_llm_error_returns_safe_low_confidence_without_leaking_error(
     assert str(exc) not in caplog.text
     assert "secret" not in json.dumps(result).lower()
     assert "execution_trace" not in result
+
+
+def _answer_document(answer: str, *, answer_first: bool = False) -> str:
+    fields = (
+        {"answer": answer, "confidence": 0.95, "citations": [1]}
+        if answer_first
+        else {"confidence": 0.95, "citations": [1], "answer": answer}
+    )
+    return json.dumps(fields, ensure_ascii=True)
+
+
+def test_answer_stream_parser_handles_split_json_documents() -> None:
+    samples = [
+        "Plain answer.",
+        'Quotes: " slash / backslash \\ newline\n tab\t return\r backspace\b formfeed\f',
+        "مرحبا café",
+        "Emoji 👩‍💻 😀",
+        " \t  padded answer \n ",
+        "Long response " * 128,
+    ]
+    for answer in samples:
+        document = _answer_document(answer)
+        expected = json.loads(document)["answer"].strip()
+        for split in range(len(document) + 1):
+            parser = _AnswerStreamParser()
+            fragments = parser.feed(document[:split])
+            fragments += parser.feed(document[split:])
+            assert "".join(fragments) == expected
+
+        parser = _AnswerStreamParser()
+        fragments = []
+        for character in document:
+            fragments.extend(parser.feed(character))
+        assert "".join(fragments) == expected
+
+
+def test_answer_stream_parser_buffers_answer_first_until_metadata_completes() -> None:
+    document = _answer_document("  Buffered answer  ", answer_first=True)
+    metadata_start = document.index('"confidence"')
+    parser = _AnswerStreamParser()
+
+    assert parser.feed(document[:metadata_start]) == []
+    assert parser.answer_started_before_metadata is True
+    assert not parser.confidence_complete
+    assert not parser.citations_complete
+    assert parser.feed(document[metadata_start:]) == []
+    assert parser.confidence_complete
+    assert parser.citations_complete
+    assert parser.answer_text == "Buffered answer"
+
+
+def test_answer_stream_parser_handles_split_escape_and_unicode_characters() -> None:
+    chunks = [
+        '{"confidence":0.95,"citations":[1],"answer":"A.',
+        "\\",
+        "n",
+        "\\n",
+        '\\u2019\u2011"}',
+    ]
+    document = "".join(chunks)
+    parser = _AnswerStreamParser()
+    fragments = []
+    for chunk in chunks:
+        fragments.extend(parser.feed(chunk))
+
+    assert "".join(fragments) == json.loads(document)["answer"].strip()
+    assert "".join(fragments) == "A.\n\n\u2019\u2011"
+
+
+@pytest.mark.asyncio
+async def test_streamed_reasoner_emits_valid_answer_fragments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = "Hello world."
+    llm = RecordingJSONLLMProvider(_answer_document(answer))
+    llm.stream_chunks = [
+        '{"confidence":0.95,"citations":[1],"answer":"Hello ',
+        "world.",
+        '"}',
+    ]
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+    node = make_reasoner_node(llm=llm)
+
+    result = await node(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert result["draft_answer"] == answer
+    assert result["handoff"] is None
+    assert [event["text"] for event in writer_events] == ["Hello world."]
+    assert llm.requests[0].json_mode is False
+    assert "".join(event["text"] for event in writer_events) == result["draft_answer"]
+
+
+@pytest.mark.asyncio
+async def test_streamed_reasoner_ignores_empty_chunks_before_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = "Empty chunks are harmless."
+    llm = RecordingJSONLLMProvider(_answer_document(answer))
+    llm.stream_chunks = [""] * 100 + [_answer_document(answer)]
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+    node = make_reasoner_node(llm=llm)
+
+    result = await node(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert result["draft_answer"] == answer
+    assert [event["text"] for event in writer_events] == [answer]
+
+
+@pytest.mark.asyncio
+async def test_fenced_json_stream_emits_one_buffered_delta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = "Fenced answer is accepted."
+    llm = RecordingJSONLLMProvider(f"```json\n{_answer_document(answer)}\n```")
+    llm.stream_chunks = list(f"```json\n{_answer_document(answer)}\n```")
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+
+    result = await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert result["draft_answer"] == answer
+    assert [event["text"] for event in writer_events] == [answer]
+
+
+@pytest.mark.asyncio
+async def test_non_json_prose_stream_hands_off_without_delta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = RecordingJSONLLMProvider("Here is the answer: standard delivery takes two days.")
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+
+    result = await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert result["draft_answer"] is None
+    assert result["handoff"] is HandoffReason.LOW_CONFIDENCE
+    assert writer_events == []
+
+
+@pytest.mark.asyncio
+async def test_streamed_reasoner_coalesces_many_fragments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = "x" * 500
+    llm = RecordingJSONLLMProvider(_answer_document(answer))
+    llm.stream_chunks = list(_answer_document(answer))
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+
+    result = await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
+
+    emitted_text = "".join(event["text"] for event in writer_events)
+    assert result["draft_answer"] == answer
+    assert emitted_text == answer
+    assert len(writer_events) < 25
+
+
+@pytest.mark.asyncio
+async def test_duplicate_confidence_after_streamed_text_raises_without_more_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    streamed_answer = "x" * 40
+    llm = RecordingJSONLLMProvider("")
+    llm.stream_chunks = [
+        '{"confidence":0.95,"citations":[1],"answer":"' + streamed_answer,
+        '","confidence":0.1}',
+    ]
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+    node = make_reasoner_node(llm=llm)
+
+    with pytest.raises(ValueError, match="invalid JSON"):
+        await node(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert writer_events
+    assert "".join(event["text"] for event in writer_events) == streamed_answer
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        '{"confidence":0.95,"confidence":0.1,"citations":[1],"answer":"No leak."}',
+        '{"confidence":0.95,"citations":[1],"answer":"short","answer":"No leak."}',
+    ],
+    ids=["confidence-before-delta", "answer-before-delta"],
+)
+@pytest.mark.asyncio
+async def test_duplicate_metadata_before_delta_hands_off_without_output(
+    monkeypatch: pytest.MonkeyPatch,
+    document: str,
+) -> None:
+    llm = RecordingJSONLLMProvider(document)
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+
+    result = await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert result["draft_answer"] is None
+    assert result["handoff"] is HandoffReason.LOW_CONFIDENCE
+    assert writer_events == []
+
+
+@pytest.mark.asyncio
+async def test_duplicate_citations_before_answer_hands_off_without_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = RecordingJSONLLMProvider(
+        '{"confidence":0.95,"citations":[1],"citations":[1],"answer":"No leak."}'
+    )
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+
+    result = await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert result["draft_answer"] is None
+    assert result["handoff"] is HandoffReason.LOW_CONFIDENCE
+    assert writer_events == []
+
+
+def test_unknown_stream_keys_before_and_after_answer_are_accepted() -> None:
+    answer = 'The "answer" contains } and [brackets] without changing the result.'
+    prefix = (
+        '{"extra_before":{"answer":"}","nested":[1,{"x":"["}]},'
+        '"confidence":0.95,"citations":[1],"answer":'
+    )
+    suffix = ',"extra_after":{"answer":"}","nested":[2]}}'
+    answer_json = json.dumps(answer)
+    document = prefix + answer_json + suffix
+    parser = _AnswerStreamParser()
+    fragments = parser.feed(prefix + answer_json)
+    fragments += parser.feed(suffix)
+
+    assert not parser._invalid
+    assert "".join(fragments) == json.loads(document)["answer"].strip()
+
+
+@pytest.mark.asyncio
+async def test_stream_size_limit_before_first_delta_hands_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    oversized_prefix = '{"extra":"' + ("x" * reasoner_module._MAX_STREAM_CHARS) + '"}'
+    llm = RecordingJSONLLMProvider("")
+    llm.stream_chunks = [oversized_prefix]
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+
+    result = await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert result["draft_answer"] is None
+    assert result["handoff"] is HandoffReason.LOW_CONFIDENCE
+    assert writer_events == []
+
+
+@pytest.mark.asyncio
+async def test_stream_size_limit_after_delta_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer_prefix = '{"confidence":0.95,"citations":[1],"answer":"' + ("x" * 30)
+    overflow = "y" * (reasoner_module._MAX_STREAM_CHARS - len(answer_prefix) + 1)
+    llm = RecordingJSONLLMProvider("")
+    llm.stream_chunks = [answer_prefix, overflow]
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+
+    with pytest.raises(ValueError, match="maximum response size"):
+        await make_reasoner_node(llm=llm)(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert "".join(event["text"] for event in writer_events) == "x" * 30
+
+
+@pytest.mark.parametrize(
+    ("confidence", "citations", "expected_confidence"),
+    [
+        (0.3, [1], 0.3),
+        (0.95, [], 0.0),
+    ],
+)
+@pytest.mark.asyncio
+async def test_streamed_reasoner_rejects_low_confidence_or_empty_citations(
+    monkeypatch: pytest.MonkeyPatch,
+    confidence: float,
+    citations: list[int],
+    expected_confidence: float,
+) -> None:
+    document = json.dumps(
+        {"confidence": confidence, "citations": citations, "answer": "Must not leak."}
+    )
+    llm = RecordingJSONLLMProvider(document)
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+    node = make_reasoner_node(llm=llm, confidence_threshold=0.55)
+
+    result = await node(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert result["draft_answer"] is None
+    assert result["confidence"] == pytest.approx(expected_confidence)
+    assert result["handoff"] is HandoffReason.LOW_CONFIDENCE
+    assert writer_events == []
+
+
+@pytest.mark.asyncio
+async def test_streamed_reasoner_keeps_valid_mixed_citations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document = json.dumps(
+        {"confidence": 0.95, "citations": [1, "invalid"], "answer": "Three days."}
+    )
+    llm = RecordingJSONLLMProvider(document)
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+    node = make_reasoner_node(llm=llm)
+
+    result = await node(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert result["draft_answer"] == "Three days."
+    assert result["citations"] == [
+        {"chunk_id": "c1", "source_id": "src-1", "source_name": "FAQ.pdf"}
+    ]
+    assert result["handoff"] is None
+    assert "".join(event["text"] for event in writer_events) == result["draft_answer"]
+
+    nonstream_llm = RecordingJSONLLMProvider(document)
+    nonstream_state = _make_state(retrieved_context=[_chunk("c1")])
+    nonstream_state.channel = "whatsapp"
+    nonstream_result = await make_reasoner_node(llm=nonstream_llm)(nonstream_state)
+    assert {key: result[key] for key in ("draft_answer", "citations", "confidence", "handoff")} == {
+        key: nonstream_result[key] for key in ("draft_answer", "citations", "confidence", "handoff")
+    }
+
+
+@pytest.mark.asyncio
+async def test_streamed_reasoner_drops_invalid_citations_without_deltas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = RecordingJSONLLMProvider(
+        json.dumps({"confidence": 0.95, "citations": [999], "answer": "Must not leak."})
+    )
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+    node = make_reasoner_node(llm=llm)
+
+    result = await node(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert result["draft_answer"] is None
+    assert result["citations"] == []
+    assert result["confidence"] == 0.0
+    assert result["handoff"] is HandoffReason.LOW_CONFIDENCE
+    assert writer_events == []
+
+
+@pytest.mark.asyncio
+async def test_streamed_llm_error_before_delta_uses_existing_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = RecordingJSONLLMProvider("", error=LLMError("private provider detail"))
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+    node = make_reasoner_node(llm=llm)
+
+    result = await node(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert result["draft_answer"] is None
+    assert result["handoff"] is HandoffReason.LOW_CONFIDENCE
+    assert llm.stream_calls == 1
+    assert writer_events == []
+
+
+@pytest.mark.asyncio
+async def test_answer_first_stream_is_buffered_into_one_writer_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = "Buffered answer."
+    llm = RecordingJSONLLMProvider(_answer_document(answer, answer_first=True))
+    llm.stream_chunks = [
+        '{"answer":"Buffered answer.",',
+        '"confidence":0.95,"citations":[1]}',
+    ]
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+    node = make_reasoner_node(llm=llm)
+
+    result = await node(_make_state(retrieved_context=[_chunk("c1")]))
+
+    assert result["draft_answer"] == answer
+    assert writer_events == [{"text": answer}]
+
+
+@pytest.mark.asyncio
+async def test_malformed_stream_end_after_delta_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = RecordingJSONLLMProvider("")
+    llm.stream_chunks = [
+        '{"confidence":0.95,"citations":[1],"answer":"Partial answer long enough to flush'
+    ]
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+    node = make_reasoner_node(llm=llm)
+
+    with pytest.raises(ValueError, match="malformed JSON"):
+        await node(_make_state(retrieved_context=[_chunk("c1")]))
+    assert writer_events == [{"text": "Partial answer long enough to flush"}]
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_reasoner_uses_complete_without_writer_deltas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = RecordingJSONLLMProvider(_answer_document("WhatsApp final."))
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+    state = _make_state(retrieved_context=[_chunk("c1")])
+    state.channel = "whatsapp"
+
+    result = await make_reasoner_node(llm=llm)(state)
+
+    assert result["draft_answer"] == "WhatsApp final."
+    assert llm.complete_calls == 1
+    assert llm.stream_calls == 0
+    assert llm.requests[0].json_mode is True
+    assert writer_events == []
