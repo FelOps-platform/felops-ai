@@ -19,6 +19,7 @@ from felops.ports.llm import LLMProvider
 from felops.ports.prompts import PromptStore
 from felops.ports.retrieval import RetrievalStrategy
 from felops.ports.vector import VectorStore
+from felops.services.event_bus import EventBus
 from felops.services.ingestion.pipeline import IngestionPipeline
 from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
 from felops.services.message_service import MessageService
@@ -31,6 +32,7 @@ class Container:
     checkpointer: BaseCheckpointSaver
     graph: CompiledStateGraph
     message_service: MessageService
+    event_bus: EventBus
     embedding: EmbeddingModel | None = None
     vector_store: VectorStore | None = None
     ingestion: IngestionPipeline | None = None
@@ -46,6 +48,7 @@ def init_container(
     llm: LLMProvider | None = None,
     prompt_store: PromptStore | None = None,
     retriever: RetrievalStrategy | None = None,
+    event_bus: EventBus | None = None,
 ) -> Container:
     """Build the process-level container once.
 
@@ -55,6 +58,7 @@ def init_container(
     ``settings.embedding.to_tei_config()``.
     """
     resolved_settings = settings if settings is not None else Settings()
+    resolved_event_bus = event_bus if event_bus is not None else EventBus()
 
     resolved_prompt_store = prompt_store
     if resolved_prompt_store is None:
@@ -126,7 +130,8 @@ def init_container(
         settings=resolved_settings,
         checkpointer=graph.checkpointer,
         graph=graph,
-        message_service=MessageService(graph),
+        message_service=MessageService(graph, event_bus=resolved_event_bus),
+        event_bus=resolved_event_bus,
         embedding=resolved_embedding,
         vector_store=resolved_vector_store,
         ingestion=ingestion,
