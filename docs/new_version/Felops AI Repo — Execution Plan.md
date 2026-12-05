@@ -50,7 +50,7 @@
 | 1.6 | `customer_support` persona + wizard block (file templates) | §4.2 | A | 1 | 0.7 | Used by reasoner |
 | 1.7 | POST `/workspaces/{workspace_id}/conversations/{id}/messages` (with `agent_config`) → 202 + job\_id, asyncio task, in-memory Idempotency-Key | §2.2, §7.1 | D | 3 | 0.9 | Same key, same job |
 | 1.8 | SSE `/workspaces/{workspace_id}/conversations/{id}/events`: `message.delta`, `message.final`, in-process bus | §7.2 | D | 3 | 1.7 | Curl streams tokens |
-| 1.9 | POST `/workspaces/{workspace_id}/knowledge-sources` (S3 `ref`, AI creates `source_id`), GET status | §7.1 | D | 2 | 1.3 | Status ready |
+| 1.9 | POST `/workspaces/{workspace_id}/knowledge-sources` (Backend `source_id`, S3 `ref`), GET status | §7.1 | D | 2 | 1.3 | Status ready |
 | 1.10 | Backend tool connector + mock backend `tools/call` (6 tools), no credentials; calls carry idempotency key | §4 Backend Tool Connector | C | 4 | 0.6, 0.8 | Contract call and mock execution work |
 | 1.11 | `effective_tools(P,S)` pure function + property tests | §4.1 inv. 7 | C | 2 | 0.3 | E ⊆ P, E ⊆ S |
 | 1.12 | Catalog entries: `tool_id`, `connector_id`, description, schema, templates, version | §4.1, §7.1 | C | 2 | 0.10 | 6 entries load |
