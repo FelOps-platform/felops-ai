@@ -197,6 +197,18 @@ def test_invalid_json_schema_is_rejected_at_load() -> None:
         ToolRegistry(CatalogSnapshot.model_validate(payload), _manifest())
 
 
+@pytest.mark.parametrize(
+    ("ref", "reason"),
+    [("#/$defs/missing", "unresolvable"), ("https://example.invalid/s.json", "non-local")],
+)
+def test_broken_schema_ref_is_rejected_at_load(ref: str, reason: str) -> None:
+    payload = _catalog_payload()
+    payload["tools"][0]["parameters"] = {"$ref": ref}
+
+    with pytest.raises(ValueError, match=f"{reason} \\$ref"):
+        ToolRegistry(CatalogSnapshot.model_validate(payload), _manifest())
+
+
 # ---------------------------------------------------------------------------
 # validate_args
 # ---------------------------------------------------------------------------

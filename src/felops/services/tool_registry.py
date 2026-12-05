@@ -16,11 +16,15 @@ simply keeps those ids out of ``E``.  Argument validation uses the tool's
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+from referencing.jsonschema import DRAFT202012
 
 from felops.domain.agent import AgentRef, SubAgentSpec
 from felops.domain.state import AgentConfig, ToolCall
@@ -64,12 +68,48 @@ def _add_subagent_spec(specs: dict[str, SubAgentSpec], spec: SubAgentSpec) -> No
 
 
 def _validate_schemas(catalog: CatalogSnapshot) -> None:
-    """Fail fast when a catalog entry is not a valid JSON Schema."""
+    """Fail fast when a catalog entry is not a valid, self-contained JSON Schema."""
     for tool in catalog.tools:
         try:
             Draft202012Validator.check_schema(tool.parameters)
         except SchemaError as exc:
             raise ValueError(f"invalid JSON Schema for tool {tool.tool_id}: {exc.message}") from exc
+        _check_refs(tool.tool_id, tool.parameters)
+
+
+# Keywords whose values are instance data, not subschemas.
+_DATA_KEYWORDS = frozenset({"const", "default", "enum", "examples"})
+
+
+def _iter_refs(node: Any) -> Iterator[str]:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "$ref" and isinstance(value, str):
+                yield value
+            elif key not in _DATA_KEYWORDS:
+                yield from _iter_refs(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_refs(item)
+
+
+def _check_refs(tool_id: str, schema: Mapping[str, Any]) -> None:
+    """Reject ``$ref``s that are not local or do not resolve within *schema*.
+
+    The catalog is self-contained and the registry never fetches remote
+    schemas, so a ref that cannot be resolved here would only fail later, in
+    ``validate_args``.
+    """
+    resolver = Registry().with_resource("", DRAFT202012.create_resource(schema)).resolver()
+    for ref in _iter_refs(schema):
+        if not ref.startswith("#"):
+            raise ValueError(f"invalid JSON Schema for tool {tool_id}: non-local $ref {ref!r}")
+        try:
+            resolver.lookup(ref)
+        except Unresolvable as exc:
+            raise ValueError(
+                f"invalid JSON Schema for tool {tool_id}: unresolvable $ref {ref!r}"
+            ) from exc
 
 
 def _error_sort_key(error: ValidationError) -> tuple[tuple[str, ...], str]:
@@ -140,7 +180,8 @@ class ToolRegistry:
         """Validate *call* arguments against the tool's ``parameters`` schema.
 
         Returns a deterministic list of human-readable violations; an empty
-        list means the call is valid.  An unknown tool id is itself a violation.
+        list means the call is valid.  An unknown tool id or a schema whose
+        ``$ref`` cannot be resolved is itself a violation.
         """
         spec = self._catalog.get(call.tool_id)
         if spec is None:
@@ -150,7 +191,11 @@ class ToolRegistry:
         validator = Draft202012Validator(
             spec.parameters, format_checker=Draft202012Validator.FORMAT_CHECKER
         )
-        errors = sorted(validator.iter_errors(call.arguments), key=_error_sort_key)
+        try:
+            errors = sorted(validator.iter_errors(call.arguments), key=_error_sort_key)
+        except Unresolvable:
+            # Load-time checks reject bad refs; fail closed if one slips through.
+            return [f"schema error for {call.tool_id}: unresolvable $ref"]
         return [_format_error(error) for error in errors]
 
 
