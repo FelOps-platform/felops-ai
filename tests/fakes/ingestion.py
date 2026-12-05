@@ -41,13 +41,11 @@ class FakePipeline:
             if self.error_code is not None:
                 return IngestionResult(
                     source_id=source.source_id,
-                    agent_id=source.agent_id,
                     status=IngestionStatus.FAILED,
                     error=self.error_code,
                 )
             return IngestionResult(
                 source_id=source.source_id,
-                agent_id=source.agent_id,
                 status=IngestionStatus.READY,
                 chunks=self.chunks,
             )

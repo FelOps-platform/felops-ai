@@ -164,7 +164,7 @@ def _load_shipping_qa() -> dict[str, Any]:
     raise AssertionError("qa-001 was not found in fixtures/qa/qa_seed.jsonl")
 
 
-def _source(locale: str, *, workspace_id: str, agent_id: str, source_id: str) -> IngestionSource:
+def _source(locale: str, *, workspace_id: str, source_id: str) -> IngestionSource:
     path = ROOT / (
         "fixtures/kb/en/shipping-delivery.txt"
         if locale == "en"
@@ -178,7 +178,6 @@ def _source(locale: str, *, workspace_id: str, agent_id: str, source_id: str) ->
         ref = str(path)
     return IngestionSource(
         workspace_id=workspace_id,
-        agent_id=agent_id,
         source_id=source_id,
         type=source_type,
         name=path.name,
@@ -191,7 +190,6 @@ async def _ingested_chunk_ids(
     collection: str,
     *,
     workspace_id: str,
-    agent_id: str,
     source_id: str,
 ) -> set[str]:
     points, _ = await client.scroll(
@@ -201,7 +199,6 @@ async def _ingested_chunk_ids(
                 models.FieldCondition(
                     key="workspace_id", match=models.MatchValue(value=workspace_id)
                 ),
-                models.FieldCondition(key="agent_id", match=models.MatchValue(value=agent_id)),
                 models.FieldCondition(key="source_id", match=models.MatchValue(value=source_id)),
             ]
         ),
@@ -253,7 +250,6 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
         locale: _source(
             locale,
             workspace_id=workspace_id,
-            agent_id=agent_id,
             source_id=f"shipping-{locale}-{uuid.uuid4().hex}",
         )
         for locale in ("en", "ar")
@@ -298,7 +294,6 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
                 admin_client,
                 collection,
                 workspace_id=workspace_id,
-                agent_id=agent_id,
                 source_id=source.source_id,
             )
             assert len(ingested_ids[locale]) == result.chunks
@@ -310,7 +305,6 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
             direct_chunks = await retriever.retrieve(
                 Query(
                     text=qa["question"][locale],
-                    agent_id=agent_id,
                     source_id=sources[locale].source_id,
                     k=5,
                 ),
@@ -366,9 +360,7 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
             turn_requests = llm.requests[request_start:]
             assert turn_requests
             reasoner_request = next(
-                request
-                for request in turn_requests
-                if request.metadata.get("node") == "reasoner"
+                request for request in turn_requests if request.metadata.get("node") == "reasoner"
             )
             system_prompt = reasoner_request.messages[0].content
             assert "You are the customer support sub-agent for this business" in system_prompt

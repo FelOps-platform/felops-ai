@@ -22,9 +22,7 @@ pytestmark = pytest.mark.asyncio
 
 
 def source(kind: SourceType = SourceType.TEXT, ref: str = "hello world") -> IngestionSource:
-    return IngestionSource(
-        workspace_id="w", agent_id="a", source_id="s", type=kind, name="name", ref=ref
-    )
+    return IngestionSource(workspace_id="w", source_id="s", type=kind, name="name", ref=ref)
 
 
 def pipeline(*, model=None, store=None, **kwargs):
@@ -181,8 +179,10 @@ async def test_unexpected_value_error_propagates(failure_point):
             raise ValueError("unexpected value error")
 
     model = ValueErrorModel() if failure_point == "embedding" else FakeEmbeddingModel()
-    chunker = ValueErrorChunker() if failure_point == "chunker" else FixedSizeChunker(
-        ChunkingConfig(chunk_size=5, chunk_overlap=0)
+    chunker = (
+        ValueErrorChunker()
+        if failure_point == "chunker"
+        else FixedSizeChunker(ChunkingConfig(chunk_size=5, chunk_overlap=0))
     )
     with pytest.raises(ValueError, match="unexpected value error"):
         await IngestionPipeline(model, FakeVectorStore(), chunker=chunker).ingest(source())
@@ -202,10 +202,10 @@ async def test_upsert_failure_and_batching_idempotency():
     src = source(ref="abcdefghij")
     first = await p.ingest(src)
     assert first.status is IngestionStatus.READY and store.upsert_calls == 3
-    prior = len(store._data[("w", "a", "s")])
+    prior = len(store._data[("w", "s")])
     second = await p.ingest(src)
     assert second.content_hash == first.content_hash
-    assert len(store._data[("w", "a", "s")]) == prior
+    assert len(store._data[("w", "s")]) == prior
 
 
 @pytest.mark.parametrize("operation", ["delete", "upsert"])
@@ -453,7 +453,7 @@ async def test_reingest_shorter_content_removes_old_chunks_and_updates_hash():
     old_hash = original.content_hash
     assert original.status is IngestionStatus.READY
     updated = await p.ingest(source(ref="short"))
-    bucket = store._data[("w", "a", "s")]
+    bucket = store._data[("w", "s")]
     assert updated.status is IngestionStatus.READY
     assert updated.chunks == len(bucket) == 1
     assert updated.content_hash != old_hash
@@ -480,20 +480,20 @@ async def test_partial_upsert_failure_clears_old_chunks_and_retry_restores_all()
     )
     old = await p.ingest(source(ref="old"))
     assert old.status is IngestionStatus.READY
-    old_ids = set(store._data[("w", "a", "s")])
+    old_ids = set(store._data[("w", "s")])
     store.failure_call = store.upsert_calls + 2
     changed = source(ref="abcdefghij")
     failed = await p.ingest(changed)
     assert failed.status is IngestionStatus.FAILED
     assert failed.error is IngestionErrorCode.UPSERT_FAILED
     assert failed.retryable is True
-    partial_bucket = store._data[("w", "a", "s")]
+    partial_bucket = store._data[("w", "s")]
     assert len(partial_bucket) == 2
     assert not (old_ids & set(partial_bucket))
     store.fail_on_second = False
     retried = await p.ingest(changed)
     assert retried.status is IngestionStatus.READY
-    assert retried.chunks == len(store._data[("w", "a", "s")])
+    assert retried.chunks == len(store._data[("w", "s")])
 
 
 @pytest.mark.parametrize(

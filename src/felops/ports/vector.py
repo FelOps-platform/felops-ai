@@ -9,9 +9,9 @@ truth; ``Filter`` carries payload conditions only, and a ``workspace_id``
 key inside a filter is not part of the contract.
 
 ``NameSpace.source_id`` is required for ``upsert`` and ``delete``.  For
-``search`` it may be ``None``, meaning every source of that workspace and
-agent: chat retrieval is scoped by workspace + agent (§3.2), while a source
-remains the unit of write ownership.
+``search`` it may be ``None``, meaning every source of that workspace: chat
+retrieval is scoped by workspace (§3.2; narrowing to an agent's selected
+sources is a follow-up), while a source remains the unit of write ownership.
 """
 
 from __future__ import annotations
@@ -38,10 +38,10 @@ class VectorStore(Protocol):
     -------
     `upsert`
         Store (or replace) items under the given namespace. Requires nonblank
-        ``workspace_id``, ``agent_id``, and ``source_id``.
+        ``workspace_id`` and ``source_id``.
     `search`
         Hybrid search scoped to ``ns``, with payload filtering.  When
-        ``ns.source_id`` is ``None``, search every source of that agent.
+        ``ns.source_id`` is ``None``, search every source of that workspace.
     `delete`
         Remove items matching *flt* under ``ns``; return how many were
         removed.  The count is scoped by both ``ns`` and ``flt`` and is
@@ -49,10 +49,10 @@ class VectorStore(Protocol):
         It is best-effort under concurrent writes; stores that cannot count
         synchronously may run a follow-up query, and callers must not use the
         value for exact accounting. Requires nonblank ``workspace_id``,
-        ``agent_id``, and ``source_id``.
+        ``source_id``.
 
-    ``search`` requires nonblank ``workspace_id`` and ``agent_id``; its
-    ``source_id`` may be ``None`` to search every source of that agent.
+    ``search`` requires a nonblank ``workspace_id``; its ``source_id`` may be
+    ``None`` to search every source of that workspace.
     """
 
     async def upsert(self, ns: NameSpace, items: list[VectorItem]) -> None: ...

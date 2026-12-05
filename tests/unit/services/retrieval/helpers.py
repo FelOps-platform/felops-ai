@@ -133,7 +133,6 @@ async def seed_agent(
     doc_ids: list[str],
     *,
     workspace_id: str,
-    agent_id: str,
 ) -> None:
     """Upsert one source per fixture document, with heading-level chunks."""
     for doc_id in doc_ids:
@@ -154,5 +153,5 @@ async def seed_agent(
             )
             for index, (text, vector) in enumerate(zip(texts, vectors, strict=True))
         ]
-        ns = NameSpace(workspace_id=workspace_id, agent_id=agent_id, source_id=doc_id)
+        ns = NameSpace(workspace_id=workspace_id, source_id=doc_id)
         await store.upsert(ns, items)

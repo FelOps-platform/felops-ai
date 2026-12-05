@@ -2,9 +2,9 @@
 
 Embeds the query with the active ``EmbeddingModel``, runs a dense top-k
 search against the ``VectorStore``, and maps each ``Hit`` to a ``RetrievedChunk``
-citation.  Retrieval is agent-scoped (§3.2): a query with
-``source_id=None`` searches every source of that workspace and agent, while
-a query with a source id narrows the search to one document.
+citation.  Retrieval is workspace-scoped (§3.2): a query with ``source_id=None`` searches
+every source of the workspace, while a query with a source id narrows the
+search to one document.
 
 Hybrid retrieval (sparse BM25 + RRF) and reranking are later upgrades behind
 the same ``RetrievalStrategy`` port (P5, P8).
@@ -39,9 +39,7 @@ def _to_chunk(hit: Hit, ns: NameSpace) -> RetrievedChunk | None:
     if not isinstance(source_id, str) or not source_id.strip():
         return None
 
-    metadata = {
-        key: value for key, value in payload.items() if key in _CITATION_METADATA_FIELDS
-    }
+    metadata = {key: value for key, value in payload.items() if key in _CITATION_METADATA_FIELDS}
     return RetrievedChunk(
         chunk_id=hit.id,
         source_id=source_id,
@@ -67,7 +65,6 @@ class DenseRetriever:
         vector = await self.embedding_model.embed_query(q.text)
         ns = NameSpace(
             workspace_id=ctx.workspace_id,
-            agent_id=q.agent_id,
             source_id=q.source_id,
         )
         hits = await self.vector_store.search(

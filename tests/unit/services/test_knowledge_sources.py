@@ -27,9 +27,15 @@ def make_service(pipeline, **kwargs) -> KnowledgeSourceService:
     return KnowledgeSourceService(store=InMemorySourceStore(), pipeline=pipeline, **kwargs)
 
 
-async def submit(service, *, source_type=SourceType.TEXT, ref=ARABIC, workspace_id="w1"):
+async def submit(
+    service, *, source_id="101", source_type=SourceType.TEXT, ref=ARABIC, workspace_id="w1"
+):
     return await service.submit(
-        workspace_id=workspace_id, agent_id="12", source_type=source_type, name="faq", ref=ref
+        workspace_id=workspace_id,
+        source_id=source_id,
+        source_type=source_type,
+        name="faq",
+        ref=ref,
     )
 
 
@@ -46,30 +52,26 @@ async def test_text_source_becomes_ready():
     pipeline = FakePipeline(chunks=3)
     service = make_service(pipeline)
     record = await submit(service)
-    assert record.status is IngestionStatus.PROCESSING and record.chunks == 0
-    assert record.source_id.startswith("src_")
-    done = await finished(service, "w1", record.source_id)
+    assert record.source_id == "101" and record.status is IngestionStatus.PROCESSING
+    assert record.chunks == 0
+    done = await finished(service, "w1", "101")
     assert (done.status, done.chunks, done.error) == (IngestionStatus.READY, 3, None)
     source = pipeline.sources[0]
-    assert (source.workspace_id, source.agent_id, source.source_id) == (
-        "w1",
-        "12",
-        record.source_id,
-    )
+    assert (source.workspace_id, source.source_id) == ("w1", "101")
     assert (source.type, source.name, source.ref) == (SourceType.TEXT, "faq", ARABIC)
 
 
 async def test_failed_pipeline_result_is_stored_with_its_code():
     service = make_service(FakePipeline(error_code=IngestionErrorCode.FETCH_FAILED))
-    record = await submit(service, source_type=SourceType.TXT, ref="https://files.example/a.txt")
-    done = await finished(service, "w1", record.source_id)
+    await submit(service, source_type=SourceType.TXT, ref="https://files.example/a.txt")
+    done = await finished(service, "w1", "101")
     assert (done.status, done.chunks, done.error) == (IngestionStatus.FAILED, 0, "fetch_failed")
 
 
 async def test_pipeline_crash_marks_failed_internal_error():
     service = make_service(FakePipeline(raises=RuntimeError("boom")))
-    record = await submit(service)
-    done = await finished(service, "w1", record.source_id)
+    await submit(service)
+    done = await finished(service, "w1", "101")
     assert (done.status, done.error) == (IngestionStatus.FAILED, "internal_error")
 
 
@@ -86,26 +88,41 @@ async def test_blank_name_or_file_ref_is_rejected_at_submit(source_type, name, r
     service = make_service(pipeline)
     with pytest.raises(ValidationError):
         await service.submit(
-            workspace_id="w1", agent_id="12", source_type=source_type, name=name, ref=ref
+            workspace_id="w1", source_id="101", source_type=source_type, name=name, ref=ref
         )
     assert pipeline.sources == []
+    assert await service.get("w1", "101") is None
 
 
-async def test_workspace_isolation_and_unique_ids():
-    service = make_service(FakePipeline())
-    a = await submit(service)
-    b = await submit(service)
-    assert a.source_id != b.source_id
-    assert await service.get("w2", a.source_id) is None
-    assert await service.get("w1", a.source_id) is not None
+async def test_duplicate_submit_returns_the_existing_record_and_ingests_once():
+    pipeline = FakePipeline()
+    service = make_service(pipeline)
+    await submit(service)
+    await finished(service, "w1", "101")
+    again = await submit(service, ref="a different body is ignored")
+    assert (again.status, again.chunks) == (IngestionStatus.READY, 3)
+    assert len(pipeline.sources) == 1
+
+
+async def test_same_source_id_in_another_workspace_is_a_separate_source():
+    pipeline = FakePipeline()
+    service = make_service(pipeline)
+    await submit(service, workspace_id="w1")
+    await submit(service, workspace_id="w2")
+    await finished(service, "w1", "101")
+    await finished(service, "w2", "101")
+    assert len(pipeline.sources) == 2
+    assert await service.get("w3", "101") is None
 
 
 async def test_ingestion_concurrency_is_capped():
     pipeline = FakePipeline(delay=0.02)
     service = make_service(pipeline, max_concurrency=2)
-    records = [await submit(service) for _ in range(6)]
-    for record in records:
-        await finished(service, "w1", record.source_id)
+    ids = [str(n) for n in range(1, 7)]
+    for source_id in ids:
+        await submit(service, source_id=source_id)
+    for source_id in ids:
+        await finished(service, "w1", source_id)
     assert pipeline.peak == 2
 
 
@@ -126,18 +143,17 @@ async def test_close_cancels_running_ingestion():
 
 async def test_store_update_ignores_a_deleted_record():
     store = InMemorySourceStore()
-    await store.update("w1", "src_missing", status=IngestionStatus.READY)  # must not raise
-    assert await store.get("w1", "src_missing") is None
+    await store.update("w1", "999", status=IngestionStatus.READY)  # must not raise
+    assert await store.get("w1", "999") is None
 
 
 async def test_store_update_validates_changes():
     store = InMemorySourceStore()
-    record = KnowledgeSource(
-        source_id="s", workspace_id="w1", agent_id="12", type=SourceType.TEXT, name="n"
+    await store.add(
+        KnowledgeSource(source_id="101", workspace_id="w1", type=SourceType.TEXT, name="n")
     )
-    await store.add(record)
     with pytest.raises(ValidationError):
-        await store.update("w1", "s", chunks=-1)
+        await store.update("w1", "101", chunks=-1)
 
 
 def real_service():
@@ -152,15 +168,15 @@ def real_service():
 
 async def test_real_pipeline_text_source_is_ready_and_scoped():
     service, store = real_service()
-    record = await submit(service)
-    done = await finished(service, "w1", record.source_id)
+    await submit(service)
+    done = await finished(service, "w1", "101")
     assert done.status is IngestionStatus.READY and done.chunks >= 1
-    assert len(store._data[("w1", "12", record.source_id)]) == done.chunks
+    assert len(store._data[("w1", "101")]) == done.chunks
 
 
 async def test_real_pipeline_pdf_is_unsupported():
     service, store = real_service()
-    record = await submit(service, source_type=SourceType.PDF, ref="https://files.example/a.pdf")
-    done = await finished(service, "w1", record.source_id)
+    await submit(service, source_type=SourceType.PDF, ref="https://files.example/a.pdf")
+    done = await finished(service, "w1", "101")
     assert (done.status, done.error) == (IngestionStatus.FAILED, "unsupported_type")
     assert store.upsert_calls == 0

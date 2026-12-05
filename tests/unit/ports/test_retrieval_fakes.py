@@ -10,7 +10,7 @@ from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
 from tests.fakes.retrieval import FakeEmbeddingModel, FakeVectorStore
 
-NS = NameSpace(workspace_id="ws", agent_id="agent", source_id="source")
+NS = NameSpace(workspace_id="ws", source_id="source")
 
 
 def _filter(**fields: object) -> Filter:
@@ -76,37 +76,33 @@ async def test_vector_store_upsert_cosine_search_filter_and_delete() -> None:
 @pytest.mark.asyncio
 async def test_vector_store_namespaces_are_isolated() -> None:
     store = FakeVectorStore()
-    other = NameSpace(workspace_id="elsewhere", agent_id="agent", source_id="source")
+    other = NameSpace(workspace_id="elsewhere", source_id="source")
     await store.upsert(NS, [_item("one", [1.0], text="one")])
     assert await store.search(other, HybridQuery(text="q", vector={"dense": [1.0]}), k=2) == []
 
 
 @pytest.mark.asyncio
-async def test_vector_store_agent_and_source_namespaces_are_isolated() -> None:
+async def test_vector_store_source_namespaces_are_isolated() -> None:
     store = FakeVectorStore()
-    other_agent = NameSpace(workspace_id="ws", agent_id="other-agent", source_id="source")
-    other_source = NameSpace(workspace_id="ws", agent_id="agent", source_id="other-source")
+    other_source = NameSpace(workspace_id="ws", source_id="other-source")
     query = HybridQuery(text="q", vector={"dense": [1.0]})
     await store.upsert(NS, [_item("one", [1.0], text="one")])
 
-    assert await store.search(other_agent, query, k=2) == []
     assert await store.search(other_source, query, k=2) == []
 
 
 @pytest.mark.asyncio
-async def test_vector_store_without_source_searches_all_agent_sources() -> None:
+async def test_vector_store_without_source_searches_all_workspace_sources() -> None:
     store = FakeVectorStore()
-    source_a = NameSpace(workspace_id="ws", agent_id="agent", source_id="a")
-    source_b = NameSpace(workspace_id="ws", agent_id="agent", source_id="b")
-    other_agent = NameSpace(workspace_id="ws", agent_id="other-agent", source_id="a")
-    other_workspace = NameSpace(workspace_id="elsewhere", agent_id="agent", source_id="a")
+    source_a = NameSpace(workspace_id="ws", source_id="a")
+    source_b = NameSpace(workspace_id="ws", source_id="b")
+    other_workspace = NameSpace(workspace_id="elsewhere", source_id="a")
     await store.upsert(source_a, [_item("a", [1.0], text="a")])
     await store.upsert(source_b, [_item("b", [1.0], text="b")])
-    await store.upsert(other_agent, [_item("other-agent", [1.0], text="x")])
     await store.upsert(other_workspace, [_item("other-workspace", [1.0], text="y")])
 
-    agent_ns = NameSpace(workspace_id="ws", agent_id="agent")
-    hits = await store.search(agent_ns, HybridQuery(text="q", vector={"dense": [1.0]}), k=10)
+    workspace_ns = NameSpace(workspace_id="ws")
+    hits = await store.search(workspace_ns, HybridQuery(text="q", vector={"dense": [1.0]}), k=10)
 
     assert {hit.id for hit in hits} == {"a", "b"}
 
@@ -114,7 +110,7 @@ async def test_vector_store_without_source_searches_all_agent_sources() -> None:
 @pytest.mark.asyncio
 async def test_fake_vector_store_rejects_source_less_writes() -> None:
     store = FakeVectorStore()
-    ns = NameSpace(workspace_id="ws", agent_id="agent", source_id=None)
+    ns = NameSpace(workspace_id="ws", source_id=None)
 
     with pytest.raises(ValueError, match="source_id"):
         await store.upsert(ns, [_item("one", [1.0])])
@@ -125,14 +121,14 @@ async def test_fake_vector_store_rejects_source_less_writes() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("workspace_id", "agent_id", "field"),
-    [("", "agent", "workspace_id"), ("ws", " ", "agent_id")],
+    ("workspace_id", "field"),
+    [("", "workspace_id")],
 )
 async def test_fake_vector_store_rejects_blank_constructed_write_scope(
-    workspace_id: str, agent_id: str, field: str
+    workspace_id: str, field: str
 ) -> None:
     store = FakeVectorStore()
-    ns = NameSpace.model_construct(workspace_id=workspace_id, agent_id=agent_id, source_id="source")
+    ns = NameSpace.model_construct(workspace_id=workspace_id, source_id="source")
 
     with pytest.raises(ValueError, match=field):
         await store.upsert(ns, [_item("one", [1.0])])
@@ -144,7 +140,7 @@ async def test_fake_vector_store_rejects_blank_constructed_write_scope(
 @pytest.mark.asyncio
 async def test_fake_vector_store_source_less_search_succeeds() -> None:
     store = FakeVectorStore()
-    ns = NameSpace(workspace_id="ws", agent_id="agent", source_id=None)
+    ns = NameSpace(workspace_id="ws", source_id=None)
     query = HybridQuery(text="q", vector={"dense": [1.0]})
 
     assert await store.search(ns, query, k=10) == []

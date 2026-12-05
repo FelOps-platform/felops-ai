@@ -1,9 +1,8 @@
-"""Knowledge-source records and background ingestion (contract §6.1 and §6.2)."""
+"""Knowledge-source records and background ingestion (contract §6.2 and §6.3)."""
 
 from __future__ import annotations
 
 import asyncio
-from uuid import uuid4
 
 from felops.domain.ingestion import IngestionSource, IngestionStatus, SourceType
 from felops.domain.knowledge_source import KnowledgeSource
@@ -19,8 +18,14 @@ class InMemorySourceStore:
     def __init__(self) -> None:
         self._items: dict[tuple[str, str], KnowledgeSource] = {}
 
-    async def add(self, source: KnowledgeSource) -> None:
-        self._items[(source.workspace_id, source.source_id)] = source
+    async def add(self, source: KnowledgeSource) -> tuple[KnowledgeSource, bool]:
+        """Insert if absent. Returns the stored record and whether this call created it."""
+        key = (source.workspace_id, source.source_id)
+        existing = self._items.get(key)
+        if existing is not None:
+            return existing, False
+        self._items[key] = source
+        return source, True
 
     async def get(self, workspace_id: str, source_id: str) -> KnowledgeSource | None:
         return self._items.get((workspace_id, source_id))
@@ -49,14 +54,12 @@ class KnowledgeSourceService:
         self._tasks: set[asyncio.Task[None]] = set()
 
     async def submit(
-        self, *, workspace_id: str, agent_id: str, source_type: SourceType, name: str, ref: str
+        self, *, workspace_id: str, source_id: str, source_type: SourceType, name: str, ref: str
     ) -> KnowledgeSource:
-        source_id = f"src_{uuid4().hex}"
         # Raises pydantic.ValidationError for a blank name or a blank ref on a non-text source.
         # It runs before anything is stored, so a bad request leaves no record behind.
         source = IngestionSource(
             workspace_id=workspace_id,
-            agent_id=agent_id,
             source_id=source_id,
             type=source_type,
             name=name,
@@ -65,15 +68,16 @@ class KnowledgeSourceService:
         record = KnowledgeSource(
             source_id=source_id,
             workspace_id=workspace_id,
-            agent_id=agent_id,
             type=source_type,
             name=name,
         )
-        await self._store.add(record)
+        stored, created = await self._store.add(record)
+        if not created:  # the Backend retried a request whose 202 was lost (contract §10)
+            return stored
         task = asyncio.create_task(self._run(record, source))
         self._tasks.add(task)  # keep a reference so the task is not garbage-collected mid-run
         task.add_done_callback(self._tasks.discard)
-        return record  # initial snapshot: status "processing"
+        return stored  # initial snapshot: status "processing"
 
     async def get(self, workspace_id: str, source_id: str) -> KnowledgeSource | None:
         return await self._store.get(workspace_id, source_id)

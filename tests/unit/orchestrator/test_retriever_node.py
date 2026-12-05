@@ -48,7 +48,7 @@ def _chunk(
 
 class TestRetrievalCall:
     @pytest.mark.asyncio
-    async def test_scopes_query_with_workspace_and_agent(self):
+    async def test_scopes_query_with_workspace(self):
         fake = FakeRetriever([_chunk("c1", "src-1", score=0.9)])
         node = make_retriever_node(fake)
         state = _state("how much is delivery", workspace_id="ws-a", agent_id="agent-b")
@@ -59,7 +59,6 @@ class TestRetrievalCall:
         query, ctx = fake.calls[0]
         assert isinstance(query, Query)
         assert query.text == "how much is delivery"
-        assert query.agent_id == state.agent_id
         assert query.k == 5
         assert query.source_id is None
         assert query.filter == Filter()

@@ -78,7 +78,6 @@ async def test_grounded_question_emits_retrieval_and_final_events(text, source_t
             )
         ],
         workspace_id="ws-e2e",
-        agent_id="agent-e2e",
     )
     llm = JsonAnswerLLM()
     graph = build_graph(
@@ -113,7 +112,6 @@ async def test_grounded_question_emits_retrieval_and_final_events(text, source_t
     assert positions[-1] < system_prompt.index("Answer the customer")
     assert system_prompt.index("Answer the customer") < system_prompt.index("[1] chunk_id=")
     query, context = retriever.calls[0]
-    assert query.agent_id == state.agent_id
     assert context.workspace_id == state.workspace_id
     traces = {event.event_type: event.data for event in result["execution_trace"]}
     assert traces["retrieval.completed"]["chunk_count"] == 1

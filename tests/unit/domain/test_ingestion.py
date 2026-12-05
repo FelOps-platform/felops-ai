@@ -22,7 +22,6 @@ from felops.ports.ingestion import Chunker, TextFetcher
 def source(**overrides: object) -> IngestionSource:
     values: dict[str, object] = {
         "workspace_id": "ws-1",
-        "agent_id": "agent-1",
         "source_id": "source-1",
         "type": SourceType.TXT,
         "name": "notes",
@@ -45,7 +44,7 @@ def chunk(**overrides: object) -> TextChunk:
     return TextChunk(**values)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("field", ["workspace_id", "agent_id", "source_id", "name"])
+@pytest.mark.parametrize("field", ["workspace_id", "source_id", "name"])
 @pytest.mark.parametrize("value", ["", "   ", "\t\n"])
 def test_source_rejects_blank_required_strings(field: str, value: str) -> None:
     with pytest.raises(ValidationError):
@@ -152,7 +151,7 @@ def test_chunking_config_rejects_invalid_size_or_overlap(values: dict[str, int])
 
 
 def test_ingestion_result_defaults_and_frozen() -> None:
-    result = IngestionResult(source_id="s", agent_id="a", status=IngestionStatus.PROCESSING)
+    result = IngestionResult(source_id="s", status=IngestionStatus.PROCESSING)
     assert result.chunks == 0
     assert result.content_hash is None
     assert result.error is None
@@ -162,11 +161,9 @@ def test_ingestion_result_defaults_and_frozen() -> None:
 
 def test_ingestion_result_validates_counts_and_strings() -> None:
     with pytest.raises(ValidationError):
-        IngestionResult(
-            source_id="s", agent_id="a", status=IngestionStatus.READY, chunks=-1
-        )
+        IngestionResult(source_id="s", status=IngestionStatus.READY, chunks=-1)
     with pytest.raises(ValidationError):
-        IngestionResult(source_id=" ", agent_id="a", status=IngestionStatus.READY)
+        IngestionResult(source_id=" ", status=IngestionStatus.READY)
 
 
 @pytest.mark.parametrize(
@@ -183,7 +180,7 @@ def test_ingestion_result_rejects_invalid_status_invariants(
     values: dict[str, object],
 ) -> None:
     with pytest.raises(ValidationError):
-        IngestionResult(source_id="s", agent_id="a", **values)  # type: ignore[arg-type]
+        IngestionResult(source_id="s", **values)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -199,7 +196,6 @@ def test_ingestion_result_rejects_retryable_non_failed_status(
     with pytest.raises(ValidationError):
         IngestionResult(
             source_id="s",
-            agent_id="a",
             status=status,
             retryable=True,
             **extra,
@@ -207,15 +203,10 @@ def test_ingestion_result_rejects_retryable_non_failed_status(
 
 
 def test_ingestion_result_accepts_each_status_with_valid_invariants() -> None:
-    processing = IngestionResult(
-        source_id="s", agent_id="a", status=IngestionStatus.PROCESSING
-    )
-    ready = IngestionResult(
-        source_id="s", agent_id="a", status=IngestionStatus.READY, chunks=1
-    )
+    processing = IngestionResult(source_id="s", status=IngestionStatus.PROCESSING)
+    ready = IngestionResult(source_id="s", status=IngestionStatus.READY, chunks=1)
     failed = IngestionResult(
         source_id="s",
-        agent_id="a",
         status=IngestionStatus.FAILED,
         error=IngestionErrorCode.FETCH_FAILED,
     )
@@ -227,7 +218,6 @@ def test_ingestion_result_accepts_each_status_with_valid_invariants() -> None:
 def test_ingestion_result_accepts_error_and_content_hash() -> None:
     result = IngestionResult(
         source_id="s",
-        agent_id="a",
         status=IngestionStatus.FAILED,
         error=IngestionErrorCode.FETCH_FAILED,
         content_hash="hash",
@@ -250,8 +240,13 @@ def test_ingestion_enums_have_expected_values() -> None:
     assert [item.value for item in SourceType] == ["text", "txt", "url", "pdf", "docx"]
     assert [item.value for item in IngestionStatus] == ["processing", "ready", "failed"]
     assert [item.value for item in IngestionErrorCode] == [
-        "fetch_failed", "unsupported_type", "empty_content", "parse_failed",
-        "embed_failed", "upsert_failed", "validation_error",
+        "fetch_failed",
+        "unsupported_type",
+        "empty_content",
+        "parse_failed",
+        "embed_failed",
+        "upsert_failed",
+        "validation_error",
     ]
 
 

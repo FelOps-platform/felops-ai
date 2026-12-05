@@ -38,7 +38,7 @@ class FixedSizeChunker:
         result: list[TextChunk] = []
         for idx, (start, end, value) in enumerate(slices):
             identity = (
-                f"{source.workspace_id}|{source.agent_id}|{source.source_id}|"
+                f"{source.workspace_id}|{source.source_id}|"
                 f"{content_hash}|{CHUNKER_VERSION}|{self.config.chunk_size}|"
                 f"{self.config.chunk_overlap}|{idx}|{start}|{end}"
             )

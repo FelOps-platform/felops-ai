@@ -90,15 +90,15 @@ def test_satisfies_retrieval_strategy_port() -> None:
 
 
 @pytest.mark.asyncio
-async def test_embeds_the_query_once_and_searches_the_agent_namespace() -> None:
+async def test_embeds_the_query_once_and_searches_the_workspace_namespace() -> None:
     retriever, embedding, store = _retriever()
 
-    await retriever.retrieve(Query(text="delivery cost", agent_id="ag-1"), _CTX)
+    await retriever.retrieve(Query(text="delivery cost"), _CTX)
 
     assert embedding.queries == ["delivery cost"]
     assert len(store.calls) == 1
     ns, query, k = store.calls[0]
-    assert ns == NameSpace(workspace_id="ws-1", agent_id="ag-1", source_id=None)
+    assert ns == NameSpace(workspace_id="ws-1", source_id=None)
     assert query.text == "delivery cost"
     assert query.vector == embedding.vector
     assert k == 8
@@ -109,7 +109,7 @@ async def test_narrows_to_one_source_when_given() -> None:
     retriever, _, store = _retriever()
 
     await retriever.retrieve(
-        Query(text="delivery", agent_id="ag-1", source_id="shipping-delivery", k=3),
+        Query(text="delivery", source_id="shipping-delivery", k=3),
         _CTX,
     )
 
@@ -123,7 +123,7 @@ async def test_passes_the_payload_filter_through() -> None:
     retriever, _, store = _retriever()
     flt = Filter(must=[{"key": "language", "match": {"value": "en"}}])
 
-    await retriever.retrieve(Query(text="delivery", agent_id="ag-1", filter=flt), _CTX)
+    await retriever.retrieve(Query(text="delivery", filter=flt), _CTX)
 
     assert store.calls[0][1].filter == flt
 
@@ -132,7 +132,7 @@ async def test_passes_the_payload_filter_through() -> None:
 async def test_maps_hits_to_citations() -> None:
     retriever, _, _ = _retriever(hits=[_hit()])
 
-    chunks = await retriever.retrieve(Query(text="delivery", agent_id="ag-1"), _CTX)
+    chunks = await retriever.retrieve(Query(text="delivery"), _CTX)
 
     assert len(chunks) == 1
     chunk = chunks[0]
@@ -154,7 +154,6 @@ async def test_citation_metadata_excludes_internal_and_content_fields() -> None:
         payload={
             "text": "body",
             "source_id": "source-1",
-            "agent_id": "agent-1",
             "workspace_id": "workspace-1",
             "source_type": "document",
             "source_name": "guide.txt",
@@ -169,7 +168,7 @@ async def test_citation_metadata_excludes_internal_and_content_fields() -> None:
     )
     retriever, _, _ = _retriever(hits=[hit])
 
-    chunks = await retriever.retrieve(Query(text="q", agent_id="ag-1"), _CTX)
+    chunks = await retriever.retrieve(Query(text="q"), _CTX)
 
     assert len(chunks) == 1
     assert chunks[0].metadata == {
@@ -193,7 +192,7 @@ async def test_citation_metadata_allows_partial_or_empty_allowlisted_fields() ->
     )
     retriever, _, _ = _retriever(hits=[partial, empty])
 
-    chunks = await retriever.retrieve(Query(text="q", agent_id="ag-1", k=2), _CTX)
+    chunks = await retriever.retrieve(Query(text="q", k=2), _CTX)
 
     assert [chunk.metadata for chunk in chunks] == [{"chunk_index": 4}, {}]
 
@@ -203,20 +202,16 @@ async def test_falls_back_to_the_namespace_source_id() -> None:
     hit = Hit(id="c", score=1.0, payload={"text": "body"})
     retriever, _, _ = _retriever(hits=[hit])
 
-    chunks = await retriever.retrieve(
-        Query(text="q", agent_id="ag-1", source_id="src-1"), _CTX
-    )
+    chunks = await retriever.retrieve(Query(text="q", source_id="src-1"), _CTX)
 
     assert chunks[0].source_id == "src-1"
 
 
 @pytest.mark.asyncio
 async def test_orders_by_score_descending_and_caps_at_k() -> None:
-    retriever, _, _ = _retriever(
-        hits=[_hit("low", 0.1), _hit("high", 0.9), _hit("mid", 0.5)]
-    )
+    retriever, _, _ = _retriever(hits=[_hit("low", 0.1), _hit("high", 0.9), _hit("mid", 0.5)])
 
-    chunks = await retriever.retrieve(Query(text="q", agent_id="ag-1", k=2), _CTX)
+    chunks = await retriever.retrieve(Query(text="q", k=2), _CTX)
 
     assert [chunk.chunk_id for chunk in chunks] == ["high", "mid"]
 
@@ -232,7 +227,7 @@ async def test_skips_hits_without_text_or_source() -> None:
         ]
     )
 
-    chunks = await retriever.retrieve(Query(text="q", agent_id="ag-1"), _CTX)
+    chunks = await retriever.retrieve(Query(text="q"), _CTX)
 
     assert [chunk.chunk_id for chunk in chunks] == ["good"]
 
@@ -241,7 +236,7 @@ async def test_skips_hits_without_text_or_source() -> None:
 async def test_empty_search_returns_empty() -> None:
     retriever, _, _ = _retriever(hits=[])
 
-    assert await retriever.retrieve(Query(text="q", agent_id="ag-1"), _CTX) == []
+    assert await retriever.retrieve(Query(text="q"), _CTX) == []
 
 
 @pytest.mark.asyncio
@@ -249,7 +244,7 @@ async def test_embedding_errors_propagate() -> None:
     retriever, _, store = _retriever(embedding_error=RuntimeError("tei down"))
 
     with pytest.raises(RuntimeError, match="tei down"):
-        await retriever.retrieve(Query(text="q", agent_id="ag-1"), _CTX)
+        await retriever.retrieve(Query(text="q"), _CTX)
     assert store.calls == []
 
 
@@ -258,7 +253,7 @@ async def test_store_errors_propagate() -> None:
     retriever, _, _ = _retriever(store_error=RuntimeError("qdrant down"))
 
     with pytest.raises(RuntimeError, match="qdrant down"):
-        await retriever.retrieve(Query(text="q", agent_id="ag-1"), _CTX)
+        await retriever.retrieve(Query(text="q"), _CTX)
 
 
 def test_stubs_satisfy_their_ports() -> None:

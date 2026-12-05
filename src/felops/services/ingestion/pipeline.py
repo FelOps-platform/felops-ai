@@ -61,7 +61,6 @@ class IngestionPipeline:
     ) -> IngestionResult:
         return IngestionResult(
             source_id=source.source_id,
-            agent_id=source.agent_id,
             status=IngestionStatus.FAILED,
             error=error,
             retryable=retryable,
@@ -147,7 +146,6 @@ class IngestionPipeline:
                     payload={
                         "text": chunk.text,
                         "source_id": source.source_id,
-                        "agent_id": source.agent_id,
                         "workspace_id": source.workspace_id,
                         "source_type": source.type.value,
                         "source_name": source.name,
@@ -164,7 +162,6 @@ class IngestionPipeline:
             try:
                 ns = NameSpace(
                     workspace_id=source.workspace_id,
-                    agent_id=source.agent_id,
                     source_id=source.source_id,
                 )
             except ValueError as exc:
@@ -199,7 +196,6 @@ class IngestionPipeline:
                     ) from exc
             return IngestionResult(
                 source_id=source.source_id,
-                agent_id=source.agent_id,
                 status=IngestionStatus.READY,
                 chunks=len(items),
                 content_hash=content_hash,
