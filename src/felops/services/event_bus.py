@@ -17,6 +17,12 @@ class EventBus:
 
     Single-process only: state lives in this process's event loop, so run exactly one API
     worker (Design §2.2).
+
+    Deltas may fill only half of a subscriber's queue and are skipped for that
+    subscriber past that point; a subscriber that cannot take any other event is
+    disconnected so it can reconnect with ``Last-Event-ID``. Sequences stay
+    monotonic per conversation within the process, even after the conversation
+    is forgotten by the LRU cap.
     """
 
     def __init__(
@@ -35,8 +41,12 @@ class EventBus:
 
         self._max_history = max_history_per_conversation
         self._max_queue = max_subscriber_queue
+        self._delta_room = max(1, max_subscriber_queue // 2)
         self._max_conversations = max_conversations
         self._seq: OrderedDict[tuple[str, str], int] = OrderedDict()
+        # Highest seq of any forgotten conversation. A conversation that comes
+        # back continues above it, so no seq is reused within the process.
+        self._evicted_seq_floor = 0
         self._history: dict[tuple[str, str], deque[EventEnvelope]] = {}
         self._subscribers: dict[tuple[str, str], set[asyncio.Queue[EventEnvelope | None]]] = {}
         self._closed = False
@@ -68,7 +78,7 @@ class EventBus:
                 break
             if key == keep or key in self._subscribers:
                 continue
-            del self._seq[key]
+            self._evicted_seq_floor = max(self._evicted_seq_floor, self._seq.pop(key))
             self._history.pop(key, None)
 
     def publish(
@@ -84,7 +94,7 @@ class EventBus:
     ) -> EventEnvelope:
         """Create and publish an event, assigning a sequence per conversation."""
         key = (workspace_id, conversation_id)
-        seq = self._seq.get(key, 0) + 1
+        seq = self._seq.get(key, self._evicted_seq_floor) + 1
         envelope = EventEnvelope(
             seq=seq,
             type=event_type,
@@ -113,6 +123,11 @@ class EventBus:
             history.append(envelope)
 
         for queue in list(self._subscribers.get(key, ())):
+            # Deltas may fill only half a queue, keeping room for the events that
+            # follow. message.final carries the full text, so a reader behind on
+            # deltas only misses chunks; one that cannot take other events is dropped.
+            if event_type is EventType.MESSAGE_DELTA and queue.qsize() >= self._delta_room:
+                continue
             try:
                 queue.put_nowait(envelope)
             except asyncio.QueueFull:

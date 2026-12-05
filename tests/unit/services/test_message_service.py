@@ -893,3 +893,31 @@ async def test_error_event_retryability_is_conservative_and_sanitized(
     assert event.data["retryable"] is expected_retryable
     assert event.data["message"] == "Internal error"
     assert str(exc) not in repr(event.data)
+
+
+@pytest.mark.asyncio
+async def test_reply_longer_than_subscriber_queue_still_reaches_reader() -> None:
+    text = "word " * 300
+    final = TraceEvent(
+        event_type=EventType.MESSAGE_FINAL.value,
+        data={"message_id": "message-1", "text": text, "citations": []},
+    )
+    bus = EventBus(max_subscriber_queue=8)
+    graph = _make_graph(_stream_updates({"responder": {"execution_trace": [final]}}))
+    service = MessageService(graph, event_bus=bus)
+    received: list[EventEnvelope] = []
+
+    async def _read() -> None:
+        async for envelope in bus.subscribe("ws-1", "conv-1"):
+            received.append(envelope)
+            if envelope.type is EventType.MESSAGE_FINAL:
+                return
+
+    reader = asyncio.create_task(_read())
+    await asyncio.sleep(0)
+    await _submit(service, graph)
+    await _drain_tasks(service)
+    await asyncio.wait_for(reader, timeout=1)
+
+    assert received[-1].type is EventType.MESSAGE_FINAL
+    assert received[-1].data["text"] == text

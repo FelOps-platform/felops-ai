@@ -314,3 +314,11 @@ async def test_invalid_subscriber_limits_raise_value_error() -> None:
         EventBus(max_conversations=0)
     with pytest.raises(ValueError):
         await anext(EventBus().subscribe("ws", "c", keepalive_seconds=0))
+
+
+def test_forgotten_conversation_never_reuses_a_sequence() -> None:
+    bus = EventBus(max_conversations=1)
+    used = [_publish(bus).seq for _ in range(3)]
+    _publish(bus, conversation_id="conv-2")
+
+    assert _publish(bus).seq > max(used)
