@@ -260,7 +260,7 @@ class ToolCallRequest(BaseModel, frozen=True):
     idem_key: _NonEmptyStr
     conversation_id: _NonEmptyStr | None = None
     preview: bool = False
-    side_effect_class: SideEffectClass = SideEffectClass.READ_ONLY
+    side_effect_class: SideEffectClass
 
     @model_validator(mode="after")
     def _check_preview_and_conversation(self) -> ToolCallRequest:

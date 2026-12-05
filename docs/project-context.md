@@ -35,8 +35,9 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   prompts root exists, LiteLLM when a real key and provider are set, TEI embeddings and Qdrant when
   their URLs are set, `BackendConnector` when `BACKEND__URL` and `AUTH__AI_IDENTITY_TOKEN` are set,
   a dense retriever over embeddings/vector store, and an ingestion pipeline (HTTP fetcher, fixed-size
-  chunker). It does not yet wire Tool Registry or Executor
-  ([#148](https://github.com/FelOps-platform/felops-ai/issues/148) wired the Backend connector).
+  chunker). It does not yet wire Tool Registry or Executor, and no runtime
+  node or route calls `container.connector` yet
+  ([#148](https://github.com/FelOps-platform/felops-ai/issues/148) remains in progress: it wired `BackendConnector` and `container.connector`, while runtime invocation waits on #131–#136 / task 2.4).
 - **Settings** ([`settings.py`](../src/felops/app/settings.py)): priority is constructor arguments,
   environment (nested with `__`), the root `.env`, then [`config/default.yaml`](../config/default.yaml)
   ([#145](https://github.com/FelOps-platform/felops-ai/pull/145)). Groups: `embedding`, `vector`,
@@ -148,10 +149,11 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## In flight
 
-- **[#148](https://github.com/FelOps-platform/felops-ai/issues/148)**: routed tool execution through
+- **[#148](https://github.com/FelOps-platform/felops-ai/issues/148) (still open / in progress)**: routed tool execution through
   `BackendConnector` and `mocks/mock_backend` (`POST /internal/workspaces/{workspace_id}/tools/call`),
   added `settings.backend` / `AUTH__AI_IDENTITY_TOKEN`, wired `container.connector`, and retired
   `McpConnector` and `mocks/mock_mcp/` ([ADR-0003](adr/ADR-0003-backend-executes-tool-calls.md)).
+  No runtime caller invokes `container.connector` yet; end-to-end tool calls and approval resume stay open until `ToolRegistry`, `PolicyEngine`, and `Executor` are wired (#131–#136, task 2.4).
 - **[#144](https://github.com/FelOps-platform/felops-ai/pull/144)** (task 1.8) and the stacked
   **[#131](https://github.com/FelOps-platform/felops-ai/pull/131)–[#136](https://github.com/FelOps-platform/felops-ai/pull/136)** (tasks 2.1, 2.3, 3.3, 2.2, 3.6, 3.7) are open; see
   the tables above.

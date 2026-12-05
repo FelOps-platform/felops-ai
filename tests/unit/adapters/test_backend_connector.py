@@ -390,45 +390,8 @@ async def test_202_running_exhausting_polls_returns_retryable_failure_never_succ
 
 
 # ---------------------------------------------------------------------------
-# Approval resume and preview flows (AC #4, #5)
+# Preview flows (AC #5)
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_approval_gate_defers_backend_call_until_approved_resume() -> None:
-    app = _backend_app()
-    adapter, client = await _open_connector(app)
-    try:
-        # While approval is pending, no Backend execution call occurs.
-        assert app.state.mock_backend.tool_calls == []
-
-        # After approval resumes from checkpoint, the exact call hits the Backend route.
-        resumed = _make_request(
-            "refund_order",
-            "shopify",
-            agent_id="12",
-            conversation_id="456",
-            call_id="call_refund_1",
-            arguments={
-                "order_number": "#1042",
-                "amount": 120.0,
-                "reason": "damaged_on_arrival",
-            },
-            idem_key="idem-approved-refund-1",
-            side_effect_class=SideEffectClass.SIDE_EFFECTING,
-        )
-        result = await adapter.call(resumed, _WS1)
-    finally:
-        await client.aclose()
-
-    assert result.status == "succeeded"
-    assert result.data is not None
-    assert result.data["refund_id"] == "RFD-3081"
-    recorded = app.state.mock_backend.tool_calls
-    assert len(recorded) == 1
-    assert recorded[0]["callId"] == "call_refund_1"
-    assert recorded[0]["conversationId"] == 456
-    assert recorded[0]["idempotencyKey"] == "idem-approved-refund-1"
 
 
 @pytest.mark.asyncio
