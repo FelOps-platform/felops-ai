@@ -226,6 +226,10 @@ def test_list_files_exposes_all_bilingual_kb_refs(client: TestClient) -> None:
     files = response.json()["files"]
     assert len(files) == 10
     assert {entry["locale"] for entry in files} == {"en", "ar"}
+    source_ids = [entry["source_id"] for entry in files]
+    assert all(isinstance(source_id, int) for source_id in source_ids)
+    assert len(source_ids) == len(set(source_ids))
+    assert all(isinstance(entry["description"], str) and entry["description"] for entry in files)
     assert all(entry["type"] == "txt" for entry in files)
     assert all("/files/" in entry["ref"] for entry in files)
 

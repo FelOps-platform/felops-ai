@@ -201,14 +201,19 @@ def _matches_bearer_token(
     return hmac.compare_digest(presented.encode("utf-8"), expected_token.encode("utf-8"))
 
 
-def _build_file_entry(doc: dict[str, Any], locale: str, base_url: str) -> dict[str, str]:
+def _build_file_entry(
+    source_id: int, doc: dict[str, Any], locale: str, base_url: str
+) -> dict[str, Any]:
     rel_path = Path(doc[f"{locale}_path"])
     filename = rel_path.name
+    title = doc[f"title_{locale}"]
     return {
+        "source_id": source_id,
         "doc_id": doc["doc_id"],
         "locale": locale,
-        "title": doc[f"title_{locale}"],
+        "title": title,
         "name": filename,
+        "description": title,
         "type": "txt",
         "ref": f"{base_url}/files/{locale}/{filename}",
     }
@@ -231,8 +236,7 @@ class _MockBackendState:
             else None
         )
         self.disconnected_connectors = {
-            ws: set(connectors)
-            for ws, connectors in (config.disconnected_connectors or {}).items()
+            ws: set(connectors) for ws, connectors in (config.disconnected_connectors or {}).items()
         }
         self.failures = dict(config.failures or {})
         self.running_responses = dict(config.running_responses or {})
@@ -275,13 +279,13 @@ class _MockBackendState:
     def load_fixture(self, filename: str) -> dict[str, Any]:
         return _load_json(self.fixtures_dir / filename)
 
-    def list_files(self, request: Request) -> dict[str, list[dict[str, str]]]:
+    def list_files(self, request: Request) -> dict[str, list[dict[str, Any]]]:
         manifest = _load_json(self.kb_dir / "manifest.json")
         base_url = str(request.base_url).rstrip("/")
+        pairs = [(doc, locale) for doc in manifest["documents"] for locale in ("en", "ar")]
         entries = [
-            _build_file_entry(doc, locale, base_url)
-            for doc in manifest["documents"]
-            for locale in ("en", "ar")
+            _build_file_entry(source_id, doc, locale, base_url)
+            for source_id, (doc, locale) in enumerate(pairs, start=1)
         ]
         return {"files": entries}
 
@@ -338,9 +342,7 @@ class _MockBackendState:
         with self.tool_lock:
             return self._execute_locked(clean_ws, body, tool, examples)
 
-    def _lookup_tool(
-        self, tool_id: str
-    ) -> tuple[Mapping[str, Any] | None, Mapping[str, Any]]:
+    def _lookup_tool(self, tool_id: str) -> tuple[Mapping[str, Any] | None, Mapping[str, Any]]:
         catalog = _load_json(self.catalog_path)
         tools_by_id = {tool["tool_id"]: tool for tool in catalog.get("tools", ())}
         return tools_by_id.get(tool_id), dict(catalog.get("examples") or {})
@@ -516,7 +518,7 @@ def draft_config_fixture(state: _MockBackendState = Depends(_get_state)) -> dict
 
 def list_files(
     request: Request, state: _MockBackendState = Depends(_get_state)
-) -> dict[str, list[dict[str, str]]]:
+) -> dict[str, list[dict[str, Any]]]:
     return state.list_files(request)
 
 
