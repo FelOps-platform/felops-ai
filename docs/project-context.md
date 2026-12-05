@@ -50,6 +50,10 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **Tool domain, defined but not wired into the app** ([`domain/tools.py`](../src/felops/domain/tools.py)):
   `ToolSpec`, `ToolResult`, `ToolError`, the pure `effective_tools(P, S)` (task 1.11) and the
   `CatalogSnapshot` loader schema (task 1.12). Only tests use the last two.
+- **Tool registry** ([`tool_registry.py`](../src/felops/services/tool_registry.py), [`agent.py`](../src/felops/domain/agent.py), [`customer_support.json`](../config/subagents/customer_support.json)):
+  `ToolRegistry` (task 2.1) loads the sub-agent manifests (`SubAgentSpec`), derives the effective
+  tool set `E_s = P_s ∩ S` for usable tools, and validates call arguments against each tool's
+  JSON Schema. Not wired into [`container.py`](../src/felops/app/container.py) yet.
 - **MCP connector** ([`connector/mcp.py`](../src/felops/adapters/connector/mcp.py)): `McpConnector`
   implements the `Connector` port over MCP JSON-RPC. Only its tests construct it; no setting reads
   `MOCK_MCP_URL`.
