@@ -11,10 +11,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from felops.domain.agent import AgentRef
-from felops.domain.policy import PolicyDecision
-from felops.domain.state import AgentConfig, AgentToolConfig, ToolCall
-from felops.domain.tools import CatalogSnapshot
+import pytest
+from pydantic import ValidationError
+
+from felops.domain.agent import AgentConfig, AgentRef, AgentToolConfig, SubAgentSpec
+from felops.domain.policy import Decision, PolicyDecision
+from felops.domain.tools import CatalogSnapshot, ToolCall
+from felops.ports.policy import PolicyEvaluator
 from felops.services.policy import PolicyEngine
 from felops.services.tool_registry import ToolRegistry, load_subagent_specs
 
@@ -77,6 +80,7 @@ def test_unknown_tool_is_denied() -> None:
     )
 
     assert verdict.decision is PolicyDecision.DENY
+    assert verdict.reason == "out_of_effective_set"
 
 
 def test_tool_outside_the_manifest_is_denied() -> None:
@@ -87,6 +91,29 @@ def test_tool_outside_the_manifest_is_denied() -> None:
     )
 
     assert verdict.decision is PolicyDecision.DENY
+    assert verdict.reason == "out_of_effective_set"
+
+
+def test_registered_subagent_excluding_selected_catalog_tool_is_denied() -> None:
+    registry = ToolRegistry(
+        CatalogSnapshot.model_validate(_catalog_payload()),
+        {
+            "customer_support": SubAgentSpec(
+                sub_agent_id="customer_support",
+                predefined_tool_ids=("lookup_order",),
+            )
+        },
+    )
+    engine = PolicyEngine(registry)
+    config = _config("lookup_order", "refund_order")
+
+    allowed = engine.evaluate(_call("lookup_order"), _AGENT_REF, config)
+    denied = engine.evaluate(_call("refund_order"), _AGENT_REF, config)
+
+    assert allowed.decision is PolicyDecision.ALLOW
+    assert allowed.reason == "in_effective_set"
+    assert denied.decision is PolicyDecision.DENY
+    assert denied.reason == "out_of_effective_set"
 
 
 def test_deprecated_tool_is_denied() -> None:
@@ -103,6 +130,7 @@ def test_deprecated_tool_is_denied() -> None:
     )
 
     assert verdict.decision is PolicyDecision.DENY
+    assert verdict.reason == "out_of_effective_set"
 
 
 def test_audience_mismatch_is_denied() -> None:
@@ -113,6 +141,99 @@ def test_audience_mismatch_is_denied() -> None:
     )
 
     assert verdict.decision is PolicyDecision.DENY
+    assert verdict.reason == "out_of_effective_set"
+
+
+def test_empty_user_selection_denies_call() -> None:
+    verdict = PolicyEngine(_registry()).evaluate(_call("lookup_order"), _AGENT_REF, _config())
+
+    assert verdict.decision is PolicyDecision.DENY
+    assert verdict.reason == "out_of_effective_set"
+
+
+def test_tool_missing_from_catalog_is_denied() -> None:
+    payload = _catalog_payload()
+    payload["tools"] = [tool for tool in payload["tools"] if tool["tool_id"] != "refund_order"]
+    registry = ToolRegistry(
+        CatalogSnapshot.model_validate(payload), load_subagent_specs(_MANIFEST_DIR)
+    )
+
+    verdict = PolicyEngine(registry).evaluate(
+        _call("refund_order"), _AGENT_REF, _config(*_TOOL_IDS)
+    )
+
+    assert verdict.decision is PolicyDecision.DENY
+    assert verdict.reason == "out_of_effective_set"
+
+
+def test_catalog_replacement_immediately_revokes_removed_or_deprecated_tool() -> None:
+    registry = _registry()
+    engine = PolicyEngine(registry)
+    config = _config(*_TOOL_IDS)
+
+    assert (
+        engine.evaluate(_call("refund_order"), _AGENT_REF, config).decision is PolicyDecision.ALLOW
+    )
+
+    updated_payload = _catalog_payload()
+    for tool in updated_payload["tools"]:
+        if tool["tool_id"] == "refund_order":
+            tool["deprecated"] = True
+    registry.apply_catalog(updated_payload)
+
+    after_deprecation = engine.evaluate(_call("refund_order"), _AGENT_REF, config)
+    assert after_deprecation.decision is PolicyDecision.DENY
+    assert after_deprecation.reason == "out_of_effective_set"
+
+    removed_payload = _catalog_payload()
+    removed_payload["tools"] = [
+        tool for tool in removed_payload["tools"] if tool["tool_id"] != "send_invoice"
+    ]
+    registry.apply_catalog(removed_payload)
+
+    after_removal = engine.evaluate(_call("send_invoice"), _AGENT_REF, config)
+    assert after_removal.decision is PolicyDecision.DENY
+    assert after_removal.reason == "out_of_effective_set"
+
+
+def test_per_request_agent_config_change_revokes_deselected_tool() -> None:
+    engine = PolicyEngine(_registry())
+
+    first = engine.evaluate(
+        _call("refund_order"), _AGENT_REF, _config("lookup_order", "refund_order")
+    )
+    second = engine.evaluate(_call("refund_order"), _AGENT_REF, _config("lookup_order"))
+
+    assert first.decision is PolicyDecision.ALLOW
+    assert second.decision is PolicyDecision.DENY
+    assert second.reason == "out_of_effective_set"
+
+
+def test_missing_agent_config_fails_closed() -> None:
+    verdict = PolicyEngine(_registry()).evaluate(_call("lookup_order"), _AGENT_REF, None)
+
+    assert verdict.decision is PolicyDecision.DENY
+    assert verdict.reason == "missing_agent_config"
+
+
+def test_decision_and_policy_decision_invariants() -> None:
+    assert PolicyDecision.ALLOW == "allow"
+    assert PolicyDecision.REQUIRE_APPROVAL == "require_approval"
+    assert PolicyDecision.DENY == "deny"
+
+    decision = Decision(decision=PolicyDecision.ALLOW, reason="  in_effective_set  ")
+    assert decision.reason == "in_effective_set"
+
+    with pytest.raises(ValidationError):
+        decision.reason = "changed"  # type: ignore[misc]
+
+    for bad_reason in ("", "   "):
+        with pytest.raises(ValidationError):
+            Decision(decision=PolicyDecision.DENY, reason=bad_reason)
+
+
+def test_policy_engine_conforms_to_policy_evaluator_protocol() -> None:
+    assert isinstance(PolicyEngine(_registry()), PolicyEvaluator)
 
 
 def test_every_selected_tool_is_allowed() -> None:

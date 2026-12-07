@@ -15,8 +15,11 @@ effective set and approval is the user's per-(agent, tool) setting.
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, StringConstraints
+
+_NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class PolicyDecision(StrEnum):
@@ -29,7 +32,7 @@ class Decision(BaseModel, frozen=True):
     """The policy outcome for one proposed call, with an audit reason."""
 
     decision: PolicyDecision
-    reason: str = Field(min_length=1)
+    reason: _NonEmptyStr
 
 
 __all__ = ["Decision", "PolicyDecision"]
