@@ -24,6 +24,7 @@ from pydantic_settings import (
 from felops.ports.llm import ProviderCaps
 
 if TYPE_CHECKING:
+    from felops.adapters.connector import BackendConnectorConfig
     from felops.adapters.embedding import TeiConfig
     from felops.adapters.vector import QdrantConfig
 
@@ -189,7 +190,39 @@ class PromptSettings(BaseModel):
 class AuthSettings(BaseModel):
     """Service-to-service authentication configuration."""
 
-    backend_identity_token: OptionalStr = None
+    backend_identity_token: OptionalStr = Field(default=None, repr=False)
+    ai_identity_token: OptionalStr = Field(default=None, repr=False)
+
+
+class BackendSettings(BaseModel):
+    """Outbound Backend API configuration and tool-call settings."""
+
+    url: OptionalStr = None
+    timeout: float = Field(default=10.0, gt=0)
+    max_running_polls: int = Field(default=5, ge=0)
+    running_poll_interval: float = Field(default=0.5, gt=0)
+
+    def to_backend_connector_config(
+        self, *, ai_identity_token: str | None
+    ) -> BackendConnectorConfig:
+        """Build ``BackendConnectorConfig`` from merged YAML + env settings."""
+        if _is_placeholder(self.url):
+            raise ValueError("BACKEND__URL is missing or contains a placeholder")
+        if _is_placeholder(ai_identity_token):
+            raise ValueError(
+                "AUTH__AI_IDENTITY_TOKEN is missing or contains a placeholder"
+            )
+        from felops.adapters.connector import BackendConnectorConfig
+
+        assert self.url is not None
+        assert ai_identity_token is not None
+        return BackendConnectorConfig(
+            url=self.url,
+            ai_identity_token=ai_identity_token,
+            timeout=self.timeout,
+            max_running_polls=self.max_running_polls,
+            running_poll_interval=self.running_poll_interval,
+        )
 
 
 class Settings(BaseSettings):
@@ -209,6 +242,7 @@ class Settings(BaseSettings):
     llm: LLMSettings = Field(default_factory=LLMSettings)
     prompts: PromptSettings = Field(default_factory=PromptSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
+    backend: BackendSettings = Field(default_factory=BackendSettings)
 
     @classmethod
     def settings_customise_sources(

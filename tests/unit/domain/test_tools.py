@@ -9,11 +9,20 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
-from felops.domain.tools import ToolError, ToolResult, ToolSpec
+from felops.domain.tools import (
+    ExecutionScope,
+    SideEffectClass,
+    ToolCallRequest,
+    ToolError,
+    ToolResult,
+    ToolSpec,
+    mock_preview_write,
+)
 
 _CATALOG_FIXTURE = Path(__file__).resolve().parents[3] / "fixtures" / "catalog" / "catalog.json"
 
@@ -145,4 +154,119 @@ def test_tool_result_failed_rejects_non_null_data() -> None:
             status="failed",
             data={"partial": True},
             error=ToolError(code="provider_error", message="boom"),
+        )
+
+
+def test_tool_spec_exposes_side_effect_class() -> None:
+    read_spec = _spec(effect_summary=None)
+    write_spec = _spec(
+        tool_id="refund_order",
+        effect_summary="Refund AED {amount} on order {order_number}",
+    )
+
+    assert read_spec.side_effect_class is SideEffectClass.READ_ONLY
+    assert write_spec.side_effect_class is SideEffectClass.SIDE_EFFECTING
+
+
+def test_execution_scope_requires_conversation_id_for_non_preview() -> None:
+    with pytest.raises(ValidationError):
+        ExecutionScope(agent_id="12", conversation_id=None, preview=False)
+
+    preview_scope = ExecutionScope(agent_id="12", preview=True)
+    assert preview_scope.conversation_id is None
+
+
+def test_tool_call_request_from_spec_uses_catalog_connector_id() -> None:
+    spec = _spec(tool_id="lookup_order", connector_id="shopify", effect_summary=None)
+    scope = ExecutionScope(agent_id="12", conversation_id="456")
+    proposed = SimpleNamespace(
+        call_id="call_1",
+        tool_id="lookup_order",
+        connector_id="hallucinated-connector",
+        arguments={"order_number": "#1042"},
+        idem_key="idem-1",
+    )
+
+    request = ToolCallRequest.from_spec(spec, scope, proposed)
+
+    assert request.connector_id == "shopify"
+    assert request.tool_id == "lookup_order"
+    assert request.conversation_id == "456"
+    assert request.side_effect_class is SideEffectClass.READ_ONLY
+
+
+def test_tool_call_request_preview_read_omits_conversation_and_blocks_writes() -> None:
+    read_spec = _spec(tool_id="lookup_order", connector_id="shopify", effect_summary=None)
+    write_spec = _spec(
+        tool_id="refund_order",
+        connector_id="shopify",
+        effect_summary="Refund AED {amount}",
+    )
+    scope = ExecutionScope(agent_id="12", conversation_id="456", preview=True)
+
+    read_req = ToolCallRequest.from_spec(
+        read_spec,
+        scope,
+        SimpleNamespace(
+            call_id="call_1",
+            tool_id="lookup_order",
+            arguments={"order_number": "#1042"},
+            idem_key="idem-preview",
+        ),
+    )
+    assert read_req.preview is True
+    assert read_req.conversation_id is None
+
+    with pytest.raises(ValidationError):
+        ToolCallRequest.from_spec(
+            write_spec,
+            scope,
+            SimpleNamespace(
+                call_id="call_2",
+                tool_id="refund_order",
+                arguments={"amount": 10},
+                idem_key="idem-write-preview",
+            ),
+        )
+
+
+def test_mock_preview_write_mocks_writes_and_rejects_reads_or_deprecated() -> None:
+    read_spec = _spec(effect_summary=None)
+    write_spec = _spec(
+        tool_id="send_invoice",
+        connector_id="quickbooks",
+        effect_summary="Send invoice {invoice_number}",
+    )
+    deprecated_write = _spec(
+        tool_id="send_invoice",
+        connector_id="quickbooks",
+        effect_summary="Send invoice {invoice_number}",
+        deprecated=True,
+    )
+
+    result = mock_preview_write(write_spec, {"invoice_number": "INV-2210"})
+    assert result.status == "succeeded"
+    assert result.data == {
+        "invoice_number": "INV-2210",
+        "tool_id": "send_invoice",
+        "connector_id": "quickbooks",
+        "mocked": True,
+    }
+
+    with pytest.raises(ValueError, match="read-only"):
+        mock_preview_write(read_spec, {})
+    with pytest.raises(ValueError, match="deprecated"):
+        mock_preview_write(deprecated_write, {})
+
+
+def test_tool_call_request_requires_side_effect_class() -> None:
+    with pytest.raises(ValidationError):
+        ToolCallRequest(  # type: ignore[call-arg]
+            agent_id="12",
+            conversation_id="456",
+            call_id="call_1",
+            connector_id="shopify",
+            tool_id="refund_order",
+            arguments={"order_number": "#1042"},
+            idem_key="idem-missing-class",
         )

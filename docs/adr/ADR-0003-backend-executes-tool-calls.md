@@ -31,17 +31,18 @@ Backend ADR-0004 records the options. A: the AI Service calls the MCP server dir
 
 ### Trade-offs and risks
 
-- **The code does not match yet.** As of `ffa6fa3` the only connector adapter in `src/` is the MCP adapter (`src/felops/adapters/connector/mcp.py`), no Backend connector exists, `mocks/mock_mcp/` still exists, Compose passes `MOCK_MCP_URL` to the API, and `src/` defines no outbound `AI_IDENTITY_TOKEN`. #148 is open.
-- The design doc still names an AI-side "MCP Client" (lines 49 and 131–133).
+- **Partially implemented in #148 (in progress):** `BackendConnector` (`src/felops/adapters/connector/backend.py`) calls `POST /internal/workspaces/{workspace_id}/tools/call` with `AUTH__AI_IDENTITY_TOKEN`, `mocks/mock_backend/app.py` serves that same endpoint in dev, `container.connector` wires it, and the direct `McpConnector` / `mocks/mock_mcp/` path has been removed. However, **nothing in `orchestrator/` or `api/` calls `container.connector` yet**; end-to-end tool execution and approval resume remain open until `ToolRegistry`, `PolicyEngine`, and `Executor` land (#131–#136, task 2.4).
 - The Backend carries provider latency and failures (Backend ADR-0004).
+- If `202 running` persists beyond `backend.max_running_polls` same-key polls, `BackendConnector` returns `execution_in_progress` (`retryable=True`) rather than treating a running duplicate as terminal success.
 
 ## Follow-ups
 
-- [#148](https://github.com/FelOps-platform/felops-ai/issues/148) (open): add a Backend REST connector and the Mock Backend's tool-call route so development uses the production path, take the tool runtime off the Mock MCP service, decide whether the MCP adapter stays as an isolated component, and update the design doc and plan.
+- [#148](https://github.com/FelOps-platform/felops-ai/issues/148) (in progress): `BackendConnector`, the Mock Backend's tool-call route, `BACKEND__URL` / `AUTH__AI_IDENTITY_TOKEN` settings, `container.connector`, and the design/plan doc updates have landed, and `McpConnector` / `mocks/mock_mcp/` have been retired; wiring a runtime caller into `orchestrator/` (`ToolRegistry`, `PolicyEngine`, `Executor`, `approval_gate` in #131–#136 / task 2.4) remains open.
+- Align with the Backend team if a dedicated execution-status polling route or `202 running` expectation changes beyond same-key `tools/call` polling.
 
 ## References
 
 - [AI Service contract §1, §2, §4](../new_version/ai-service-contract.md), first committed in `052c1ae`
 - [Issue #148](https://github.com/FelOps-platform/felops-ai/issues/148) and [PR #120 comment](https://github.com/FelOps-platform/felops-ai/pull/120#issuecomment-6420629282)
 - [Backend ADR-0004](https://github.com/FelOps-platform/felops-backend/blob/main/docs/adr/ADR-0004-backend-owned-tool-execution.md) and [Backend ADR-0005](https://github.com/FelOps-platform/felops-backend/blob/main/docs/adr/ADR-0005-async-ai-service-v3.md)
-- [`docker/docker-compose.yml`](../../docker/docker-compose.yml) (line 104 as of `ffa6fa3`)
+- [`docker/docker-compose.yml`](../../docker/docker-compose.yml) and [`src/felops/adapters/connector/backend.py`](../../src/felops/adapters/connector/backend.py)

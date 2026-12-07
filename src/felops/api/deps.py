@@ -8,13 +8,29 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langgraph.graph.state import CompiledStateGraph
 
 from felops.app.settings import Settings
-from felops.domain.workspace import WorkspaceContext, workspace_ctx_var
+from felops.domain.workspace import WorkspaceContext, coerce_domain_id, workspace_ctx_var
+from felops.ports.connector import Connector
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
+from felops.services.event_bus import EventBus
 from felops.services.knowledge_sources import KnowledgeSourceService
 from felops.services.message_service import MessageService
 
 security = HTTPBearer(auto_error=False)
+ConversationIdPath = Annotated[
+    str, Path(description="Conversation identifier", min_length=1, max_length=255)
+]
+
+
+def clean_path_id(value: str, name: str) -> str:
+    """Normalize an ID-like path parameter, returning HTTP 400 for blanks."""
+    try:
+        return coerce_domain_id(value)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{name} must not be blank.",
+        ) from None
 
 
 def _matches_bearer_token(
@@ -97,6 +113,13 @@ def get_vector_store(request: Request) -> VectorStore:
     return vector_store
 
 
+def get_connector(request: Request) -> Connector:
+    connector = getattr(request.app.state, "connector", None)
+    if connector is None:
+        raise RuntimeError("Connector has not been initialized on app.state.")
+    return connector
+
+
 def get_knowledge_sources(request: Request) -> KnowledgeSourceService:
     service = getattr(request.app.state, "knowledge_sources", None)
     if service is None:
@@ -115,3 +138,13 @@ def get_message_service(request: Request) -> MessageService:
     if svc is None:
         raise RuntimeError("MessageService has not been initialized in the container.")
     return svc
+
+
+def get_event_bus(request: Request) -> EventBus:
+    container = getattr(request.app.state, "container", None)
+    if container is None:
+        raise RuntimeError("Container has not been initialized on app.state.")
+    event_bus = getattr(container, "event_bus", None)
+    if event_bus is None:
+        raise RuntimeError("EventBus has not been initialized in the container.")
+    return event_bus
