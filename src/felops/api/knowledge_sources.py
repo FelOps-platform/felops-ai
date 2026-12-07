@@ -22,6 +22,7 @@ ServiceDep = Annotated[KnowledgeSourceService, Depends(get_knowledge_sources)]
 
 
 class AddSourceRequest(BaseModel):
+    source_id: int = Field(strict=True, gt=0)
     agent_id: IngressId  # the Backend sends an integer; IngressId normalizes it to a string
     type: SourceType
     ref: str = Field(min_length=1, max_length=MAX_INGESTION_BYTES)
@@ -29,7 +30,7 @@ class AddSourceRequest(BaseModel):
 
 
 class AddSourceResponse(BaseModel):
-    source_id: str
+    source_id: int
     status: IngestionStatus
 
 
@@ -47,6 +48,7 @@ async def add_source(
         record = await service.submit(
             workspace_id=ctx.workspace_id,
             agent_id=body.agent_id,
+            source_id=str(body.source_id),
             source_type=body.type,
             name=body.name,
             ref=body.ref,
@@ -55,7 +57,7 @@ async def add_source(
         # Report only where and why. Never echo the input: it can hold the presigned ref.
         detail = [{"loc": list(error["loc"]), "msg": error["msg"]} for error in exc.errors()]
         raise HTTPException(status_code=422, detail=detail) from exc
-    return AddSourceResponse(source_id=record.source_id, status=record.status)
+    return AddSourceResponse(source_id=body.source_id, status=record.status)
 
 
 @router.get("/{source_id}", response_model=SourceStatusResponse)

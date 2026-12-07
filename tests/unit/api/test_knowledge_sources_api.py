@@ -37,7 +37,13 @@ def make_client(pipeline=None) -> TestClient:
 
 
 def add(client, workspace_id="w1", headers=HEADERS, **overrides):
-    body = {"agent_id": 12, "type": "text", "ref": "Shipping takes 3 days.", "name": "faq.txt"}
+    body = {
+        "source_id": 101,
+        "agent_id": 12,
+        "type": "text",
+        "ref": "Shipping takes 3 days.",
+        "name": "faq.txt",
+    }
     return client.post(
         f"/workspaces/{workspace_id}/knowledge-sources",
         json={**body, **overrides},
@@ -72,7 +78,8 @@ def test_post_returns_202_with_source_id_and_processing():
         assert response.status_code == 202
         body = response.json()
         assert set(body) == {"source_id", "status"}
-        assert body["source_id"].startswith("src_") and body["status"] == "processing"
+        assert body == {"source_id": 101, "status": "processing"}
+        assert type(body["source_id"]) is int
 
 
 def test_get_reaches_ready_with_exact_keys():
@@ -109,6 +116,27 @@ def test_validation_errors_are_422():
         assert add(client, name="").status_code == 422
         url = "/workspaces/w1/knowledge-sources"
         assert client.post(url, json={"type": "text"}, headers=HEADERS).status_code == 422
+
+
+@pytest.mark.parametrize("source_id", [True, "101", 0, -1, None])
+def test_source_id_must_be_a_positive_json_integer(source_id):
+    with make_client() as client:
+        assert add(client, source_id=source_id).status_code == 422
+
+
+def test_source_id_is_required():
+    with make_client() as client:
+        response = client.post(
+            "/workspaces/w1/knowledge-sources",
+            json={
+                "agent_id": 12,
+                "type": "text",
+                "ref": "Shipping takes 3 days.",
+                "name": "faq.txt",
+            },
+            headers=HEADERS,
+        )
+        assert response.status_code == 422
 
 
 def test_blank_name_or_file_ref_is_422_and_the_ref_is_not_echoed():

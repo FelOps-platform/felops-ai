@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from uuid import uuid4
 
 from felops.domain.ingestion import IngestionSource, IngestionStatus, SourceType
 from felops.domain.knowledge_source import KnowledgeSource
@@ -49,9 +48,15 @@ class KnowledgeSourceService:
         self._tasks: set[asyncio.Task[None]] = set()
 
     async def submit(
-        self, *, workspace_id: str, agent_id: str, source_type: SourceType, name: str, ref: str
+        self,
+        *,
+        workspace_id: str,
+        agent_id: str,
+        source_id: str,
+        source_type: SourceType,
+        name: str,
+        ref: str,
     ) -> KnowledgeSource:
-        source_id = f"src_{uuid4().hex}"
         # Raises pydantic.ValidationError for a blank name or a blank ref on a non-text source.
         # It runs before anything is stored, so a bad request leaves no record behind.
         source = IngestionSource(
