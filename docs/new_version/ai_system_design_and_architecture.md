@@ -547,7 +547,7 @@ flowchart LR
 
 - **Fetch:** files come from the presigned S3 URL in `ref`, and the AI repo has no S3 credentials. File hosts are allowlisted, and website fetches block private address ranges.
 - **Chunking:** structure-aware, with section headings carried in chunk metadata. Arabic text is normalized (diacritics, alef/yā variants) before the BM25 leg. The source's content hash makes ingestion idempotent.
-- **Status:** `ingestion.status` webhooks carry `source_id`, `agent_id`, `processing`, `ready`, `failed`, `chunks` and an error code (`fetch_failed` for an expired or failed URL).
+- **Status:** `ingestion.status` webhooks carry the integer `source_id`, `agent_id`, `processing`, `ready`, `failed`, `chunks` and an error code (`fetch_failed` for an expired or failed URL).
 - **Retry:** `POST /workspaces/{workspace_id}/knowledge-sources/{id}/retry` is the "Retry available" action on a failed DOCX like `onboarding-guide.docx`. After `fetch_failed` the backend retries with a fresh `ref`.
 - **Delete:** purges vectors by `source_id` (`DELETE /workspaces/{workspace_id}/knowledge-sources/{id}`). `DELETE /workspaces/{workspace_id}/agents/{id}/knowledge-sources` purges all sources of a deleted agent.
 
