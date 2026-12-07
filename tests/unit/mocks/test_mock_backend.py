@@ -326,14 +326,14 @@ def test_webhook_sink_accepts_ingestion_status(client: TestClient) -> None:
         agent_id=34,
         conversation_id=None,
         job_id=None,
-        data={"status": "completed", "source_id": "src-1"},
+        data={"status": "completed", "source_id": 101},
     )
     response = client.post("/webhooks/ai", json=event, headers=_AI_AUTH_HEADERS)
 
     assert response.status_code == 202
-    assert (
-        client.get("/webhooks/ai?type=ingestion.status").json()[0]["data"]["status"] == "completed"
-    )
+    saved = client.get("/webhooks/ai?type=ingestion.status").json()[0]
+    assert saved["data"] == {"status": "completed", "source_id": 101}
+    assert type(saved["data"]["source_id"]) is int
 
 
 def test_webhook_sink_accepts_usage_recorded(client: TestClient) -> None:
