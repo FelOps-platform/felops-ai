@@ -108,6 +108,7 @@ def test_api_ingests_digital_pdf_fixture_with_workspace_isolation(
         post_resp = client.post(
             "/workspaces/ws-1/knowledge-sources",
             json={
+                "source_id": 101,
                 "agent_id": 12,
                 "type": "pdf",
                 "ref": "http://mock-backend/files/en/sample-policy.pdf",
@@ -117,8 +118,9 @@ def test_api_ingests_digital_pdf_fixture_with_workspace_isolation(
         )
         assert post_resp.status_code == 202
         source_id = post_resp.json()["source_id"]
+        assert source_id == 101
 
-        final = _wait_final(client, "ws-1", source_id)
+        final = _wait_final(client, "ws-1", str(source_id))
         assert final["status"] == "ready"
         assert final["chunks"] >= 1
         assert final["error"] is None
@@ -130,12 +132,12 @@ def test_api_ingests_digital_pdf_fixture_with_workspace_isolation(
         )
         assert other_ws.status_code == 404
 
-    bucket = vector_store._data[("ws-1", "12", source_id)]
+    bucket = vector_store._data[("ws-1", "12", str(source_id))]
     combined_text = "\n".join(item.payload["text"] for item in bucket.values())
     assert "# Dar Nour Shipping Policy" in combined_text
     assert "## Delivery Tiers" in combined_text
     assert "| Tier | Cost |\n| --- | --- |\n| Express | 25 SAR |" in combined_text
-    assert ("ws-2", "12", source_id) not in vector_store._data
+    assert ("ws-2", "12", str(source_id)) not in vector_store._data
 
 
 def test_api_routes_arabic_pdf_fixture_through_vision_ocr(
@@ -148,6 +150,7 @@ def test_api_routes_arabic_pdf_fixture_through_vision_ocr(
         post_resp = client_ok.post(
             "/workspaces/ws-1/knowledge-sources",
             json={
+                "source_id": 102,
                 "agent_id": "12",
                 "type": "pdf",
                 "ref": "http://mock-backend/files/ar/sample-policy.ar.pdf",
@@ -157,9 +160,10 @@ def test_api_routes_arabic_pdf_fixture_through_vision_ocr(
         )
         assert post_resp.status_code == 202
         source_id = post_resp.json()["source_id"]
-        final = _wait_final(client_ok, "ws-1", source_id)
+        assert source_id == 102
+        final = _wait_final(client_ok, "ws-1", str(source_id))
         assert final == {"status": "ready", "chunks": 1, "error": None}
-        bucket = vector_store._data[("ws-1", "12", source_id)]
+        bucket = vector_store._data[("ws-1", "12", str(source_id))]
         assert "# سياسة الشحن" in next(iter(bucket.values())).payload["text"]
 
     # Without Vision configured, Arabic/scanned PDF fails cleanly with parse_failed.
@@ -168,6 +172,7 @@ def test_api_routes_arabic_pdf_fixture_through_vision_ocr(
         post_resp = client_no_vision.post(
             "/workspaces/ws-1/knowledge-sources",
             json={
+                "source_id": 103,
                 "agent_id": "12",
                 "type": "pdf",
                 "ref": "http://mock-backend/files/ar/sample-policy.ar.pdf",
@@ -175,8 +180,9 @@ def test_api_routes_arabic_pdf_fixture_through_vision_ocr(
             },
             headers=_HEADERS,
         )
+        assert post_resp.status_code == 202
         source_id = post_resp.json()["source_id"]
-        final = _wait_final(client_no_vision, "ws-1", source_id)
+        final = _wait_final(client_no_vision, "ws-1", str(source_id))
         assert final == {"status": "failed", "chunks": 0, "error": "parse_failed"}
 
 
