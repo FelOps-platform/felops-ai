@@ -18,6 +18,9 @@ dependencies = [
     "jsonschema==4.26.0",
     "litellm==1.106.4",
     "qdrant-client==1.18.0",
+    "pdfplumber==0.11.11",
+    "pypdfium2==5.15.2",
+    "pillow==13.0.0",
 ]
 
 [project.optional-dependencies]

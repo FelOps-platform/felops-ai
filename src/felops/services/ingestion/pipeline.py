@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
+from collections.abc import Mapping
 
 from felops.domain.ingestion import (
     Document,
@@ -17,7 +19,7 @@ from felops.domain.ingestion import (
 from felops.domain.retrieval_types import Filter, VectorItem
 from felops.domain.workspace import NameSpace
 from felops.ports.embedding import EmbeddingError, EmbeddingModel
-from felops.ports.ingestion import Chunker, TextFetcher
+from felops.ports.ingestion import Chunker, DocumentParser, SourceFetcher, TextFetcher
 from felops.ports.vector import VectorStore, VectorStoreError
 from felops.services.ingestion.text import (
     MAX_INGESTION_BYTES,
@@ -27,6 +29,19 @@ from felops.services.ingestion.text import (
 )
 
 logger = logging.getLogger(__name__)
+DEFAULT_MAX_EXTRACTED_CHARS = 2_000_000
+
+
+def _supports_source_type(fetcher: object) -> bool:
+    if not isinstance(fetcher, SourceFetcher):
+        return False
+    try:
+        params = inspect.signature(fetcher.fetch).parameters
+    except (TypeError, ValueError):
+        return False
+    return "source_type" in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 
 class IngestionPipeline:
@@ -37,19 +52,36 @@ class IngestionPipeline:
         *,
         chunker: Chunker,
         text_fetcher: TextFetcher | None = None,
+        source_fetcher: SourceFetcher | None = None,
+        parsers: Mapping[SourceType, DocumentParser] | None = None,
         embed_batch_size: int = 64,
         upsert_batch_size: int = 128,
         max_bytes: int = MAX_INGESTION_BYTES,
+        max_extracted_chars: int | None = None,
     ) -> None:
         if embed_batch_size <= 0 or upsert_batch_size <= 0:
             raise ValueError("batch sizes must be positive")
+        if max_extracted_chars is not None and max_extracted_chars <= 0:
+            raise ValueError("max_extracted_chars must be positive")
         self.embedding_model = embedding_model
         self.vector_store = vector_store
-        self.text_fetcher = text_fetcher
+        self.text_fetcher = text_fetcher if text_fetcher is not None else source_fetcher
+        if source_fetcher is not None:
+            self.source_fetcher: SourceFetcher | None = source_fetcher
+        elif _supports_source_type(text_fetcher):
+            self.source_fetcher = text_fetcher  # type: ignore[assignment]
+        else:
+            self.source_fetcher = None
+        self.parsers = dict(parsers or {})
         self.chunker = chunker
         self.embed_batch_size = embed_batch_size
         self.upsert_batch_size = upsert_batch_size
         self.max_bytes = max_bytes
+        self.max_extracted_chars = (
+            max_extracted_chars
+            if max_extracted_chars is not None
+            else max(max_bytes, DEFAULT_MAX_EXTRACTED_CHARS)
+        )
 
     @staticmethod
     def _failed(
@@ -68,28 +100,41 @@ class IngestionPipeline:
             content_hash=content_hash,
         )
 
+    async def _extract_text(self, source: IngestionSource) -> str:
+        if source.type is SourceType.TEXT:
+            if len(source.ref.encode("utf-8")) > self.max_bytes:
+                raise IngestionError(
+                    IngestionErrorCode.VALIDATION_ERROR,
+                    f"Input exceeds the maximum size of {self.max_bytes} bytes",
+                )
+            return normalize_and_validate_text(source.ref, max_chars=self.max_bytes)
+
+        if source.type is SourceType.TXT:
+            if self.text_fetcher is None:
+                raise IngestionError(
+                    IngestionErrorCode.FETCH_FAILED,
+                    "No text fetcher is configured",
+                )
+            raw = await self.text_fetcher.fetch(source.ref)
+            raw_text = decode_utf8_strict(raw, max_bytes=self.max_bytes)
+            return normalize_and_validate_text(raw_text, max_chars=self.max_bytes)
+
+        parser = self.parsers.get(source.type)
+        if parser is None:
+            raise IngestionError(IngestionErrorCode.UNSUPPORTED_TYPE, "Unsupported source type")
+        if self.source_fetcher is None:
+            raise IngestionError(
+                IngestionErrorCode.FETCH_FAILED,
+                "No source fetcher is configured",
+            )
+        raw = await self.source_fetcher.fetch(source.ref, source_type=source.type)
+        parsed = await parser.parse(raw, source=source)
+        return normalize_and_validate_text(parsed.text, max_chars=self.max_extracted_chars)
+
     async def ingest(self, source: IngestionSource) -> IngestionResult:
         content_hash: str | None = None
         try:
-            if source.type is SourceType.TEXT:
-                if len(source.ref.encode("utf-8")) > self.max_bytes:
-                    raise IngestionError(
-                        IngestionErrorCode.VALIDATION_ERROR,
-                        f"Input exceeds the maximum size of {self.max_bytes} bytes",
-                    )
-                raw_text = source.ref
-            elif source.type is SourceType.TXT:
-                if self.text_fetcher is None:
-                    raise IngestionError(
-                        IngestionErrorCode.FETCH_FAILED,
-                        "No text fetcher is configured",
-                    )
-                raw = await self.text_fetcher.fetch(source.ref)
-                raw_text = decode_utf8_strict(raw, max_bytes=self.max_bytes)
-            else:
-                raise IngestionError(IngestionErrorCode.UNSUPPORTED_TYPE, "Unsupported source type")
-
-            normalized = normalize_and_validate_text(raw_text, max_chars=self.max_bytes)
+            normalized = await self._extract_text(source)
             content_hash = compute_content_hash(normalized)
             try:
                 document = Document(

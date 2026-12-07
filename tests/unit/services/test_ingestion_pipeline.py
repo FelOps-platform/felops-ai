@@ -4,12 +4,15 @@ import httpx
 import pytest
 
 from felops.adapters.ingestion.chunker import FixedSizeChunker
-from felops.adapters.ingestion.fetcher import HttpTextFetcher
+from felops.adapters.ingestion.fetcher import HttpSourceFetcher, HttpTextFetcher
 from felops.domain.ingestion import (
     ChunkingConfig,
+    IngestionError,
     IngestionErrorCode,
     IngestionSource,
     IngestionStatus,
+    PageRoute,
+    ParsedDocument,
     SourceType,
 )
 from felops.domain.retrieval_types import Vector
@@ -653,3 +656,145 @@ async def test_http_fetcher_rejects_octet_stream_without_text_suffix_even_when_a
     with pytest.raises(Exception) as err:
         await fetcher.fetch(f"https://example.com{path}")
     assert err.value.code is IngestionErrorCode.FETCH_FAILED
+
+
+@pytest.mark.parametrize(
+    ("content_type", "path"),
+    [
+        ("application/pdf", "/policy.pdf"),
+        ("application/octet-stream", "/policy.pdf"),
+        ("binary/octet-stream", "/policy.PDF"),
+    ],
+)
+async def test_http_source_fetcher_accepts_pdf_and_ignores_charset(content_type, path):
+    pdf_bytes = b"%PDF-1.4\n\xff\xfe\xfd"
+    fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, headers={"content-type": content_type}, content=pdf_bytes
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    fetched = await fetcher.fetch(f"https://example.com{path}", source_type=SourceType.PDF)
+    assert fetched == pdf_bytes
+
+
+@pytest.mark.parametrize(
+    ("content_type", "path"),
+    [
+        ("text/plain", "/policy.pdf"),
+        ("text/html", "/policy.pdf"),
+        ("application/octet-stream", "/policy.bin"),
+    ],
+)
+async def test_http_source_fetcher_rejects_non_pdf_content_types(content_type, path):
+    fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, headers={"content-type": content_type}, content=b"%PDF-1.4"
+            )
+        ),
+        resolver=_public_resolver,
+        allowed_content_types=frozenset({"application/octet-stream"}),
+    )
+    with pytest.raises(IngestionError) as err:
+        await fetcher.fetch(f"https://example.com{path}", source_type=SourceType.PDF)
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+
+
+async def test_http_source_fetcher_enforces_max_pdf_bytes_and_ssrf():
+    big_pdf = HttpSourceFetcher(
+        max_bytes=2,
+        max_pdf_bytes=5,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, headers={"content-type": "application/pdf"}, content=b"%PDF-1.4"
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as size_err:
+        await big_pdf.fetch("https://example.com/big.pdf", source_type=SourceType.PDF)
+    assert size_err.value.code is IngestionErrorCode.VALIDATION_ERROR
+
+    ssrf_pdf = HttpSourceFetcher(
+        resolver=lambda *a, **k: [(None, None, None, None, ("127.0.0.1", 443))],
+    )
+    with pytest.raises(IngestionError) as ssrf_err:
+        await ssrf_pdf.fetch("https://example.com/secret.pdf", source_type=SourceType.PDF)
+    assert ssrf_err.value.code is IngestionErrorCode.FETCH_FAILED
+
+
+async def test_pipeline_dispatches_to_registered_parser_and_indexes_markdown():
+    class FakePdfParser:
+        async def parse(self, raw: bytes, *, source: IngestionSource) -> ParsedDocument:
+            assert raw == b"%PDF-1.4"
+            assert source.type is SourceType.PDF
+            return ParsedDocument(
+                text="# Heading\n\nParsed body text",
+                page_count=1,
+                page_routes=(PageRoute.DIGITAL,),
+            )
+
+    store = FakeVectorStore()
+    fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, headers={"content-type": "application/pdf"}, content=b"%PDF-1.4"
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    p = IngestionPipeline(
+        FakeEmbeddingModel(),
+        store,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=100, chunk_overlap=0)),
+        source_fetcher=fetcher,
+        parsers={SourceType.PDF: FakePdfParser()},
+        max_bytes=5,
+        max_extracted_chars=500,
+    )
+    result = await p.ingest(source(SourceType.PDF, "https://example.com/doc.pdf"))
+    assert result.status is IngestionStatus.READY
+    assert result.chunks == 1
+    assert store.upsert_calls == 1
+
+
+async def test_pipeline_parser_error_and_missing_fetcher_paths():
+    class FailingParser:
+        async def parse(self, raw: bytes, *, source: IngestionSource) -> ParsedDocument:
+            raise IngestionError(IngestionErrorCode.PARSE_FAILED, "transient ocr", retryable=True)
+
+    missing_fetcher = await pipeline(parsers={SourceType.PDF: FailingParser()}).ingest(
+        source(SourceType.PDF, "https://example.com/doc.pdf")
+    )
+    assert missing_fetcher.status is IngestionStatus.FAILED
+    assert missing_fetcher.error is IngestionErrorCode.FETCH_FAILED
+
+    class TextOnlyFetcher:
+        async def fetch(self, ref: str) -> bytes:
+            return ref.encode()
+
+    text_only_result = await pipeline(
+        text_fetcher=TextOnlyFetcher(),
+        parsers={SourceType.PDF: FailingParser()},
+    ).ingest(source(SourceType.PDF, "https://example.com/doc.pdf"))
+    assert text_only_result.status is IngestionStatus.FAILED
+    assert text_only_result.error is IngestionErrorCode.FETCH_FAILED
+
+    fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, headers={"content-type": "application/pdf"}, content=b"%PDF-1.4"
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    parse_err = await pipeline(
+        source_fetcher=fetcher,
+        parsers={SourceType.PDF: FailingParser()},
+    ).ingest(source(SourceType.PDF, "https://example.com/doc.pdf"))
+    assert parse_err.status is IngestionStatus.FAILED
+    assert parse_err.error is IngestionErrorCode.PARSE_FAILED
+    assert parse_err.retryable is True

@@ -1,4 +1,4 @@
-"""Safe HTTP text fetching for ingestion."""
+"""Safe HTTP source fetching for text and binary ingestion documents."""
 
 from __future__ import annotations
 
@@ -12,9 +12,10 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from felops.domain.ingestion import IngestionError, IngestionErrorCode
+from felops.domain.ingestion import IngestionError, IngestionErrorCode, SourceType
 
 DEFAULT_MAX_INGESTION_BYTES = 1_048_576
+DEFAULT_MAX_PDF_BYTES = 20 * 1024 * 1024
 _SPECIAL_BLOCKED = tuple(
     ipaddress.ip_network(network)
     for network in (
@@ -27,6 +28,8 @@ _SPECIAL_BLOCKED = tuple(
     )
 )
 _TEXT_SUFFIXES = {".txt", ".text", ".md", ".csv", ".tsv", ".log"}
+_PDF_SUFFIXES = {".pdf"}
+_PDF_CONTENT_TYPES = {"application/pdf"}
 _OCTET_CONTENT_TYPES = {"application/octet-stream", "binary/octet-stream"}
 
 Resolver = Callable[..., Any]
@@ -41,7 +44,7 @@ def _prohibited(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 
 
 class HttpTextFetcher:
-    """Fetch bounded UTF-8 text over HTTP while rejecting unsafe destinations."""
+    """Fetch bounded text or binary documents over HTTP while rejecting unsafe destinations."""
 
     def __init__(
         self,
@@ -53,9 +56,13 @@ class HttpTextFetcher:
         require_https: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
         resolver: Resolver | None = None,
+        max_pdf_bytes: int = DEFAULT_MAX_PDF_BYTES,
     ) -> None:
+        if max_bytes <= 0 or max_pdf_bytes <= 0:
+            raise ValueError("max_bytes and max_pdf_bytes must be positive")
         self.timeout_seconds = timeout_seconds
         self.max_bytes = max_bytes
+        self.max_pdf_bytes = max_pdf_bytes
         self.allowed_hosts = (
             {h.lower().rstrip(".") for h in allowed_hosts}
             if allowed_hosts is not None
@@ -113,7 +120,60 @@ class HttpTextFetcher:
         except Exception as exc:
             raise self._fail("Unable to validate resolved host") from exc
 
-    async def fetch(self, ref: str) -> bytes:
+    def _validate_response_headers(
+        self,
+        *,
+        raw_content_type: str,
+        path_suffix: str,
+        source_type: SourceType,
+    ) -> int:
+        content_type = raw_content_type.split(";", 1)[0].strip().lower()
+        if source_type is SourceType.PDF:
+            if content_type in _OCTET_CONTENT_TYPES:
+                accepted = path_suffix in _PDF_SUFFIXES
+            else:
+                accepted = (
+                    content_type in _PDF_CONTENT_TYPES
+                    or content_type in self.allowed_content_types
+                )
+            if not accepted:
+                raise self._fail("Response is not a PDF content type")
+            return self.max_pdf_bytes
+
+        if source_type is not SourceType.TXT:
+            raise IngestionError(
+                IngestionErrorCode.UNSUPPORTED_TYPE,
+                f"Unsupported fetch source type: {source_type.value}",
+            )
+
+        if content_type in _OCTET_CONTENT_TYPES:
+            accepted = path_suffix in _TEXT_SUFFIXES
+        else:
+            accepted = (
+                content_type.startswith("text/")
+                or content_type in {
+                    "application/json",
+                    "application/xml",
+                    "application/xhtml+xml",
+                }
+                or content_type in self.allowed_content_types
+            )
+        if content_type == "text/html" or not accepted:
+            raise self._fail("Response is not a text content type")
+        charset = "utf-8"
+        for part in raw_content_type.split(";")[1:]:
+            if part.strip().lower().startswith("charset="):
+                charset = part.split("=", 1)[1].strip().strip("\"'").lower()
+        if charset not in {"utf-8", "utf8"}:
+            raise self._fail("Response charset must be UTF-8")
+        return self.max_bytes
+
+    async def fetch(
+        self,
+        ref: str,
+        *,
+        source_type: SourceType = SourceType.TXT,
+    ) -> bytes:
         try:
             parsed = urlsplit(ref)
             if parsed.username is not None or parsed.password is not None:
@@ -163,33 +223,14 @@ class HttpTextFetcher:
                             retryable=response.status_code >= 500
                             or response.status_code in (408, 429),
                         )
-                    content_type = (
-                        response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                    max_limit = self._validate_response_headers(
+                        raw_content_type=response.headers.get("content-type", ""),
+                        path_suffix=PurePosixPath(parsed.path).suffix.lower(),
+                        source_type=source_type,
                     )
-                    path_suffix = PurePosixPath(parsed.path).suffix.lower()
-                    if content_type in _OCTET_CONTENT_TYPES:
-                        accepted = path_suffix in _TEXT_SUFFIXES
-                    else:
-                        accepted = (
-                            content_type.startswith("text/")
-                            or content_type in {
-                                "application/json",
-                                "application/xml",
-                                "application/xhtml+xml",
-                            }
-                            or content_type in self.allowed_content_types
-                        )
-                    if content_type == "text/html" or not accepted:
-                        raise self._fail("Response is not a text content type")
-                    charset = "utf-8"
-                    for part in response.headers.get("content-type", "").split(";")[1:]:
-                        if part.strip().lower().startswith("charset="):
-                            charset = part.split("=", 1)[1].strip().strip("\"'").lower()
-                    if charset not in {"utf-8", "utf8"}:
-                        raise self._fail("Response charset must be UTF-8")
                     body = bytearray()
                     async for chunk in response.aiter_bytes():
-                        if len(body) + len(chunk) > self.max_bytes:
+                        if len(body) + len(chunk) > max_limit:
                             raise IngestionError(
                                 IngestionErrorCode.VALIDATION_ERROR, "Response exceeds maximum size"
                             )
@@ -203,3 +244,6 @@ class HttpTextFetcher:
             raise self._fail("HTTP request failed", retryable=True) from exc
         except (ValueError, httpx.InvalidURL) as exc:
             raise self._fail("Invalid URL or response") from exc
+
+
+HttpSourceFetcher = HttpTextFetcher

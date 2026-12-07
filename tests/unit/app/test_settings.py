@@ -24,10 +24,22 @@ _EXTERNAL_ENV_KEYS = (
     "VECTOR__TIMEOUT",
     "INGESTION__FETCH__TIMEOUT_SECONDS",
     "INGESTION__FETCH__MAX_BYTES",
+    "INGESTION__FETCH__MAX_PDF_BYTES",
     "INGESTION__FETCH__REQUIRE_HTTPS",
     "INGESTION__FETCH__ALLOWED_HOSTS",
     "INGESTION__FETCH__ALLOW_PRIVATE_HOSTS",
     "INGESTION__FETCH__ALLOWED_CONTENT_TYPES",
+    "INGESTION__PDF__MAX_PAGES",
+    "INGESTION__PDF__MAX_EXTRACTED_CHARS",
+    "INGESTION__PDF__RENDER_DPI",
+    "INGESTION__VISION__PROVIDER",
+    "INGESTION__VISION__MODEL",
+    "INGESTION__VISION__API_KEY",
+    "INGESTION__VISION__API_BASE",
+    "INGESTION__VISION__TIMEOUT",
+    "INGESTION__VISION__MAX_TOKENS",
+    "INGESTION__VISION__MAX_CONCURRENCY",
+    "INGESTION__IMAGE_STORE__ROOT",
     "LLM__API_KEY",
     "LLM__PROVIDER",
     "LLM__MODEL",
@@ -83,6 +95,15 @@ def test_loads_defaults_from_default_yaml() -> None:
     assert settings.backend.timeout == 10.0
     assert settings.backend.max_running_polls == 5
     assert settings.backend.running_poll_interval == 0.5
+
+    assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
+    assert settings.ingestion.pdf.max_pages == 50
+    assert settings.ingestion.pdf.max_extracted_chars == 2_000_000
+    assert settings.ingestion.pdf.render_dpi == 150
+    assert settings.ingestion.vision.api_key is None
+    assert settings.ingestion.vision.timeout == 45.0
+    assert settings.ingestion.vision.max_concurrency == 3
+    assert settings.ingestion.image_store.root == "data/ingested_images"
 
 
 def test_dotenv_and_env_override_yaml_defaults(
@@ -208,6 +229,15 @@ def test_empty_env_preserves_yaml_defaults_and_whitespace_normalizes_to_none(
     assert settings.backend.max_running_polls == 5
     assert settings.backend.running_poll_interval == 0.5
 
+    assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
+    assert settings.ingestion.pdf.max_pages == 50
+    assert settings.ingestion.pdf.max_extracted_chars == 2_000_000
+    assert settings.ingestion.pdf.render_dpi == 150
+    assert settings.ingestion.vision.api_key is None
+    assert settings.ingestion.vision.timeout == 45.0
+    assert settings.ingestion.vision.max_concurrency == 3
+    assert settings.ingestion.image_store.root == "data/ingested_images"
+
 
 def test_prompts_resolve_root_supports_absolute_and_repo_relative_paths(
     tmp_path: Path,
@@ -270,6 +300,15 @@ def test_legacy_flat_env_names_are_ignored(monkeypatch: pytest.MonkeyPatch) -> N
     assert settings.backend.timeout == 10.0
     assert settings.backend.max_running_polls == 5
     assert settings.backend.running_poll_interval == 0.5
+
+    assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
+    assert settings.ingestion.pdf.max_pages == 50
+    assert settings.ingestion.pdf.max_extracted_chars == 2_000_000
+    assert settings.ingestion.pdf.render_dpi == 150
+    assert settings.ingestion.vision.api_key is None
+    assert settings.ingestion.vision.timeout == 45.0
+    assert settings.ingestion.vision.max_concurrency == 3
+    assert settings.ingestion.image_store.root == "data/ingested_images"
 
 
 def test_ingestion_fetch_nested_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -339,3 +378,29 @@ def test_backend_connector_config_rejects_missing_url() -> None:
     assert settings.backend.running_poll_interval == 0.5
     with pytest.raises(ValueError, match="BACKEND__URL"):
         settings.backend.to_backend_connector_config(ai_identity_token="dev_ai_token")
+
+
+def test_ingestion_pdf_vision_and_image_store_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INGESTION__FETCH__MAX_PDF_BYTES", "10485760")
+    monkeypatch.setenv("INGESTION__PDF__MAX_PAGES", "25")
+    monkeypatch.setenv("INGESTION__VISION__PROVIDER", "gemini")
+    monkeypatch.setenv("INGESTION__VISION__MODEL", "gemini-2.5-flash-lite")
+    monkeypatch.setenv("INGESTION__VISION__API_KEY", "vision-secret")
+    monkeypatch.setenv("INGESTION__IMAGE_STORE__ROOT", str(tmp_path / "imgs"))
+
+    settings = Settings(_env_file=None)
+    assert settings.ingestion.fetch.max_pdf_bytes == 10_485_760
+    assert settings.ingestion.pdf.max_pages == 25
+    assert settings.ingestion.image_store.resolve_root() == (tmp_path / "imgs").resolve()
+
+    vision_cfg = settings.ingestion.vision.to_vision_config()
+    assert vision_cfg["provider"] == "gemini"
+    assert vision_cfg["model"] == "gemini-2.5-flash-lite"
+    assert vision_cfg["api_key"] == "vision-secret"
+    assert vision_cfg["max_concurrency"] == 3
+
+    unconfigured = Settings(_env_file=None, ingestion={"vision": {"api_key": "changeme"}})
+    with pytest.raises(ValueError, match="INGESTION__VISION__API_KEY"):
+        unconfigured.ingestion.vision.to_vision_config()

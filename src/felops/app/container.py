@@ -10,13 +10,15 @@ from langgraph.graph.state import CompiledStateGraph
 from felops.adapters.connector import BackendConnector
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.ingestion.chunker import FixedSizeChunker
-from felops.adapters.ingestion.fetcher import HttpTextFetcher
+from felops.adapters.ingestion.fetcher import HttpSourceFetcher
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
 from felops.app.settings import Settings
+from felops.domain.ingestion import SourceType
 from felops.orchestrator.graph import build_graph
 from felops.ports.connector import Connector
 from felops.ports.embedding import EmbeddingModel
+from felops.ports.ingestion import ImageStore, VisionClient
 from felops.ports.llm import LLMProvider
 from felops.ports.prompts import PromptStore
 from felops.ports.retrieval import RetrievalStrategy
@@ -54,6 +56,23 @@ def _resolve_connector(
     return BackendConnector(config)
 
 
+def _resolve_vision_client(
+    settings: Settings,
+    vision_client: VisionClient | None,
+) -> VisionClient | None:
+    if vision_client is not None:
+        return vision_client
+    try:
+        vision_config = settings.ingestion.vision.to_vision_config()
+    except ValueError:
+        return None
+    # Keep LiteLLM and its vendor dependencies off the API import path when
+    # no usable vision API key/provider/model configuration is available.
+    from felops.adapters.ingestion.vision import LiteLLMVisionClient
+
+    return LiteLLMVisionClient(**vision_config)
+
+
 def init_container(
     settings: Settings | None = None,
     *,
@@ -65,6 +84,8 @@ def init_container(
     prompt_store: PromptStore | None = None,
     retriever: RetrievalStrategy | None = None,
     event_bus: EventBus | None = None,
+    vision_client: VisionClient | None = None,
+    image_store: ImageStore | None = None,
 ) -> Container:
     """Build the process-level container once.
 
@@ -124,20 +145,40 @@ def init_container(
 
     ingestion = None
     if resolved_embedding is not None and resolved_vector_store is not None:
+        # Defer importing pdfplumber/pypdfium2 until ingestion is enabled.
+        from felops.adapters.ingestion.image_store import LocalFileImageStore
+        from felops.adapters.ingestion.pdf_parser import LightweightPdfParser
+
         fetch_settings = resolved_settings.ingestion.fetch
+        fetcher = HttpSourceFetcher(
+            timeout_seconds=fetch_settings.timeout_seconds,
+            max_bytes=fetch_settings.max_bytes,
+            max_pdf_bytes=fetch_settings.max_pdf_bytes,
+            allowed_hosts=frozenset(fetch_settings.allowed_hosts) or None,
+            allow_private_hosts=frozenset(fetch_settings.allow_private_hosts),
+            allowed_content_types=frozenset(fetch_settings.allowed_content_types),
+            require_https=fetch_settings.require_https,
+        )
+        resolved_image_store = (
+            image_store
+            if image_store is not None
+            else LocalFileImageStore(resolved_settings.ingestion.image_store.resolve_root())
+        )
+        resolved_vision_client = _resolve_vision_client(resolved_settings, vision_client)
+        pdf_parser = LightweightPdfParser(
+            vision_client=resolved_vision_client,
+            image_store=resolved_image_store,
+            config=resolved_settings.ingestion.pdf.to_pdf_parser_config(),
+        )
         ingestion = IngestionPipeline(
             resolved_embedding,
             resolved_vector_store,
-            text_fetcher=HttpTextFetcher(
-                timeout_seconds=fetch_settings.timeout_seconds,
-                max_bytes=fetch_settings.max_bytes,
-                allowed_hosts=frozenset(fetch_settings.allowed_hosts) or None,
-                allow_private_hosts=frozenset(fetch_settings.allow_private_hosts),
-                allowed_content_types=frozenset(fetch_settings.allowed_content_types),
-                require_https=fetch_settings.require_https,
-            ),
+            text_fetcher=fetcher,
+            source_fetcher=fetcher,
+            parsers={SourceType.PDF: pdf_parser},
             chunker=FixedSizeChunker(),
             max_bytes=fetch_settings.max_bytes,
+            max_extracted_chars=resolved_settings.ingestion.pdf.max_extracted_chars,
         )
 
     knowledge_sources = None

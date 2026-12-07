@@ -13,6 +13,7 @@ from langgraph.graph.state import CompiledStateGraph
 import felops.app.container as container_module
 from felops.adapters.connector import BackendConnector
 from felops.adapters.embedding import TeiEmbeddingModel
+from felops.adapters.ingestion import LightweightPdfParser, LocalFileImageStore
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
 from felops.api.deps import (
@@ -25,7 +26,14 @@ from felops.api.deps import (
 )
 from felops.api.main import app
 from felops.app.container import Container, init_container
-from felops.app.settings import IngestionFetchSettings, IngestionSettings, Settings
+from felops.app.settings import (
+    IngestionFetchSettings,
+    IngestionImageStoreSettings,
+    IngestionSettings,
+    IngestionVisionSettings,
+    Settings,
+)
+from felops.domain.ingestion import SourceType
 from felops.orchestrator.graph import make_thread_config
 from felops.ports.prompts import PromptScope
 from felops.services.event_bus import EventBus
@@ -51,10 +59,22 @@ def _isolate_developer_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
         "VECTOR__TIMEOUT",
         "INGESTION__FETCH__TIMEOUT_SECONDS",
         "INGESTION__FETCH__MAX_BYTES",
+        "INGESTION__FETCH__MAX_PDF_BYTES",
         "INGESTION__FETCH__REQUIRE_HTTPS",
         "INGESTION__FETCH__ALLOWED_HOSTS",
         "INGESTION__FETCH__ALLOW_PRIVATE_HOSTS",
         "INGESTION__FETCH__ALLOWED_CONTENT_TYPES",
+        "INGESTION__PDF__MAX_PAGES",
+        "INGESTION__PDF__MAX_EXTRACTED_CHARS",
+        "INGESTION__PDF__RENDER_DPI",
+        "INGESTION__VISION__PROVIDER",
+        "INGESTION__VISION__MODEL",
+        "INGESTION__VISION__API_KEY",
+        "INGESTION__VISION__API_BASE",
+        "INGESTION__VISION__TIMEOUT",
+        "INGESTION__VISION__MAX_TOKENS",
+        "INGESTION__VISION__MAX_CONCURRENCY",
+        "INGESTION__IMAGE_STORE__ROOT",
         "LLM__API_KEY",
         "LLM__PROVIDER",
         "LLM__MODEL",
@@ -326,6 +346,43 @@ def test_init_container_wires_ingestion_with_configured_fetch_settings(
     assert fetcher.allow_private_hosts == {"docs.example"}
     assert fetcher.allowed_content_types == {"application/pdf", "text/markdown"}
     assert fetcher.require_https is False
+    assert fetcher.max_pdf_bytes == 20_971_520
+    pdf_parser = container.ingestion.parsers[SourceType.PDF]
+    assert isinstance(pdf_parser, LightweightPdfParser)
+    assert pdf_parser._vision_client is None
+    assert isinstance(pdf_parser._image_store, LocalFileImageStore)
+
+
+def test_init_container_wires_pdf_parser_with_vision_when_configured(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from felops.adapters.ingestion.vision import LiteLLMVisionClient
+
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    settings = Settings(
+        _env_file=None,
+        ingestion=IngestionSettings(
+            fetch=IngestionFetchSettings(max_pdf_bytes=12_345_678),
+            vision=IngestionVisionSettings(
+                provider="gemini",
+                model="gemini-2.5-flash-lite",
+                api_key="vision-secret",
+                max_concurrency=4,
+            ),
+            image_store=IngestionImageStoreSettings(root=str(tmp_path / "imgs")),
+        ),
+    )
+
+    container = init_container(settings=settings)
+    assert container.ingestion is not None
+    assert container.ingestion.source_fetcher.max_pdf_bytes == 12_345_678
+    pdf_parser = container.ingestion.parsers[SourceType.PDF]
+    assert isinstance(pdf_parser, LightweightPdfParser)
+    assert isinstance(pdf_parser._vision_client, LiteLLMVisionClient)
+    assert pdf_parser._vision_client.model == "gemini-2.5-flash-lite"
+    assert isinstance(pdf_parser._image_store, LocalFileImageStore)
+    assert pdf_parser._image_store.root == (tmp_path / "imgs").resolve()
 
 
 def test_init_container_wires_tei_when_embedding_url_set(monkeypatch: pytest.MonkeyPatch):

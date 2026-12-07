@@ -242,6 +242,14 @@ def test_get_file_serves_en_and_ar_kb_documents(client: TestClient) -> None:
     assert "250" in ar_resp.text
 
 
+def test_get_file_serves_en_and_ar_pdf_fixtures_as_application_pdf(client: TestClient) -> None:
+    for path in ("/files/en/sample-policy.pdf", "/files/ar/sample-policy.ar.pdf"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == "application/pdf"
+        assert resp.content.startswith(b"%PDF-")
+
+
 def test_get_file_rejects_unknown_locale_missing_file_and_traversal(client: TestClient) -> None:
     assert client.get("/files/fr/shipping-delivery.txt").status_code == 404
     assert client.get("/files/en/does-not-exist.txt").status_code == 404

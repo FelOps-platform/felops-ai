@@ -1,0 +1,528 @@
+"""Unit tests for `LightweightPdfParser` and `_pdf_layout` using programmatic PDFs."""
+
+from __future__ import annotations
+
+import asyncio
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from felops.adapters.ingestion.image_store import LocalFileImageStore
+from felops.adapters.ingestion.pdf_parser import LightweightPdfParser, PdfParserConfig
+from felops.domain.ingestion import (
+    IngestionError,
+    IngestionErrorCode,
+    IngestionSource,
+    PageRoute,
+    SourceType,
+)
+from felops.ports.ingestion import DocumentParser
+from felops.services.ingestion.text import normalize_and_validate_text
+
+
+def _build_pdf(
+    pages: list[dict[str, object]],
+    *,
+    encrypt: bool = False,
+) -> bytes:
+    """Build a valid binary PDF 1.4 document with optional images, Arabic CMap, or encryption."""
+    objs: list[bytes] = []
+
+    def add_obj(body: bytes) -> int:
+        objs.append(body)
+        return len(objs)
+
+    f1 = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    f2 = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+    cmap_stream = (
+        b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+        b"/CMapName /Test-Arabic def\n/CMapType 2 def\n"
+        b"1 begincodespacerange\n<20> <7E>\nendcodespacerange\n"
+        b"5 beginbfchar\n"
+        b"<61> <0627>\n"
+        b"<62> <0628>\n"
+        b"<63> <062A>\n"
+        b"<64> <0645>\n"
+        b"<65> <0631>\n"
+        b"endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+    )
+    cmap_obj = add_obj(
+        f"<< /Length {len(cmap_stream)} >>\nstream\n".encode("ascii")
+        + cmap_stream
+        + b"\nendstream"
+    )
+    f3 = add_obj(
+        f"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode {cmap_obj} 0 R >>".encode(
+            "ascii"
+        )
+    )
+
+    pages_placeholder = add_obj(b"PLACEHOLDER")
+    page_ids: list[int] = []
+    for spec in pages:
+        res_parts = [f"/Font << /F1 {f1} 0 R /F2 {f2} 0 R /F3 {f3} 0 R >>"]
+        raw_images = spec.get("images")
+        if raw_images is None and spec.get("image") is not None:
+            raw_images = [spec["image"]]
+        if raw_images:
+            xobj_entries: list[str] = []
+            for img_idx, image_spec in enumerate(raw_images, start=1):  # type: ignore[arg-type]
+                iw, ih, rgb = image_spec
+                comp = zlib.compress(rgb)
+                im_id = add_obj(
+                    f"<< /Type /XObject /Subtype /Image /Width {iw} /Height {ih} "
+                    f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
+                    f"/Length {len(comp)} >>\nstream\n".encode("ascii")
+                    + comp
+                    + b"\nendstream"
+                )
+                xobj_entries.append(f"/Im{img_idx} {im_id} 0 R")
+            res_parts.append(f"/XObject << {' '.join(xobj_entries)} >>")
+        content: bytes = spec["content"]  # type: ignore[assignment]
+        c_id = add_obj(
+            f"<< /Length {len(content)} >>\nstream\n".encode("ascii") + content + b"\nendstream"
+        )
+        p_id = add_obj(
+            f"<< /Type /Page /Parent {pages_placeholder} 0 R /MediaBox [0 0 612 792] "
+            f"/Resources << {' '.join(res_parts)} >> /Contents {c_id} 0 R >>".encode("ascii")
+        )
+        page_ids.append(p_id)
+
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objs[pages_placeholder - 1] = (
+        f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii")
+    )
+    cat_id = add_obj(f"<< /Type /Catalog /Pages {pages_placeholder} 0 R >>".encode("ascii"))
+
+    enc_str = ""
+    if encrypt:
+        enc_id = add_obj(
+            b"<< /Filter /Standard /V 1 /R 2 /O <"
+            + b"00" * 32
+            + b"> /U <"
+            + b"00" * 32
+            + b"> /P -4 >>"
+        )
+        enc_str = f" /Encrypt {enc_id} 0 R /ID [<01> <01>]"
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for idx, body in enumerate(objs, start=1):
+        offsets.append(len(out))
+        out.extend(f"{idx} 0 obj\n".encode("ascii") + body + b"\nendobj\n")
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer\n<< /Size {len(objs) + 1} /Root {cat_id} 0 R{enc_str} >>\n"
+        f"startxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(out)
+
+
+def _source(source_id: str = "src_pdf_1") -> IngestionSource:
+    return IngestionSource(
+        workspace_id="ws-1",
+        agent_id="agent-1",
+        source_id=source_id,
+        type=SourceType.PDF,
+        name="policy.pdf",
+        ref="https://files.example/policy.pdf",
+    )
+
+
+@dataclass
+class _FakeVision:
+    ocr_markdown: str = "# Scanned Heading\n\nOCR body text."
+    image_description: str = "Red status banner diagram."
+    fail_on_ocr: Exception | None = None
+    fail_on_describe: Exception | None = None
+
+    def __post_init__(self) -> None:
+        self.describe_calls: list[dict[str, object]] = []
+        self.ocr_calls: list[dict[str, object]] = []
+
+    async def describe_image(
+        self,
+        image_bytes: bytes,
+        *,
+        mime_type: str = "image/png",
+        context_hint: str | None = None,
+    ) -> str:
+        self.describe_calls.append(
+            {"size": len(image_bytes), "mime_type": mime_type, "context_hint": context_hint}
+        )
+        if self.fail_on_describe is not None:
+            raise self.fail_on_describe
+        return self.image_description
+
+    async def ocr_page_to_markdown(
+        self,
+        page_image_bytes: bytes,
+        *,
+        mime_type: str = "image/png",
+        language_hint: str | None = None,
+    ) -> str:
+        self.ocr_calls.append(
+            {"size": len(page_image_bytes), "mime_type": mime_type, "language_hint": language_hint}
+        )
+        if self.fail_on_ocr is not None:
+            raise self.fail_on_ocr
+        return self.ocr_markdown
+
+
+def test_satisfies_document_parser_protocol() -> None:
+    assert isinstance(LightweightPdfParser(), DocumentParser)
+
+
+@pytest.mark.asyncio
+async def test_digital_pdf_preserves_headings_table_bullets_and_inline_image(
+    tmp_path: Path,
+) -> None:
+    rgb = bytes([200, 40, 40] * (120 * 80))
+    content = (
+        b"BT /F1 22 Tf 1 0 0 1 72 720 Tm (Shipping Policy) Tj ET\n"
+        b"BT /F1 11 Tf 1 0 0 1 72 690 Tm (Orders ship within two business days.) Tj ET\n"
+        b"BT /F1 16 Tf 1 0 0 1 72 650 Tm (Delivery Rates) Tj ET\n"
+        b"1 w 72 540 300 60 re S 72 570 m 372 570 l S 222 540 m 222 600 l S\n"
+        b"BT /F2 11 Tf 1 0 0 1 80 580 Tm (Tier) Tj 1 0 0 1 230 580 Tm (Fee) Tj ET\n"
+        b"BT /F1 11 Tf 1 0 0 1 80 550 Tm (Express) Tj 1 0 0 1 230 550 Tm (25 SAR) Tj ET\n"
+        b"q 120 0 0 80 72 410 cm /Im1 Do Q\n"
+        b"BT /F1 11 Tf 1 0 0 1 72 370 Tm (- Standard tracking included) Tj ET\n"
+        b"BT /F1 11 Tf 1 0 0 1 72 345 Tm (Final support notice.) Tj ET\n"
+    )
+    raw = _build_pdf([{"content": content, "image": (120, 80, rgb)}])
+    image_store = LocalFileImageStore(tmp_path)
+    vision = _FakeVision(image_description="Chart of regional delivery zones.")
+    parser = LightweightPdfParser(vision_client=vision, image_store=image_store)
+
+    parsed = await parser.parse(raw, source=_source())
+
+    assert parsed.page_count == 1
+    assert parsed.page_routes == (PageRoute.DIGITAL,)
+    assert len(parsed.images) == 1
+    assert parsed.images[0].storage_key == "local://ws-1/src_pdf_1/p1_img1.png"
+    assert (tmp_path / "ws-1" / "src_pdf_1" / "p1_img1.png").is_file()
+    assert "# Shipping Policy" in parsed.text
+    assert "## Delivery Rates" in parsed.text
+    assert "| Tier | Fee |\n| --- | --- |\n| Express | 25 SAR |" in parsed.text
+    assert "> Image description: Chart of regional delivery zones." in parsed.text
+    assert "- Standard tracking included" in parsed.text
+    # Ensure table cells are not duplicated outside the Markdown table.
+    assert parsed.text.count("Express") == 1
+    # Ensure vertical ordering: heading -> table -> image description -> bottom text.
+    pos_heading = parsed.text.index("## Delivery Rates")
+    pos_table = parsed.text.index("| Tier | Fee |")
+    pos_image = parsed.text.index("> Image description:")
+    pos_footer = parsed.text.index("Final support notice.")
+    assert pos_heading < pos_table < pos_image < pos_footer
+    assert len(vision.describe_calls) == 1
+    assert len(vision.ocr_calls) == 0
+
+
+@pytest.mark.asyncio
+async def test_digital_pdf_omits_image_description_when_vision_unconfigured(
+    tmp_path: Path,
+) -> None:
+    rgb = bytes([20, 120, 220] * (120 * 80))
+    content = (
+        b"BT /F1 11 Tf 1 0 0 1 72 700 Tm "
+        b"(Company overview paragraph with enough digital text.) Tj ET\n"
+        b"q 120 0 0 80 72 500 cm /Im1 Do Q\n"
+    )
+    raw = _build_pdf([{"content": content, "image": (120, 80, rgb)}])
+    image_store = LocalFileImageStore(tmp_path)
+    parser = LightweightPdfParser(vision_client=None, image_store=image_store)
+
+    parsed = await parser.parse(raw, source=_source())
+
+    assert parsed.page_routes == (PageRoute.DIGITAL,)
+    assert len(parsed.images) == 1
+    assert parsed.images[0].description is None
+    assert "[Image omitted: vision model not configured]" in parsed.text
+    assert (tmp_path / "ws-1" / "src_pdf_1" / "p1_img1.png").is_file()
+
+
+@pytest.mark.asyncio
+async def test_digital_pdf_filters_tiny_images_and_caps_count(tmp_path: Path) -> None:
+    small_rgb = bytes([10, 10, 10] * (16 * 16))
+    content = (
+        b"BT /F1 11 Tf 1 0 0 1 72 700 Tm "
+        b"(Digital document containing only a tiny decorative icon.) Tj ET\n"
+        b"q 16 0 0 16 72 600 cm /Im1 Do Q\n"
+    )
+    raw = _build_pdf([{"content": content, "image": (16, 16, small_rgb)}])
+    image_store = LocalFileImageStore(tmp_path)
+    vision = _FakeVision()
+    parser = LightweightPdfParser(vision_client=vision, image_store=image_store)
+
+    parsed = await parser.parse(raw, source=_source())
+
+    assert parsed.images == ()
+    assert vision.describe_calls == []
+    assert not (tmp_path / "ws-1" / "src_pdf_1").exists()
+
+
+@pytest.mark.asyncio
+async def test_scanned_and_arabic_pages_route_to_vision_ocr() -> None:
+    scan_rgb = bytes([240, 240, 240] * (500 * 700))
+    scanned_page = {"content": b"q 500 0 0 700 50 50 cm /Im1 Do Q\n", "image": (500, 700, scan_rgb)}
+    arabic_page = {"content": b"BT /F3 12 Tf 1 0 0 1 72 700 Tm (abcdeabcdeabcdeabcde) Tj ET\n"}
+    raw = _build_pdf([scanned_page, arabic_page])
+    vision = _FakeVision(ocr_markdown="# عنوان الصفحة\n\nنص عربي واضح.")
+    parser = LightweightPdfParser(vision_client=vision)
+
+    parsed = await parser.parse(raw, source=_source())
+
+    assert parsed.page_count == 2
+    assert parsed.page_routes == (PageRoute.OCR_SCANNED, PageRoute.OCR_ARABIC)
+    assert [call["language_hint"] for call in vision.ocr_calls] == [None, "ar"]
+    assert "# عنوان الصفحة" in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_scanned_or_arabic_pdf_fails_when_vision_unconfigured(tmp_path: Path) -> None:
+    scan_rgb = bytes([240, 240, 240] * (500 * 700))
+    raw = _build_pdf(
+        [{"content": b"q 500 0 0 700 50 50 cm /Im1 Do Q\n", "image": (500, 700, scan_rgb)}]
+    )
+    image_store = LocalFileImageStore(tmp_path)
+    parser = LightweightPdfParser(vision_client=None, image_store=image_store)
+
+    with pytest.raises(IngestionError) as err:
+        await parser.parse(raw, source=_source())
+    assert err.value.code is IngestionErrorCode.PARSE_FAILED
+    assert err.value.retryable is False
+
+
+@pytest.mark.asyncio
+async def test_transient_vision_error_cleans_up_partial_images(tmp_path: Path) -> None:
+    rgb = bytes([50, 150, 50] * (120 * 80))
+    page_1 = {
+        "content": (
+            b"BT /F1 11 Tf 1 0 0 1 72 700 Tm "
+            b"(Page one digital content with an embedded chart.) Tj ET\n"
+            b"q 120 0 0 80 72 500 cm /Im1 Do Q\n"
+        ),
+        "image": (120, 80, rgb),
+    }
+    scan_rgb = bytes([240, 240, 240] * (500 * 700))
+    page_2 = {"content": b"q 500 0 0 700 50 50 cm /Im1 Do Q\n", "image": (500, 700, scan_rgb)}
+    raw = _build_pdf([page_1, page_2])
+
+    image_store = LocalFileImageStore(tmp_path)
+    vision = _FakeVision(
+        fail_on_ocr=IngestionError(IngestionErrorCode.PARSE_FAILED, "rate limited", retryable=True)
+    )
+    parser = LightweightPdfParser(vision_client=vision, image_store=image_store)
+
+    with pytest.raises(IngestionError) as err:
+        await parser.parse(raw, source=_source("src_cleanup"))
+    assert err.value.code is IngestionErrorCode.PARSE_FAILED
+    assert err.value.retryable is True
+    assert not (tmp_path / "ws-1" / "src_cleanup").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_bytes",
+    [
+        b"not a pdf file at all",
+        b"%PDF-1.4\ncorrupt body without xref or catalog",
+    ],
+)
+async def test_corrupt_and_non_pdf_bytes_fail_cleanly(bad_bytes: bytes) -> None:
+    parser = LightweightPdfParser()
+    with pytest.raises(IngestionError) as err:
+        await parser.parse(bad_bytes, source=_source())
+    assert err.value.code is IngestionErrorCode.PARSE_FAILED
+    assert err.value.retryable is False
+
+
+@pytest.mark.asyncio
+async def test_encrypted_pdf_and_page_limit_are_rejected() -> None:
+    parser = LightweightPdfParser(config=PdfParserConfig(max_pages=2))
+    enc = _build_pdf(
+        [{"content": b"BT /F1 11 Tf 1 0 0 1 72 700 Tm (Encrypted text.) Tj ET\n"}],
+        encrypt=True,
+    )
+    with pytest.raises(IngestionError) as enc_err:
+        await parser.parse(enc, source=_source())
+    assert enc_err.value.code is IngestionErrorCode.PARSE_FAILED
+    assert enc_err.value.retryable is False
+
+    three_pages = _build_pdf(
+        [{"content": b"BT /F1 11 Tf 1 0 0 1 72 700 Tm (Digital page text content.) Tj ET\n"}]
+        * 3
+    )
+    with pytest.raises(IngestionError) as limit_err:
+        await parser.parse(three_pages, source=_source())
+    assert limit_err.value.code is IngestionErrorCode.VALIDATION_ERROR
+    assert limit_err.value.retryable is False
+
+
+@pytest.mark.asyncio
+async def test_blank_pdf_raises_empty_content_and_control_chars_sanitize() -> None:
+    blank = _build_pdf([{"content": b""}])
+    with pytest.raises(IngestionError) as empty_err:
+        await LightweightPdfParser().parse(blank, source=_source())
+    assert empty_err.value.code is IngestionErrorCode.EMPTY_CONTENT
+
+    raw_with_controls = _build_pdf(
+        [
+            {
+                "content": (
+                    b"BT /F1 11 Tf 1 0 0 1 72 700 Tm "
+                    b"(Clean text\\014with form feed and enough digital text.) Tj ET\n"
+                )
+            }
+        ]
+    )
+    parsed = await LightweightPdfParser().parse(raw_with_controls, source=_source())
+    normalized = normalize_and_validate_text(parsed.text)
+    assert "Clean text" in normalized
+
+
+@pytest.mark.asyncio
+async def test_garbled_cid_text_routes_to_ocr_scanned() -> None:
+    garbled = _build_pdf(
+        [
+            {
+                "content": (
+                    b"BT /F1 11 Tf 1 0 0 1 72 700 Tm "
+                    b"(\\(cid:12\\)\\(cid:34\\)\\(cid:56\\)\\(cid:78\\)\\(cid:90\\)) Tj ET\n"
+                )
+            }
+        ]
+    )
+    vision = _FakeVision(ocr_markdown="# Recovered Title\n\nRecovered text.")
+    parsed = await LightweightPdfParser(vision_client=vision).parse(garbled, source=_source())
+    assert parsed.page_routes == (PageRoute.OCR_SCANNED,)
+    assert "Recovered Title" in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_parsing_runs_off_asyncio_event_loop() -> None:
+    raw = _build_pdf(
+        [{"content": b"BT /F1 11 Tf 1 0 0 1 72 700 Tm (Event loop safety check document.) Tj ET\n"}]
+        * 2
+    )
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        for _ in range(5):
+            ticks += 1
+            await asyncio.sleep(0)
+
+    parser = LightweightPdfParser()
+    parsed, _ = await asyncio.gather(parser.parse(raw, source=_source()), ticker())
+    assert parsed.page_count == 2
+    assert ticks == 5
+
+
+@pytest.mark.asyncio
+async def test_max_extracted_chars_is_enforced_by_parser() -> None:
+    raw = _build_pdf(
+        [
+            {
+                "content": (
+                    b"BT /F1 11 Tf 1 0 0 1 72 700 Tm "
+                    b"(Digital document with forty-plus characters!) Tj ET\n"
+                )
+            }
+        ]
+    )
+    parser = LightweightPdfParser(config=PdfParserConfig(max_extracted_chars=10))
+    with pytest.raises(IngestionError) as err:
+        await parser.parse(raw, source=_source())
+    assert err.value.code is IngestionErrorCode.VALIDATION_ERROR
+    assert err.value.retryable is False
+
+
+@pytest.mark.asyncio
+async def test_max_images_per_page_and_per_doc_caps_are_enforced(tmp_path: Path) -> None:
+    rgb_a = bytes([200, 50, 50] * (120 * 80))
+    rgb_b = bytes([50, 200, 50] * (120 * 80))
+    rgb_c = bytes([50, 50, 200] * (120 * 80))
+    page_content = (
+        b"BT /F1 11 Tf 1 0 0 1 72 720 Tm "
+        b"(Digital page containing three distinct figures for cap checks.) Tj ET\n"
+        b"q 120 0 0 80 72 580 cm /Im1 Do Q\n"
+        b"q 120 0 0 80 72 460 cm /Im2 Do Q\n"
+        b"q 120 0 0 80 72 340 cm /Im3 Do Q\n"
+    )
+    imgs = [(120, 80, rgb_a), (120, 80, rgb_b), (120, 80, rgb_c)]
+    raw = _build_pdf(
+        [
+            {"content": page_content, "images": imgs},
+            {"content": page_content, "images": imgs},
+        ]
+    )
+    vision = _FakeVision()
+    store = LocalFileImageStore(tmp_path)
+    parser = LightweightPdfParser(
+        vision_client=vision,
+        image_store=store,
+        config=PdfParserConfig(max_images_per_page=2, max_images_per_doc=3),
+    )
+
+    parsed = await parser.parse(raw, source=_source("src_caps"))
+    assert [img.image_id for img in parsed.images] == ["p1_img1", "p1_img2", "p2_img1"]
+    assert len(vision.describe_calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_overlapping_duplicate_xobject_images_are_deduplicated(tmp_path: Path) -> None:
+    rgb = bytes([180, 120, 60] * (120 * 80))
+    content = (
+        b"BT /F1 11 Tf 1 0 0 1 72 720 Tm "
+        b"(Digital page with overlaid alpha mask image at identical box.) Tj ET\n"
+        b"q 120 0 0 80 72 500 cm /Im1 Do Q\n"
+        b"q 120 0 0 80 72 500 cm /Im2 Do Q\n"
+    )
+    raw = _build_pdf([{"content": content, "images": [(120, 80, rgb), (120, 80, rgb)]}])
+    vision = _FakeVision()
+    parser = LightweightPdfParser(
+        vision_client=vision,
+        image_store=LocalFileImageStore(tmp_path),
+    )
+
+    parsed = await parser.parse(raw, source=_source("src_iou"))
+    assert len(parsed.images) == 1
+    assert len(vision.describe_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_pdf_parses_with_pdfium_succeed(tmp_path: Path) -> None:
+    rgb = bytes([90, 140, 210] * (120 * 80))
+    digital_with_img = _build_pdf(
+        [
+            {
+                "content": (
+                    b"BT /F1 11 Tf 1 0 0 1 72 700 Tm "
+                    b"(Concurrent digital document with embedded image.) Tj ET\n"
+                    b"q 120 0 0 80 72 500 cm /Im1 Do Q\n"
+                ),
+                "image": (120, 80, rgb),
+            }
+        ]
+    )
+    scan_rgb = bytes([230] * (500 * 700 * 3))
+    scanned_pdf = _build_pdf(
+        [{"content": b"q 500 0 0 700 50 50 cm /Im1 Do Q\n", "image": (500, 700, scan_rgb)}]
+    )
+    parser = LightweightPdfParser(
+        vision_client=_FakeVision(),
+        image_store=LocalFileImageStore(tmp_path),
+    )
+    results = await asyncio.gather(
+        parser.parse(digital_with_img, source=_source("src_c1")),
+        parser.parse(scanned_pdf, source=_source("src_c2")),
+        parser.parse(digital_with_img, source=_source("src_c3")),
+        parser.parse(scanned_pdf, source=_source("src_c4")),
+    )
+    assert all(res.text.strip() for res in results)

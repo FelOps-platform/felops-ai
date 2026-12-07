@@ -8,15 +8,25 @@ from pydantic import ValidationError
 from felops.domain.ingestion import (
     ChunkingConfig,
     Document,
+    ExtractedImageRef,
     IngestionError,
     IngestionErrorCode,
     IngestionResult,
     IngestionSource,
     IngestionStatus,
+    PageRoute,
+    ParsedDocument,
     SourceType,
     TextChunk,
 )
-from felops.ports.ingestion import Chunker, TextFetcher
+from felops.ports.ingestion import (
+    Chunker,
+    DocumentParser,
+    ImageStore,
+    SourceFetcher,
+    TextFetcher,
+    VisionClient,
+)
 
 
 def source(**overrides: object) -> IngestionSource:
@@ -276,3 +286,85 @@ def test_protocols_are_runtime_checkable() -> None:
     assert isinstance(BasicChunker(), Chunker)
     assert not isinstance(object(), TextFetcher)
     assert not isinstance(object(), Chunker)
+    assert not isinstance(object(), SourceFetcher)
+    assert not isinstance(object(), DocumentParser)
+    assert not isinstance(object(), VisionClient)
+    assert not isinstance(object(), ImageStore)
+
+    class FullSourceFetcher:
+        async def fetch(self, ref: str, *, source_type: SourceType = SourceType.TXT) -> bytes:
+            return ref.encode()
+
+    class StubParser:
+        async def parse(self, raw: bytes, *, source: IngestionSource) -> ParsedDocument:
+            return ParsedDocument(text="ok", page_count=1)
+
+    class StubVision:
+        async def describe_image(
+            self,
+            image_bytes: bytes,
+            *,
+            mime_type: str = "image/png",
+            context_hint: str | None = None,
+        ) -> str:
+            return "desc"
+
+        async def ocr_page_to_markdown(
+            self,
+            page_image_bytes: bytes,
+            *,
+            mime_type: str = "image/png",
+            language_hint: str | None = None,
+        ) -> str:
+            return "# Page"
+
+    class StubImageStore:
+        async def save(
+            self,
+            *,
+            workspace_id: str,
+            source_id: str,
+            image_id: str,
+            data: bytes,
+            mime_type: str = "image/png",
+        ) -> str:
+            return f"local://{workspace_id}/{source_id}/{image_id}.png"
+
+        async def delete_source(self, *, workspace_id: str, source_id: str) -> int:
+            return 0
+
+    assert isinstance(FullSourceFetcher(), SourceFetcher)
+    assert isinstance(StubParser(), DocumentParser)
+    assert isinstance(StubVision(), VisionClient)
+    assert isinstance(StubImageStore(), ImageStore)
+
+
+def test_parsed_document_and_image_ref_validation() -> None:
+    assert [item.value for item in PageRoute] == ["empty", "digital", "ocr_scanned", "ocr_arabic"]
+    img = ExtractedImageRef(
+        image_id="p1_img1",
+        page_number=1,
+        storage_key="local://w/s/p1_img1.png",
+        sha256="abc123",
+        description="Sales chart",
+    )
+    doc = ParsedDocument(
+        text="# Title",
+        page_count=1,
+        page_routes=(PageRoute.DIGITAL,),
+        images=(img,),
+    )
+    assert doc.page_routes == (PageRoute.DIGITAL,)
+    assert doc.images[0].description == "Sales chart"
+
+    with pytest.raises(ValidationError):
+        ExtractedImageRef(
+            image_id="  ",
+            page_number=1,
+            storage_key="local://w/s/p1_img1.png",
+            sha256="abc",
+        )
+    with pytest.raises(ValidationError):
+        ParsedDocument(text="   ", page_count=1)
+    with pytest.raises(ValidationError):
+        ParsedDocument(text="ok", page_count=0)

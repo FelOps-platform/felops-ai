@@ -19,7 +19,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Security
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -296,8 +296,10 @@ class _MockBackendState:
             raise HTTPException(status_code=404, detail=f"unknown file: {locale}/{filename}")
         return candidate
 
-    def read_kb_file(self, locale: str, filename: str) -> PlainTextResponse:
+    def read_kb_file(self, locale: str, filename: str) -> Response:
         path = self._resolve_kb_path(locale, filename)
+        if path.suffix.lower() == ".pdf":
+            return Response(content=path.read_bytes(), media_type="application/pdf")
         return PlainTextResponse(
             path.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8"
         )
@@ -522,7 +524,7 @@ def list_files(
 
 def get_file(
     locale: str, filename: str, state: _MockBackendState = Depends(_get_state)
-) -> PlainTextResponse:
+) -> Response:
     return state.read_kb_file(locale, filename)
 
 
@@ -567,9 +569,7 @@ def _register_fixture_routes(app: FastAPI) -> None:
 
 def _register_file_routes(app: FastAPI) -> None:
     app.add_api_route("/files", list_files, methods=["GET"])
-    app.add_api_route(
-        "/files/{locale}/{filename}", get_file, methods=["GET"], response_class=PlainTextResponse
-    )
+    app.add_api_route("/files/{locale}/{filename}", get_file, methods=["GET"])
 
 
 def _register_webhook_routes(app: FastAPI) -> None:

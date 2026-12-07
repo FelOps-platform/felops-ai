@@ -26,6 +26,7 @@ from felops.ports.llm import ProviderCaps
 if TYPE_CHECKING:
     from felops.adapters.connector import BackendConnectorConfig
     from felops.adapters.embedding import TeiConfig
+    from felops.adapters.ingestion import PdfParserConfig
     from felops.adapters.vector import QdrantConfig
 
 
@@ -132,16 +133,103 @@ class IngestionFetchSettings(BaseModel):
 
     timeout_seconds: float = Field(default=15.0, gt=0)
     max_bytes: int = Field(default=1_048_576, gt=0)
+    max_pdf_bytes: int = Field(default=20_971_520, gt=0)
     require_https: bool = True
     allowed_hosts: list[str] = Field(default_factory=list)
     allow_private_hosts: list[str] = Field(default_factory=list)
     allowed_content_types: list[str] = Field(default_factory=list)
 
 
+class IngestionPdfSettings(BaseModel):
+    """Lightweight CPU PDF parser limits and classification thresholds."""
+
+    max_pages: int = Field(default=50, gt=0)
+    max_extracted_chars: int = Field(default=2_000_000, gt=0)
+    render_dpi: int = Field(default=150, ge=72, le=300)
+    min_digital_chars: int = Field(default=40, ge=0)
+    arabic_char_ratio: float = Field(default=0.10, gt=0.0, le=1.0)
+    arabic_min_chars: int = Field(default=15, ge=1)
+    garbled_char_ratio: float = Field(default=0.15, gt=0.0, le=1.0)
+    scan_image_area_ratio: float = Field(default=0.85, gt=0.0, le=1.0)
+    scan_max_chars: int = Field(default=80, ge=0)
+    min_image_px: int = Field(default=64, ge=1)
+    min_image_area_ratio: float = Field(default=0.01, ge=0.0, le=1.0)
+    max_images_per_page: int = Field(default=5, ge=0)
+    max_images_per_doc: int = Field(default=20, ge=0)
+
+    def to_pdf_parser_config(self) -> PdfParserConfig:
+        """Build ``PdfParserConfig`` from merged YAML + env settings."""
+        from felops.adapters.ingestion import PdfParserConfig
+
+        return PdfParserConfig(
+            max_pages=self.max_pages,
+            max_extracted_chars=self.max_extracted_chars,
+            render_dpi=self.render_dpi,
+            min_digital_chars=self.min_digital_chars,
+            arabic_char_ratio=self.arabic_char_ratio,
+            arabic_min_chars=self.arabic_min_chars,
+            garbled_char_ratio=self.garbled_char_ratio,
+            scan_image_area_ratio=self.scan_image_area_ratio,
+            scan_max_chars=self.scan_max_chars,
+            min_image_px=self.min_image_px,
+            min_image_area_ratio=self.min_image_area_ratio,
+            max_images_per_page=self.max_images_per_page,
+            max_images_per_doc=self.max_images_per_doc,
+        )
+
+
+class IngestionVisionSettings(BaseModel):
+    """External multimodal vision LLM settings for OCR and image description."""
+
+    provider: OptionalStr = None
+    model: OptionalStr = None
+    api_key: OptionalStr = Field(default=None, repr=False)
+    api_base: OptionalStr = None
+    timeout: float = Field(default=45.0, gt=0)
+    max_tokens: int = Field(default=2048, gt=0)
+    max_concurrency: int = Field(default=3, gt=0)
+
+    def to_vision_config(self) -> dict[str, Any]:
+        """Build keyword arguments for the configured LiteLLM vision client."""
+        if _is_placeholder(self.api_key):
+            raise ValueError("INGESTION__VISION__API_KEY is missing or contains a placeholder")
+        if _is_placeholder(self.provider):
+            raise ValueError("ingestion.vision.provider is missing or contains a placeholder")
+        if _is_placeholder(self.model):
+            raise ValueError("ingestion.vision.model is missing or contains a placeholder")
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "api_key": self.api_key,
+            "api_base": self.api_base,
+            "timeout": self.timeout,
+            "max_tokens": self.max_tokens,
+            "max_concurrency": self.max_concurrency,
+        }
+
+
+class IngestionImageStoreSettings(BaseModel):
+    """Interim local filesystem store settings for extracted ingestion images."""
+
+    root: NonBlankStr = "data/ingested_images"
+
+    def resolve_root(self) -> Path:
+        """Resolve image storage root relative to the project root when needed."""
+        root = Path(self.root).expanduser()
+        if not root.is_absolute():
+            root = resolve_project_root() / root
+        return root.resolve()
+
+
 class IngestionSettings(BaseModel):
     """Ingestion pipeline configuration."""
 
     fetch: IngestionFetchSettings = Field(default_factory=IngestionFetchSettings)
+    pdf: IngestionPdfSettings = Field(default_factory=IngestionPdfSettings)
+    vision: IngestionVisionSettings = Field(default_factory=IngestionVisionSettings)
+    image_store: IngestionImageStoreSettings = Field(
+        default_factory=IngestionImageStoreSettings
+    )
 
 
 class LLMSettings(BaseModel):
