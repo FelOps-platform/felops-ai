@@ -318,14 +318,33 @@ def test_webhook_sink_accepts_ingestion_status(client: TestClient) -> None:
         agent_id=34,
         conversation_id=None,
         job_id=None,
-        data={"status": "completed", "source_id": "src-1"},
+        data={"status": "completed", "source_id": 101},
     )
     response = client.post("/webhooks/ai", json=event, headers=_AI_AUTH_HEADERS)
 
     assert response.status_code == 202
-    assert (
-        client.get("/webhooks/ai?type=ingestion.status").json()[0]["data"]["status"] == "completed"
-    )
+    saved = client.get("/webhooks/ai?type=ingestion.status").json()[0]
+    assert saved["data"] == {"status": "completed", "source_id": 101}
+    assert type(saved["data"]["source_id"]) is int
+
+
+@pytest.mark.parametrize("source_id", ["101", True, 0, -1, None])
+def test_webhook_sink_rejects_non_positive_integer_ingestion_source_id(
+    client: TestClient, source_id: Any
+) -> None:
+    event = _webhook_event(type="ingestion.status", data={"source_id": source_id})
+
+    response = client.post("/webhooks/ai", json=event, headers=_AI_AUTH_HEADERS)
+
+    assert response.status_code == 422
+
+
+def test_webhook_sink_requires_ingestion_source_id(client: TestClient) -> None:
+    event = _webhook_event(type="ingestion.status", data={"status": "ready"})
+
+    response = client.post("/webhooks/ai", json=event, headers=_AI_AUTH_HEADERS)
+
+    assert response.status_code == 422
 
 
 def test_webhook_sink_accepts_usage_recorded(client: TestClient) -> None:

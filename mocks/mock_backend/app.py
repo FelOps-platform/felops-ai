@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Security
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _LOCAL_FIXTURES = Path(__file__).parent / "fixtures"
@@ -115,6 +115,14 @@ class WebhookEvent(BaseModel):
     conversation_id: str | int | None = None
     job_id: str | int | None = None
     data: dict[str, Any]
+
+    @model_validator(mode="after")
+    def validate_ingestion_source_id(self) -> WebhookEvent:
+        if self.type == "ingestion.status":
+            source_id = self.data.get("source_id")
+            if isinstance(source_id, bool) or not isinstance(source_id, int) or source_id <= 0:
+                raise ValueError("ingestion.status data.source_id must be a positive integer")
+        return self
 
 
 def _coerce_wire_id(value: str | int, field_name: str) -> str | int:
@@ -231,8 +239,7 @@ class _MockBackendState:
             else None
         )
         self.disconnected_connectors = {
-            ws: set(connectors)
-            for ws, connectors in (config.disconnected_connectors or {}).items()
+            ws: set(connectors) for ws, connectors in (config.disconnected_connectors or {}).items()
         }
         self.failures = dict(config.failures or {})
         self.running_responses = dict(config.running_responses or {})
@@ -338,9 +345,7 @@ class _MockBackendState:
         with self.tool_lock:
             return self._execute_locked(clean_ws, body, tool, examples)
 
-    def _lookup_tool(
-        self, tool_id: str
-    ) -> tuple[Mapping[str, Any] | None, Mapping[str, Any]]:
+    def _lookup_tool(self, tool_id: str) -> tuple[Mapping[str, Any] | None, Mapping[str, Any]]:
         catalog = _load_json(self.catalog_path)
         tools_by_id = {tool["tool_id"]: tool for tool in catalog.get("tools", ())}
         return tools_by_id.get(tool_id), dict(catalog.get("examples") or {})
