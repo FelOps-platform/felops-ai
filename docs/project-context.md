@@ -22,7 +22,8 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   a second job on a busy conversation gets 409. Jobs and the key ledger are in memory
   ([`message_service.py`](../src/felops/services/message_service.py)).
 - **Knowledge sources** ([`knowledge_sources.py`](../src/felops/api/knowledge_sources.py)):
-  `POST /workspaces/{workspace_id}/knowledge-sources` (202) and `GET .../knowledge-sources/{source_id}`.
+  `POST /workspaces/{workspace_id}/knowledge-sources` (202; requires and echoes a positive integer
+  `source_id` assigned by the Backend) and `GET .../knowledge-sources/{source_id}`.
   Records live in an in-memory store; the routes answer 503 when ingestion is not configured. No
   SSE, jobs, approvals, catalog, config or mode endpoints exist yet.
 - **Graph v1** ([`graph.py`](../src/felops/orchestrator/graph.py)):
