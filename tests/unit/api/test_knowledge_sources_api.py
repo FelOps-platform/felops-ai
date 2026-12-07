@@ -104,9 +104,9 @@ def test_failed_source_reports_the_pipeline_error_code():
 
 def test_agent_id_accepts_int_and_string_but_not_bool():
     with make_client() as client:
-        assert add(client, agent_id=12).status_code == 202
-        assert add(client, agent_id="12").status_code == 202
-        assert add(client, agent_id=True).status_code == 422
+        assert add(client, source_id=101, agent_id=12).status_code == 202
+        assert add(client, source_id=102, agent_id="12").status_code == 202
+        assert add(client, source_id=103, agent_id=True).status_code == 422
 
 
 def test_validation_errors_are_422():
@@ -118,10 +118,46 @@ def test_validation_errors_are_422():
         assert client.post(url, json={"type": "text"}, headers=HEADERS).status_code == 422
 
 
-@pytest.mark.parametrize("source_id", [True, "101", 0, -1, None])
+@pytest.mark.parametrize("source_id", [True, False, "101", 0, -1, 1.0, 1.5, None])
 def test_source_id_must_be_a_positive_json_integer(source_id):
     with make_client() as client:
         assert add(client, source_id=source_id).status_code == 422
+
+
+def test_duplicate_source_id_in_same_workspace_returns_409():
+    pipeline = FakePipeline()
+    with make_client(pipeline) as client:
+        first = add(client, workspace_id="w1", source_id=101)
+        duplicate = add(client, workspace_id="w1", source_id=101)
+        assert first.status_code == 202
+        assert duplicate.status_code == 409
+        assert duplicate.json() == {"detail": "source_already_exists"}
+        assert wait_final(client, "w1", 101)["status"] == "ready"
+    assert len(pipeline.sources) == 1
+
+
+def test_same_source_id_in_different_workspaces_is_isolated():
+    pipeline = FakePipeline()
+    with make_client(pipeline) as client:
+        r1 = add(client, workspace_id="w1", source_id=101)
+        r2 = add(client, workspace_id="w2", source_id=101)
+        assert r1.status_code == 202 and r2.status_code == 202
+        assert wait_final(client, "w1", 101)["status"] == "ready"
+        assert wait_final(client, "w2", 101)["status"] == "ready"
+    assert {(s.workspace_id, s.source_id) for s in pipeline.sources} == {
+        ("w1", "101"),
+        ("w2", "101"),
+    }
+
+
+def test_get_normalizes_source_id_and_rejects_blank_path():
+    with make_client() as client:
+        blank = client.get("/workspaces/w1/knowledge-sources/%20%20", headers=HEADERS)
+        assert blank.status_code == 400
+        assert add(client, workspace_id="w1", source_id=101).status_code == 202
+        padded = client.get("/workspaces/w1/knowledge-sources/%20101%20", headers=HEADERS)
+        assert padded.status_code == 200
+        assert set(padded.json()) == {"status", "chunks", "error"}
 
 
 def test_source_id_is_required():

@@ -15,7 +15,11 @@ from felops.domain.ingestion import (
 )
 from felops.domain.knowledge_source import KnowledgeSource
 from felops.services.ingestion import IngestionPipeline
-from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
+from felops.services.knowledge_sources import (
+    DuplicateSourceError,
+    InMemorySourceStore,
+    KnowledgeSourceService,
+)
 from tests.fakes.ingestion import FakePipeline
 from tests.fakes.retrieval import FakeEmbeddingModel, FakeVectorStore
 
@@ -110,13 +114,55 @@ async def test_blank_name_or_file_ref_is_rejected_at_submit(source_type, name, r
     assert pipeline.sources == []
 
 
-async def test_workspace_isolation_and_unique_ids():
+async def test_workspace_isolation_with_shared_numeric_source_id():
     service = make_service(FakePipeline())
-    a = await submit(service, source_id=101)
-    b = await submit(service, source_id=102)
-    assert a.source_id != b.source_id
-    assert await service.get("w2", a.source_id) is None
-    assert await service.get("w1", a.source_id) is not None
+    a = await submit(service, workspace_id="w1", source_id=101)
+    b = await submit(service, workspace_id="w2", source_id=101)
+    done_a = await finished(service, "w1", a.source_id)
+    done_b = await finished(service, "w2", b.source_id)
+    assert done_a.workspace_id == "w1" and done_a.source_id == "101"
+    assert done_b.workspace_id == "w2" and done_b.source_id == "101"
+    assert await service.get("w3", "101") is None
+
+
+async def test_duplicate_source_id_in_same_workspace_is_rejected():
+    pipeline = FakePipeline()
+    service = make_service(pipeline)
+    record = await submit(service, workspace_id="w1", source_id=101)
+    with pytest.raises(DuplicateSourceError):
+        await submit(service, workspace_id="w1", source_id=101)
+    done = await finished(service, "w1", record.source_id)
+    assert done.status is IngestionStatus.READY
+    assert len(pipeline.sources) == 1
+
+
+async def test_blank_source_id_is_rejected_and_whitespace_is_stripped():
+    pipeline = FakePipeline()
+    service = make_service(pipeline)
+    for invalid_id in ("", "   "):
+        with pytest.raises(ValidationError):
+            await service.submit(
+                workspace_id="w1",
+                agent_id="12",
+                source_id=invalid_id,
+                source_type=SourceType.TEXT,
+                name="faq",
+                ref=ARABIC,
+            )
+    assert pipeline.sources == []
+
+    record = await service.submit(
+        workspace_id="w1",
+        agent_id="12",
+        source_id=" 123 ",
+        source_type=SourceType.TEXT,
+        name="faq",
+        ref=ARABIC,
+    )
+    assert record.source_id == "123"
+    done = await finished(service, "w1", "123")
+    assert done.source_id == "123"
+    assert pipeline.sources[0].source_id == "123"
 
 
 async def test_ingestion_concurrency_is_capped():
