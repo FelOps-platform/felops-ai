@@ -681,22 +681,23 @@ async def test_http_source_fetcher_accepts_pdf_and_ignores_charset(content_type,
 
 
 @pytest.mark.parametrize(
-    ("content_type", "path"),
+    ("content_type", "path", "payload"),
     [
-        ("text/plain", "/policy.pdf"),
-        ("text/html", "/policy.pdf"),
-        ("application/octet-stream", "/policy.bin"),
+        ("text/plain", "/policy.pdf", b"%PDF-1.4"),
+        ("text/html", "/policy.pdf", b"%PDF-1.4"),
+        ("text/markdown", "/policy.pdf", b"%PDF-1.4"),
+        ("application/octet-stream", "/policy.bin", b"not-a-pdf"),
     ],
 )
-async def test_http_source_fetcher_rejects_non_pdf_content_types(content_type, path):
+async def test_http_source_fetcher_rejects_non_pdf_content_types(content_type, path, payload):
     fetcher = HttpSourceFetcher(
         transport=httpx.MockTransport(
             lambda request: httpx.Response(
-                200, headers={"content-type": content_type}, content=b"%PDF-1.4"
+                200, headers={"content-type": content_type}, content=payload
             )
         ),
         resolver=_public_resolver,
-        allowed_content_types=frozenset({"application/octet-stream"}),
+        allowed_content_types=frozenset({"application/octet-stream", "text/markdown"}),
     )
     with pytest.raises(IngestionError) as err:
         await fetcher.fetch(f"https://example.com{path}", source_type=SourceType.PDF)
@@ -876,3 +877,268 @@ async def test_http_source_fetcher_maps_stream_and_decoding_errors_without_leaki
     assert "SUPERSECRET123" not in str(err.value)
     assert err.value.__cause__ is None
     assert err.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "::127.0.0.1",
+        "::ffff:0:127.0.0.1",
+        "100::1",
+        "2001::1",
+        "2002:7f00:1::1",
+        "64:ff9b::127.0.0.1",
+    ],
+)
+async def test_http_source_fetcher_blocks_ipv6_ssrf_special_ranges(ip):
+    fetcher = HttpSourceFetcher(resolver=lambda *a, **k: [(None, None, None, None, (ip, 443))])
+    with pytest.raises(IngestionError) as err:
+        await fetcher.fetch("https://example.com/file.txt")
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"timeout_seconds": 0},
+        {"timeout_seconds": -1.0},
+        {"timeout_seconds": float("nan")},
+        {"total_timeout_seconds": 0},
+        {"total_timeout_seconds": float("inf")},
+    ],
+)
+async def test_http_source_fetcher_validates_timeout_arguments(kwargs):
+    with pytest.raises(ValueError):
+        HttpSourceFetcher(**kwargs)
+
+
+async def test_http_source_fetcher_enforces_total_timeout_on_slowloris_stream():
+    import asyncio
+
+    class SlowStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(10):
+                await asyncio.sleep(0.05)
+                yield b"chunk"
+
+    fetcher = HttpSourceFetcher(
+        timeout_seconds=1.0,
+        total_timeout_seconds=0.08,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                headers={"content-type": "text/plain"},
+                stream=SlowStream(),
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as err:
+        await fetcher.fetch("https://example.com/slow.txt")
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+    assert err.value.retryable is True
+
+
+@pytest.mark.parametrize("kind", [SourceType.DOCX, SourceType.URL, SourceType.TEXT])
+async def test_http_source_fetcher_rejects_unsupported_source_type_before_network(kind):
+    called = False
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        return _public_resolver()
+
+    fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(fail_if_called),
+        resolver=fail_if_called,
+    )
+    with pytest.raises(IngestionError) as err:
+        await fetcher.fetch("https://example.com/doc", source_type=kind)
+    assert err.value.code is IngestionErrorCode.UNSUPPORTED_TYPE
+    assert called is False
+
+
+async def test_http_source_fetcher_supports_opaque_s3_octet_stream_pdfs_and_magic_fast_fail():
+    pdf_payload = b"%PDF-1.4\nbody"
+
+    # 1. Opaque S3 presigned URL without .pdf suffix succeeds when body starts with %PDF-
+    opaque_fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                headers={"content-type": "application/octet-stream"},
+                content=pdf_payload,
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    assert (
+        await opaque_fetcher.fetch(
+            "https://s3.example.com/objects/abc123?X-Amz-Signature=sig",
+            source_type=SourceType.PDF,
+        )
+        == pdf_payload
+    )
+
+    # 2. Content-Disposition filename / filename* .pdf hints with %PDF- succeed;
+    #    invalid body bytes fail with PARSE_FAILED.
+    for disp in (
+        'attachment; filename="guide.pdf"',
+        "attachment; filename*=UTF-8''my%20guide.pdf",
+    ):
+        disp_ok = HttpSourceFetcher(
+            transport=httpx.MockTransport(
+                lambda request, d=disp: httpx.Response(
+                    200,
+                    headers={"content-type": "binary/octet-stream", "content-disposition": d},
+                    content=pdf_payload,
+                )
+            ),
+            resolver=_public_resolver,
+        )
+        assert (
+            await disp_ok.fetch("https://s3.example.com/objects/abc123", source_type=SourceType.PDF)
+            == pdf_payload
+        )
+
+    disp_bad = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                headers={
+                    "content-type": "application/octet-stream",
+                    "content-disposition": 'attachment; filename="guide.pdf"',
+                },
+                content=b"not-pdf",
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as parse_err:
+        await disp_bad.fetch("https://s3.example.com/objects/abc123", source_type=SourceType.PDF)
+    assert parse_err.value.code is IngestionErrorCode.PARSE_FAILED
+    assert parse_err.value.retryable is False
+
+    # 3. Non-PDF streams fast-fail after <= 1024 bytes without buffering 20 MB
+    chunks_read = 0
+
+    class HugeNonPdfStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_read
+            for _ in range(100):
+                chunks_read += 1
+                yield b"X" * 1024
+
+    for content_type, expected_code in (
+        ("application/octet-stream", IngestionErrorCode.FETCH_FAILED),
+        ("application/pdf", IngestionErrorCode.PARSE_FAILED),
+    ):
+        chunks_read = 0
+        fast_fail_fetcher = HttpSourceFetcher(
+            transport=httpx.MockTransport(
+                lambda request, ct=content_type: httpx.Response(
+                    200,
+                    headers={"content-type": ct},
+                    stream=HugeNonPdfStream(),
+                )
+            ),
+            resolver=_public_resolver,
+        )
+        with pytest.raises(IngestionError) as err:
+            await fast_fail_fetcher.fetch(
+                "https://s3.example.com/objects/abc123",
+                source_type=SourceType.PDF,
+            )
+        assert err.value.code is expected_code
+        assert chunks_read == 1
+
+
+async def test_http_source_fetcher_rejects_honest_oversized_content_length_before_streaming():
+    stream_started = False
+
+    class NeverReadStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal stream_started
+            stream_started = True
+            yield b"a" * 100
+
+    fetcher = HttpSourceFetcher(
+        max_bytes=10,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                headers={"content-type": "text/plain", "content-length": "500"},
+                stream=NeverReadStream(),
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as err:
+        await fetcher.fetch("https://example.com/big.txt")
+    assert err.value.code is IngestionErrorCode.VALIDATION_ERROR
+    assert stream_started is False
+
+
+@pytest.mark.parametrize(
+    "bad_ref",
+    [
+        " https://example.com/a.txt",
+        "https://example.com/a.txt ",
+        "https://example.com:0/a.txt",
+    ],
+)
+async def test_http_source_fetcher_rejects_whitespace_and_port_zero(bad_ref):
+    fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, headers={"content-type": "text/plain"}, content=b"ok"
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as err:
+        await fetcher.fetch(bad_ref)
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+
+
+async def test_http_source_fetcher_punycode_sni_and_multi_ip_fallback(monkeypatch):
+    import felops.adapters.ingestion.fetcher as fetcher_module
+
+    attempts: list[tuple[str, str]] = []
+
+    class MultiIpClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        def build_request(self, method, url, *, headers, extensions):
+            return httpx.Request(method, url, headers=headers, extensions=extensions)
+
+        async def send(self, request, *, stream):
+            attempts.append((request.url.host, request.extensions["sni_hostname"]))
+            if len(attempts) == 1:
+                raise httpx.ConnectError("first ip down", request=request)
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/plain"},
+                content=b"ok",
+                request=request,
+            )
+
+    monkeypatch.setattr(fetcher_module.httpx, "AsyncClient", MultiIpClient)
+    fetcher = HttpSourceFetcher(
+        resolver=lambda *a, **k: [
+            (None, None, None, None, ("93.184.216.34", 443)),
+            (None, None, None, None, ("93.184.216.35", 443)),
+        ]
+    )
+    assert await fetcher.fetch("https://bücher.example/a.txt") == b"ok"
+    assert attempts == [
+        ("93.184.216.34", "xn--bcher-kva.example"),
+        ("93.184.216.35", "xn--bcher-kva.example"),
+    ]
