@@ -4,7 +4,7 @@ The Policy Engine returns one of three outcomes per proposed call:
 
 * ``ALLOW`` — the call is inside the sub-agent's effective tool set.
 * ``REQUIRE_APPROVAL`` — the user marked the tool ``requires_approval`` in
-  ``agent_config`` (added in task 3.3).
+  ``agent_config``.
 * ``DENY`` — the call is outside the effective set; it can never be planned,
   approved or executed (§4.1).
 

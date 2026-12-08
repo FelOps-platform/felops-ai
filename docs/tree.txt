@@ -64,7 +64,7 @@ felops-ai/
     ├── services/             # the §4 modules. One file each. Import ports + domain only.
     │   │                     # services reach each other only through port Protocols, wired in the container.
     │   ├── model_gateway.py  # P0 — one provider, direct (plan §5 map) · v1 P5 · tiers P8
-    │   └── policy.py         # P2·2.3 — PolicyEngine v0 (allowlist = effective set, §4 Policy)
+    │   └── policy.py         # P2·2.3 / P3·3.3 — PolicyEngine v1 (allowlist + requires_approval, §4 Policy)
     │   # grows: ingestion P1 · tool_registry, executor P2 · planner, verifier P3 ·
     │   # memory, conversation, guardrails, prompt_registry P4 · subagents P9
     │
