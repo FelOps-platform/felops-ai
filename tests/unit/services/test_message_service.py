@@ -1026,9 +1026,7 @@ async def test_duplicate_idempotency_key_ignores_changed_agent_config() -> None:
         tools=[AgentToolConfig(tool_id="refund_order", requires_approval=True)],
     )
 
-    first = await _submit(
-        service, graph, idempotency_key="same-key", agent_config=config_a
-    )
+    first = await _submit(service, graph, idempotency_key="same-key", agent_config=config_a)
     with pytest.raises(DuplicateIdempotencyKey) as exc_info:
         await _submit(service, graph, idempotency_key="same-key", agent_config=config_b)
 

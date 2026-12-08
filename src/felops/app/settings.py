@@ -228,9 +228,7 @@ class BackendSettings(BaseModel):
         if _is_placeholder(self.url):
             raise ValueError("BACKEND__URL is missing or contains a placeholder")
         if _is_placeholder(ai_identity_token):
-            raise ValueError(
-                "AUTH__AI_IDENTITY_TOKEN is missing or contains a placeholder"
-            )
+            raise ValueError("AUTH__AI_IDENTITY_TOKEN is missing or contains a placeholder")
         from felops.adapters.connector import BackendConnectorConfig
 
         assert self.url is not None

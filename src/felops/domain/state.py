@@ -262,9 +262,9 @@ class AgentState(BaseModel):
     route: Literal["question", "task", "greeting", "human_control"] | None = None
     # conversation_mode can be set at ingress to suppress AI replies; the
     # human_control route takes precedence over content-based routing.
-    conversation_mode: Literal[
-        "active", "assistance_requested", "human_control", "closed"
-    ] = "active"
+    conversation_mode: Literal["active", "assistance_requested", "human_control", "closed"] = (
+        "active"
+    )
     # guardrails_blocked is the input-guardrails stub output.
     guardrails_blocked: bool = False
     # draft_answer is the reasoner draft before the responder finalizes it.
