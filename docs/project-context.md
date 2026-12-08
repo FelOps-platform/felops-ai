@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for #151 from `dev` at `fe2c471`, 7 December 2026)
+## Verified technical state (updated for #153 from `dev` at `fe2c471`, 7 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route needs
   `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a mismatch, 500 when the
@@ -130,7 +130,7 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 1.11 | `effective_tools(P, S)` | Done | [#21](https://github.com/FelOps-platform/felops-ai/issues/21) | [#126](https://github.com/FelOps-platform/felops-ai/pull/126) |
 | 1.12 | Catalog entries | Done | [#22](https://github.com/FelOps-platform/felops-ai/issues/22) | [#128](https://github.com/FelOps-platform/felops-ai/pull/128) |
 
-**P2, Tool slice:** one done, two in review, seven not started.
+**P2, Tool slice:** one done, three in review, six not started.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
@@ -173,7 +173,7 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
   added `settings.backend` / `AUTH__AI_IDENTITY_TOKEN`, wired `container.connector`, and retired
   `McpConnector` and `mocks/mock_mcp/` ([ADR-0003](adr/ADR-0003-backend-executes-tool-calls.md)).
   No runtime caller invokes `container.connector` yet; end-to-end tool calls and approval resume stay open until `ToolRegistry`, `PolicyEngine`, and `Executor` are wired (#132–#135, task 2.4).
-- **[#151](https://github.com/FelOps-platform/felops-ai/pull/151)** (task 1.9 follow-up:
+- **[#153](https://github.com/FelOps-platform/felops-ai/pull/153)** (task 1.9 follow-up:
   Backend-owned numeric `source_id` on `POST .../knowledge-sources` with duplicate `409` guard)
   and the stacked **[#132](https://github.com/FelOps-platform/felops-ai/pull/132)–[#135](https://github.com/FelOps-platform/felops-ai/pull/135)**
   (tasks 2.3, 3.3, 2.2, 3.6) are open; see the tables above.
@@ -182,8 +182,9 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## Known gaps
 
-- **Tool Registry & Executor graph wiring:** `ToolRegistry`, `PolicyEngine`, and `Executor` (tasks
-  2.1–2.4) are not yet wired into `container.py` or `graph.py`.
+- **Graph wiring of the tool path:** `ToolRegistry` (task 2.1) is wired into `container.py` and
+  `MessageService` but no graph node calls it; `PolicyEngine` and `Executor` (tasks 2.3, 2.2) are
+  still in open PRs, so neither is in `container.py` or `graph.py`. Graph v2 (task 2.4) wires the tool path.
 - **`202 running` status contract detail:** [`BackendConnector`](../src/felops/adapters/connector/backend.py)
   polls `POST .../tools/call` with the same `idempotencyKey` up to `backend.max_running_polls` times
   and returns `execution_in_progress` (`retryable=True`) if still running; a dedicated Backend execution
