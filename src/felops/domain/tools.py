@@ -22,11 +22,12 @@ is derived from ``effect_summary`` (§4.3).
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, StringConstraints, model_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 _NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -210,8 +211,7 @@ class CatalogSnapshot(BaseModel, frozen=True):
             missing = [field for field in _CATALOG_FIELDS if field not in tool]
             if missing:
                 raise ValueError(
-                    f"catalog entry {index} is missing required field(s): "
-                    f"{', '.join(missing)}"
+                    f"catalog entry {index} is missing required field(s): {', '.join(missing)}"
                 )
         return data
 
@@ -227,6 +227,21 @@ class CatalogSnapshot(BaseModel, frozen=True):
     def get(self, tool_id: str) -> ToolSpec | None:
         """Return the catalog entry for *tool_id*, or ``None`` when absent."""
         return next((tool for tool in self.tools if tool.tool_id == tool_id), None)
+
+
+class ToolOutcome(BaseModel, frozen=True):
+    """Result of one executor run, including retry metadata (§4 Executor).
+
+    ``side_effect_class`` makes the read/write split explicit for callers and
+    events; ``attempts`` records how many connector calls were made with the
+    same ``idem_key`` (0 for a pre-flight rejection or preview write mock).
+    """
+
+    call_id: str
+    tool_id: str
+    side_effect_class: SideEffectClass
+    attempts: int = Field(ge=0)
+    result: ToolResult
 
 
 class ExecutionScope(BaseModel, frozen=True):
@@ -277,17 +292,16 @@ class ToolCallRequest(BaseModel, frozen=True):
 
     @classmethod
     def from_spec(
-        cls, spec: ToolSpec, scope: ExecutionScope, call: Any
+        cls, spec: ToolSpec, scope: ExecutionScope, call: ToolCall
     ) -> ToolCallRequest:
         """Bind a proposed call to its validated catalog ``ToolSpec``.
 
         Upstream deprecation filtering belongs to ``ToolRegistry`` (task 2.1);
         the Backend also enforces ``tool_deprecated`` at execution time.
         """
-        call_tool_id = getattr(call, "tool_id", spec.tool_id)
-        if call_tool_id != spec.tool_id:
+        if call.tool_id != spec.tool_id:
             raise ValueError(
-                f"tool_id mismatch: call has {call_tool_id!r}, spec has {spec.tool_id!r}"
+                f"tool_id mismatch: call has {call.tool_id!r}, spec has {spec.tool_id!r}"
             )
         return cls(
             agent_id=scope.agent_id,
@@ -302,16 +316,12 @@ class ToolCallRequest(BaseModel, frozen=True):
         )
 
 
-def mock_preview_write(
-    spec: ToolSpec, arguments: Mapping[str, Any] | None = None
-) -> ToolResult:
+def mock_preview_write(spec: ToolSpec, arguments: Mapping[str, Any] | None = None) -> ToolResult:
     """Return a deterministic mocked ``ToolResult`` for a side-effecting preview call (§8)."""
     if spec.deprecated:
         raise ValueError(f"deprecated tool cannot be preview-mocked: {spec.tool_id}")
     if not spec.is_side_effecting:
-        raise ValueError(
-            f"read-only tool {spec.tool_id!r} must run live in preview, not be mocked"
-        )
+        raise ValueError(f"read-only tool {spec.tool_id!r} must run live in preview, not be mocked")
     return ToolResult(
         status="succeeded",
         data={
@@ -322,3 +332,27 @@ def mock_preview_write(
         },
         error=None,
     )
+
+
+class ToolCall(BaseModel):
+    """A proposed or executed tool call.
+
+    Under the V2 contract, ``idem_key`` is required for every tool call (reads and writes).
+    tool_id is the primary identifier matching the catalog and backend contract.
+    """
+
+    call_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    tool_id: str = Field(min_length=1)
+    connector_id: str | None = None
+    tool_name: str = ""
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    params_hash: str | None = None
+    idem_key: str = Field(min_length=1)
+    outcome: dict[str, Any] | None = None
+
+    @field_validator("idem_key")
+    @classmethod
+    def _reject_blank_idem_key(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("idem_key must not be blank")
+        return value

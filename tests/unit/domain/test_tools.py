@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
+from felops.domain.state import ToolCall
 from felops.domain.tools import (
     ExecutionScope,
     SideEffectClass,
@@ -179,7 +179,7 @@ def test_execution_scope_requires_conversation_id_for_non_preview() -> None:
 def test_tool_call_request_from_spec_uses_catalog_connector_id() -> None:
     spec = _spec(tool_id="lookup_order", connector_id="shopify", effect_summary=None)
     scope = ExecutionScope(agent_id="12", conversation_id="456")
-    proposed = SimpleNamespace(
+    proposed = ToolCall(
         call_id="call_1",
         tool_id="lookup_order",
         connector_id="hallucinated-connector",
@@ -195,6 +195,20 @@ def test_tool_call_request_from_spec_uses_catalog_connector_id() -> None:
     assert request.side_effect_class is SideEffectClass.READ_ONLY
 
 
+def test_tool_call_request_from_spec_rejects_a_tool_id_mismatch() -> None:
+    spec = _spec(tool_id="lookup_order", connector_id="shopify", effect_summary=None)
+    scope = ExecutionScope(agent_id="12", conversation_id="456")
+    proposed = ToolCall(
+        call_id="call_1",
+        tool_id="refund_order",
+        arguments={"order_number": "#1042"},
+        idem_key="idem-1",
+    )
+
+    with pytest.raises(ValueError, match="tool_id mismatch"):
+        ToolCallRequest.from_spec(spec, scope, proposed)
+
+
 def test_tool_call_request_preview_read_omits_conversation_and_blocks_writes() -> None:
     read_spec = _spec(tool_id="lookup_order", connector_id="shopify", effect_summary=None)
     write_spec = _spec(
@@ -207,7 +221,7 @@ def test_tool_call_request_preview_read_omits_conversation_and_blocks_writes() -
     read_req = ToolCallRequest.from_spec(
         read_spec,
         scope,
-        SimpleNamespace(
+        ToolCall(
             call_id="call_1",
             tool_id="lookup_order",
             arguments={"order_number": "#1042"},
@@ -221,7 +235,7 @@ def test_tool_call_request_preview_read_omits_conversation_and_blocks_writes() -
         ToolCallRequest.from_spec(
             write_spec,
             scope,
-            SimpleNamespace(
+            ToolCall(
                 call_id="call_2",
                 tool_id="refund_order",
                 arguments={"amount": 10},

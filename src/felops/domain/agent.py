@@ -13,7 +13,14 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 _NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -82,3 +89,79 @@ class HandoffReason(StrEnum):
     TOOL_FAILED = "tool_failed"
     CONNECTOR_NOT_CONNECTED = "connector_not_connected"
     ASSISTANCE_REQUESTED = "assistance_requested"
+
+
+class AgentInstructions(BaseModel):
+    """Agent instruction slots populated from wizard step 1."""
+
+    role: str = ""
+    language_constraints: str = ""
+    response_format: str = ""
+
+
+class AgentToolConfig(BaseModel):
+    """Tool selection S with per-tool user approval toggle."""
+
+    tool_id: str = Field(min_length=1)
+    requires_approval: bool = False
+
+
+class AgentConfig(BaseModel):
+    """Run-scoped agent configuration delivered per-request by the Backend."""
+
+    name: str = ""
+    description: str | None = None
+    instructions: AgentInstructions = Field(default_factory=AgentInstructions)
+    tools: list[AgentToolConfig] = Field(default_factory=list)
+    sub_agents: list[str] = Field(default_factory=lambda: ["customer_support"])
+
+
+class StrictAgentInstructions(BaseModel):
+    """Request-facing instructions schema enforcing the contract fields."""
+
+    role: str = Field(min_length=1)
+    language_constraints: str
+    response_format: str
+
+    @field_validator("role")
+    @classmethod
+    def _reject_blank_role(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("instructions.role must not be blank")
+        return value
+
+
+class StrictAgentToolConfig(BaseModel):
+    """Request-facing tool entry requiring its approval setting."""
+
+    tool_id: str = Field(min_length=1)
+    requires_approval: bool
+
+
+class StrictAgentConfig(BaseModel):
+    """Ingress schema; P1/P2 endpoints validate before setting run state."""
+
+    model_config = {"extra": "ignore"}
+
+    name: str = Field(min_length=1)
+    description: str | None = None
+    instructions: StrictAgentInstructions
+    tools: list[StrictAgentToolConfig]
+    sub_agents: list[str] = Field(default_factory=lambda: [DEFAULT_SUB_AGENT_ID])
+
+    @field_validator("name")
+    @classmethod
+    def _reject_blank_name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("agent_config.name must not be blank")
+        return value
+
+    @field_validator("sub_agents")
+    @classmethod
+    def _only_default_sub_agent(cls, value: list[str]) -> list[str]:
+        if value != [DEFAULT_SUB_AGENT_ID]:
+            raise ValueError("sub_agent_unsupported")
+        return value
+
+    def to_agent_config(self) -> AgentConfig:
+        return AgentConfig.model_validate(self.model_dump())
