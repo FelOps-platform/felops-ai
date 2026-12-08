@@ -1,19 +1,25 @@
 """Executor v0 (task 2.2, §4 Executor).
 
 Runs an authorised call through the ``Connector`` port, emits the
-``tool.started`` / ``tool.completed`` events and retries transient failures with
-simple exponential backoff.
+``tool.started`` / ``tool.completed`` events and retries transient transport
+failures with simple exponential backoff.
 
-Retry policy is selected by the tool's ``side_effect_class``.  Both reads and
-writes carry the same ``idem_key`` on every attempt (the finalized contract
-requires a key for every call), so a retry cannot duplicate a write: the
-backend's ``UNIQUE (workspace_id, idempotency_key)`` suppresses it.  The split
-lets callers tune reads and writes independently without changing the call
-path.
+Retry policy is selected by the tool's ``side_effect_class``.  Only failures
+that leave the execution non-terminal on the Backend are retried:
+``backend_timeout``, ``backend_unavailable`` and ``execution_in_progress``
+(202 polling).  Provider errors belong to the Backend (§4.2); a terminal
+``failed`` execution is replayed verbatim by its ``idem_key`` (§4.3), so
+retrying it here would only return the same cached failure.  Reads and writes
+carry the same ``idem_key`` on every attempt (the finalised contract requires a
+key for every call), so a retry cannot duplicate a write: the backend's
+``UNIQUE (workspace_id, idempotency_key)`` suppresses it.
 
-Pre-flight failures (unknown tool, blank idempotency key) never reach the
-connector and emit no ``tool.*`` events; they are returned as structured
-``ToolResult`` failures like any other execution error.
+Pre-flight failures (unknown/deprecated tool, blank idempotency key, invalid
+arguments) never reach the connector and emit no ``tool.*`` events; they are
+returned as structured ``ToolResult`` failures like any other execution error.
+Authorization is upstream (``policy_check``, task 2.4); this service only runs
+calls that were already authorised.  Event emission is best-effort: a failing
+sink is logged and never discards a result the tool already produced.
 """
 
 from __future__ import annotations
@@ -45,7 +51,15 @@ logger = logging.getLogger(__name__)
 
 EventEmitter = Callable[[EventType, dict[str, Any]], None]
 Sleeper = Callable[[float], Awaitable[None]]
-DEFAULT_EXECUTION_SCOPE = ExecutionScope(agent_id="default", conversation_id="default")
+
+# Failures that leave a Backend execution non-terminal and can be retried with
+# the same idem_key.  Terminal provider errors are the Backend's job (§4.2) and
+# replay the stored result/error on a duplicate key (§4.3), so retrying them
+# here cannot recover.  This mirrors the non-terminal codes emitted by
+# ``adapters/connector/backend.py``; keep the two in sync.
+_RETRYABLE_CODES = frozenset(
+    {"backend_timeout", "backend_unavailable", "execution_in_progress"}
+)
 
 
 @dataclass(frozen=True)
@@ -102,15 +116,14 @@ class Executor:
         self,
         call: ToolCall,
         ctx: WorkspaceContext,
-        scope: ExecutionScope | None = None,
+        scope: ExecutionScope,
     ) -> ToolOutcome:
         """Run *call* and return the outcome with attempt metadata."""
         spec = self._preflight(call)
         if isinstance(spec, ToolOutcome):
             return spec
 
-        resolved_scope = scope if scope is not None else DEFAULT_EXECUTION_SCOPE
-        if resolved_scope.preview and spec.is_side_effecting:
+        if scope.preview and spec.is_side_effecting:
             self._emit_started(call, spec)
             outcome = ToolOutcome(
                 call_id=call.call_id,
@@ -119,9 +132,9 @@ class Executor:
                 attempts=0,
                 result=mock_preview_write(spec, call.arguments),
             )
-            return self._record_outcome(call, spec, outcome, resolved_scope.initiated_by)
+            return self._record_outcome(call, spec, outcome, scope.initiated_by)
 
-        request = ToolCallRequest.from_spec(spec, resolved_scope, call)
+        request = ToolCallRequest.from_spec(spec, scope, call)
         self._emit_started(call, spec)
         result, attempts = await self._call_with_retry(
             request, ctx, spec.side_effect_class
@@ -133,7 +146,7 @@ class Executor:
             attempts=attempts,
             result=result,
         )
-        return self._record_outcome(call, spec, outcome, resolved_scope.initiated_by)
+        return self._record_outcome(call, spec, outcome, scope.initiated_by)
 
     def _preflight(self, call: ToolCall) -> ToolSpec | ToolOutcome:
         spec = self._registry.get(call.tool_id)
@@ -157,6 +170,14 @@ class Executor:
                 spec.side_effect_class,
                 "invalid_idem_key",
                 "idem_key is required for every tool call",
+            )
+        violations = self._registry.validate_args(call)
+        if violations:
+            return _preflight_failure(
+                call,
+                spec.side_effect_class,
+                "invalid_arguments",
+                "; ".join(violations),
             )
         return spec
 
@@ -215,8 +236,16 @@ class Executor:
         )
 
     def _emit_event(self, event_type: EventType, data: dict[str, Any]) -> None:
-        if self._emit is not None:
+        if self._emit is None:
+            return
+        try:
             self._emit(event_type, data)
+        except Exception:  # noqa: BLE001 - a trace sink must not lose a tool result
+            logger.exception(
+                "tool event sink failed: event_type=%s call_id=%s",
+                event_type,
+                data.get("call_id"),
+            )
 
 
 def _should_retry(result: ToolResult, attempts: int, policy: RetryPolicy) -> bool:
@@ -224,6 +253,7 @@ def _should_retry(result: ToolResult, attempts: int, policy: RetryPolicy) -> boo
         result.status == "failed"
         and result.error is not None
         and result.error.retryable
+        and result.error.code in _RETRYABLE_CODES
         and attempts < policy.max_attempts
     )
 
@@ -288,7 +318,6 @@ def _summary(spec: ToolSpec, result: ToolResult) -> str:
 
 
 __all__ = [
-    "DEFAULT_EXECUTION_SCOPE",
     "EventEmitter",
     "Executor",
     "ExecutorOptions",

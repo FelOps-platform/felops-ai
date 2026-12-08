@@ -64,9 +64,14 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   tool set `E_s = P_s ∩ S` for usable tools, and validates call arguments against each tool's
   JSON Schema. Not wired into [`container.py`](../src/felops/app/container.py) yet.
 - **Executor** ([`executor.py`](../src/felops/services/executor.py)):
-  `Executor` v0 (task 2.2) builds catalog-verified `ToolCallRequest` payloads through `Connector.call`,
-  mocks side-effecting preview writes, emits `tool.started` / `tool.completed`, and applies
-  side-effect-specific retries with `idem_key` preservation. Not wired into the graph yet.
+  `Executor` v0 (task 2.2) validates arguments against the catalog, requires an explicit
+  `ExecutionScope` (no fake default ids), builds catalog-verified `ToolCallRequest` payloads
+  through `Connector.call`, mocks side-effecting preview writes, and emits best-effort
+  `tool.started` / `tool.completed` events. It retries only non-terminal Backend failures
+  (`backend_timeout`, `backend_unavailable`, `execution_in_progress`) with the same `idem_key`;
+  terminal provider errors are the Backend's retry responsibility, and a duplicate key replays the
+  stored result/error. Authorization (the effective-set allowlist) remains upstream in
+  `policy_check`; no graph node calls the executor yet.
 - **Backend connector** ([`connector/backend.py`](../src/felops/adapters/connector/backend.py)):
   `BackendConnector` implements the `Connector` port over `POST /internal/workspaces/{workspace_id}/tools/call`
   with `AUTH__AI_IDENTITY_TOKEN`, omits `conversationId` for preview reads, and polls bounded `202 running`
