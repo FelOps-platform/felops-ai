@@ -15,8 +15,10 @@ from felops.ports.vector import VectorStore
 from felops.services.event_bus import EventBus
 from felops.services.knowledge_sources import KnowledgeSourceService
 from felops.services.message_service import MessageService
+from felops.services.tool_registry import ToolRegistry
 
 security = HTTPBearer(auto_error=False)
+AgentIdPath = Annotated[str, Path(description="Agent identifier", min_length=1, max_length=255)]
 ConversationIdPath = Annotated[
     str, Path(description="Conversation identifier", min_length=1, max_length=255)
 ]
@@ -148,3 +150,16 @@ def get_event_bus(request: Request) -> EventBus:
     if event_bus is None:
         raise RuntimeError("EventBus has not been initialized in the container.")
     return event_bus
+
+
+def get_tool_registry(request: Request) -> ToolRegistry:
+    container = getattr(request.app.state, "container", None)
+    if container is None:
+        raise RuntimeError("Container has not been initialized on app.state.")
+    registry = getattr(container, "tool_registry", None)
+    if registry is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="tool_registry_not_configured",
+        )
+    return registry
