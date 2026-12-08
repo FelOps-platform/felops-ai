@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -414,18 +415,39 @@ async def test_garbled_cid_text_routes_to_ocr_scanned() -> None:
 
 
 @pytest.mark.asyncio
-async def test_parsing_runs_off_asyncio_event_loop() -> None:
+async def test_parsing_runs_off_asyncio_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     raw = _build_pdf(
         [{"content": b"BT /F1 11 Tf 1 0 0 1 72 700 Tm (Event loop safety check document.) Tj ET\n"}]
         * 2
     )
+    entered = threading.Event()
+    release = threading.Event()
+    orig_extract = LightweightPdfParser._extract_cpu_stage
+
+    def blocked_extract(
+        self: LightweightPdfParser,
+        pdf_bytes: bytes,
+        *,
+        allow_ocr: bool,
+    ) -> Any:
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return orig_extract(self, pdf_bytes, allow_ocr=allow_ocr)
+
+    monkeypatch.setattr(LightweightPdfParser, "_extract_cpu_stage", blocked_extract)
     ticks = 0
 
     async def ticker() -> None:
         nonlocal ticks
-        for _ in range(5):
-            ticks += 1
-            await asyncio.sleep(0)
+        try:
+            while not entered.is_set():
+                await asyncio.sleep(0.005)
+            for _ in range(5):
+                assert not release.is_set()
+                ticks += 1
+                await asyncio.sleep(0)
+        finally:
+            release.set()
 
     parser = LightweightPdfParser()
     parsed, _ = await asyncio.gather(parser.parse(raw, source=_source()), ticker())
@@ -646,3 +668,169 @@ def test_pdf_parser_config_validates_all_fields() -> None:
         PdfParserConfig(min_digital_chars=-1)
     with pytest.raises(ValueError):
         PdfParserConfig(min_digital_chars=80, scan_max_chars=40)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_error_during_image_save_cancels_siblings_and_cleans_up(
+    tmp_path: Path,
+) -> None:
+    rgb_a = bytes([200, 40, 40] * (120 * 80))
+    rgb_b = bytes([40, 200, 40] * (120 * 80))
+    content = (
+        b"BT /F1 11 Tf 1 0 0 1 72 720 Tm "
+        b"(Digital page with two images to test cancellation cleanup.) Tj ET\n"
+        b"q 120 0 0 80 72 580 cm /Im1 Do Q\n"
+        b"q 120 0 0 80 72 440 cm /Im2 Do Q\n"
+    )
+    raw = _build_pdf([{"content": content, "images": [(120, 80, rgb_a), (120, 80, rgb_b)]}])
+
+    inner_store = LocalFileImageStore(tmp_path)
+    first_saved = asyncio.Event()
+    second_started = asyncio.Event()
+    sibling_cancelled = False
+
+    class _SlowSecondSaveStore:
+        async def save(
+            self,
+            *,
+            workspace_id: str,
+            source_id: str,
+            image_id: str,
+            data: bytes,
+            mime_type: str = "image/png",
+        ) -> str:
+            nonlocal sibling_cancelled
+            if image_id == "p1_img1":
+                key = await inner_store.save(
+                    workspace_id=workspace_id,
+                    source_id=source_id,
+                    image_id=image_id,
+                    data=data,
+                    mime_type=mime_type,
+                )
+                first_saved.set()
+                return key
+            second_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                sibling_cancelled = True
+                raise
+            return "unreachable"
+
+        async def delete_source(self, *, workspace_id: str, source_id: str) -> int:
+            return await inner_store.delete_source(workspace_id=workspace_id, source_id=source_id)
+
+    parser = LightweightPdfParser(vision_client=_FakeVision(), image_store=_SlowSecondSaveStore())
+    task = asyncio.create_task(parser.parse(raw, source=_source("src_cancel")))
+    await asyncio.gather(first_saved.wait(), second_started.wait())
+    assert (tmp_path / "ws-1" / "src_cancel" / "p1_img1.png").is_file()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert sibling_cancelled is True
+    assert not (tmp_path / "ws-1" / "src_cancel").exists()
+
+
+@pytest.mark.asyncio
+async def test_vision_failure_preserves_existing_images_on_retry(tmp_path: Path) -> None:
+    store = LocalFileImageStore(tmp_path)
+    await store.save(
+        workspace_id="ws-1",
+        source_id="src_retry",
+        image_id="p1_img1",
+        data=b"prior-ready-png",
+        mime_type="image/png",
+    )
+    existing_path = tmp_path / "ws-1" / "src_retry" / "p1_img1.png"
+    assert existing_path.is_file()
+
+    rgb = bytes([180, 90, 40] * (120 * 80))
+    raw = _build_pdf(
+        [
+            {
+                "content": (
+                    b"BT /F1 11 Tf 1 0 0 1 72 700 Tm "
+                    b"(Digital page retrying after transient vision failure.) Tj ET\n"
+                    b"q 120 0 0 80 72 500 cm /Im1 Do Q\n"
+                ),
+                "image": (120, 80, rgb),
+            }
+        ]
+    )
+    vision = _FakeVision(
+        fail_on_describe=IngestionError(IngestionErrorCode.PARSE_FAILED, "rate limited", True)
+    )
+    parser = LightweightPdfParser(vision_client=vision, image_store=store)
+    with pytest.raises(IngestionError) as err:
+        await parser.parse(raw, source=_source("src_retry"))
+    assert err.value.retryable is True
+    assert existing_path.is_file()
+    assert existing_path.read_bytes() == b"prior-ready-png"
+
+
+@pytest.mark.asyncio
+async def test_vision_failure_cancels_sibling_ocr_tasks() -> None:
+    scan_rgb = bytes([240, 240, 240] * (500 * 700))
+    scan_page = {"content": b"q 500 0 0 700 50 50 cm /Im1 Do Q\n", "image": (500, 700, scan_rgb)}
+    raw = _build_pdf([scan_page] * 4)
+
+    class _SerialFailFirstVision:
+        def __init__(self) -> None:
+            self._sem = asyncio.Semaphore(1)
+            self.ocr_calls: list[int] = []
+
+        async def describe_image(
+            self,
+            image_bytes: bytes,
+            *,
+            mime_type: str = "image/png",
+            context_hint: str | None = None,
+        ) -> str:
+            return "unused"
+
+        async def ocr_page_to_markdown(
+            self,
+            page_image_bytes: bytes,
+            *,
+            mime_type: str = "image/png",
+            language_hint: str | None = None,
+        ) -> str:
+            async with self._sem:
+                self.ocr_calls.append(len(page_image_bytes))
+                await asyncio.sleep(0.01)
+                if len(self.ocr_calls) == 1:
+                    raise IngestionError(IngestionErrorCode.PARSE_FAILED, "page 1 failed", True)
+                return "# OK"
+
+    vision = _SerialFailFirstVision()
+    parser = LightweightPdfParser(vision_client=vision)
+    with pytest.raises(IngestionError) as err:
+        await parser.parse(raw, source=_source("src_fail_fast"))
+    assert err.value.code is IngestionErrorCode.PARSE_FAILED
+    assert len(vision.ocr_calls) < 4
+
+
+@pytest.mark.asyncio
+async def test_multiline_image_description_stays_in_blockquote_and_uses_nearest_context(
+    tmp_path: Path,
+) -> None:
+    rgb = bytes([30, 120, 200] * (120 * 80))
+    content = (
+        b"BT /F1 11 Tf 1 0 0 1 72 730 Tm "
+        b"(Top introductory overview text far above the chart.) Tj ET\n"
+        b"q 120 0 0 80 72 490 cm /Im1 Do Q\n"
+        b"BT /F1 11 Tf 1 0 0 1 72 475 Tm "
+        b"(Bottom chart caption directly beneath the figure.) Tj ET\n"
+    )
+    raw = _build_pdf([{"content": content, "image": (120, 80, rgb)}])
+    vision = _FakeVision(image_description="Chart summary\n# Fake Heading\n\nDetails")
+    parser = LightweightPdfParser(vision_client=vision, image_store=LocalFileImageStore(tmp_path))
+
+    parsed = await parser.parse(raw, source=_source("src_blockquote"))
+    assert "> Image description: Chart summary\n> # Fake Heading\n>\n> Details" in parsed.text
+    assert "\n# Fake Heading\n" not in parsed.text
+    assert len(vision.describe_calls) == 1
+    assert "Bottom chart caption" in str(vision.describe_calls[0]["context_hint"])

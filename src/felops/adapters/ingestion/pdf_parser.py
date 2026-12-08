@@ -205,12 +205,56 @@ _T = TypeVar("_T")
 
 
 async def _gather_checked(coros: Sequence[Awaitable[_T]]) -> list[_T]:
-    """Await all tasks so in-flight disk writes settle before error cleanup runs."""
-    results = await asyncio.gather(*coros, return_exceptions=True)
-    for item in results:
-        if isinstance(item, BaseException):
-            raise item
-    return results  # type: ignore[return-value]
+    """Run coroutines concurrently, cancelling remaining tasks on first error or cancellation."""
+    tasks = [asyncio.ensure_future(coro) for coro in coros]
+    if not tasks:
+        return []
+    try:
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        first_exc: BaseException | None = None
+        for task in done:
+            if task.cancelled():
+                first_exc = asyncio.CancelledError()
+                break
+            exc = task.exception()
+            if exc is not None:
+                first_exc = exc
+                break
+        if first_exc is not None:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            raise first_exc
+        return [task.result() for task in tasks]
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+def _format_image_markdown(
+    image_id: str,
+    storage_key: str,
+    description: str | None,
+) -> str:
+    if description is None:
+        return f"![Image {image_id}]({storage_key})\n> {_OMITTED_IMAGE_NOTE}"
+    full_text = f"Image description: {description.strip()}"
+    quoted = "\n".join(f"> {line}" if line else ">" for line in full_text.splitlines())
+    return f"![Image {image_id}]({storage_key})\n{quoted}"
+
+
+def _nearest_context_hint(
+    text_elements: Sequence[PageElement],
+    image_top: float,
+) -> str | None:
+    if not text_elements:
+        return None
+    nearest = min(text_elements, key=lambda el: abs(el.top - image_top))
+    return nearest.markdown[:200]
 
 
 class LightweightPdfParser:
@@ -279,7 +323,7 @@ class LightweightPdfParser:
         render_box: BBox,
         page_index: int,
         image_bboxes: list[BBox],
-        context_hint: str | None,
+        text_elements: Sequence[PageElement],
     ) -> list[_PendingImage]:
         if not image_bboxes:
             return []
@@ -310,7 +354,7 @@ class LightweightPdfParser:
                     x0=ix0,
                     png_bytes=png_bytes,
                     sha256=sha256,
-                    context_hint=context_hint,
+                    context_hint=_nearest_context_hint(text_elements, itop),
                 )
             )
         return pending
@@ -325,7 +369,7 @@ class LightweightPdfParser:
 
         try:
             page_extractions: list[
-                tuple[int, PageRoute, list[PageElement], list[BBox], BBox, str | None]
+                tuple[int, PageRoute, list[PageElement], list[PageElement], list[BBox], BBox]
             ] = []
             with pdfplumber.open(io.BytesIO(raw)) as pdf:
                 page_count = len(pdf.pages)
@@ -372,11 +416,11 @@ class LightweightPdfParser:
                 ):
                     if route is PageRoute.EMPTY:
                         page.flush_cache()
-                        page_extractions.append((page_index, route, [], [], render_box, None))
+                        page_extractions.append((page_index, route, [], [], [], render_box))
                         continue
                     if route in (PageRoute.OCR_SCANNED, PageRoute.OCR_ARABIC):
                         page.flush_cache()
-                        page_extractions.append((page_index, route, [], [], render_box, None))
+                        page_extractions.append((page_index, route, [], [], [], render_box))
                         continue
 
                     table_elements, table_bboxes = extract_tables_and_bboxes(page)
@@ -395,7 +439,6 @@ class LightweightPdfParser:
                             f"{self._config.max_extracted_chars} characters",
                             retryable=False,
                         )
-                    hint = text_elements[0].markdown[:200] if text_elements else None
                     kept_bboxes = self._select_kept_images(
                         page, remaining_doc_budget=remaining_doc_images
                     )
@@ -406,9 +449,9 @@ class LightweightPdfParser:
                             page_index,
                             route,
                             elements,
+                            text_elements,
                             kept_bboxes,
                             render_box,
-                            hint,
                         )
                     )
 
@@ -418,9 +461,9 @@ class LightweightPdfParser:
                 page_index,
                 route,
                 elements,
+                text_elements,
                 kept_bboxes,
                 render_box,
-                hint,
             ) in page_extractions:
                 if route is PageRoute.EMPTY:
                     plans.append(_ExtractedPagePlan(page_number=page_index + 1, route=route))
@@ -454,7 +497,7 @@ class LightweightPdfParser:
                                 render_box=render_box,
                                 page_index=page_index,
                                 image_bboxes=kept_bboxes,
-                                context_hint=hint,
+                                text_elements=text_elements,
                             )
                         finally:
                             rendered.close()
@@ -502,62 +545,54 @@ class LightweightPdfParser:
             )
             raise IngestionError(IngestionErrorCode.PARSE_FAILED, message, retryable=False) from exc
 
-    async def _resolve_digital_page(
+    async def _run_vision_stage(
         self,
-        plan: _ExtractedPagePlan,
-        *,
-        source: IngestionSource,
-    ) -> tuple[str, list[ExtractedImageRef]]:
-        elements: list[PageElement] = list(plan.elements)
-        image_refs: list[ExtractedImageRef] = []
+        pages: Sequence[_ExtractedPagePlan],
+    ) -> tuple[dict[int, str], dict[str, str | None]]:
+        if self._vision_client is None:
+            return {}, {}
 
-        async def _process_image(pending: _PendingImage) -> tuple[PageElement, ExtractedImageRef]:
-            if self._image_store is not None:
-                storage_key = await self._image_store.save(
-                    workspace_id=source.workspace_id,
-                    source_id=source.source_id,
-                    image_id=pending.image_id,
-                    data=pending.png_bytes,
-                    mime_type="image/png",
-                )
-            else:
-                storage_key = f"memory://{pending.image_id}.png"
+        vision = self._vision_client
 
-            description: str | None = None
-            if self._vision_client is not None:
-                description = await self._vision_client.describe_image(
-                    pending.png_bytes,
-                    mime_type="image/png",
-                    context_hint=pending.context_hint,
-                )
-                block = (
-                    f"![Image {pending.image_id}]({storage_key})\n"
-                    f"> Image description: {description.strip()}"
-                )
-            else:
-                block = f"![Image {pending.image_id}]({storage_key})\n> {_OMITTED_IMAGE_NOTE}"
-
-            ref = ExtractedImageRef(
-                image_id=pending.image_id,
-                page_number=pending.page_number,
-                storage_key=storage_key,
+        async def _ocr_page(
+            page_number: int,
+            png_bytes: bytes,
+            hint: str | None,
+        ) -> tuple[str, int, str]:
+            md = await vision.ocr_page_to_markdown(
+                png_bytes,
                 mime_type="image/png",
-                sha256=pending.sha256,
-                description=description,
+                language_hint=hint,
             )
-            return PageElement(top=pending.top, x0=pending.x0, markdown=block), ref
+            return ("ocr", page_number, md)
 
-        if plan.pending_images:
-            resolved = await _gather_checked(
-                [_process_image(pending) for pending in plan.pending_images]
+        async def _describe(pending: _PendingImage) -> tuple[str, str, str]:
+            desc = await vision.describe_image(
+                pending.png_bytes,
+                mime_type="image/png",
+                context_hint=pending.context_hint,
             )
-            for element, ref in resolved:
-                elements.append(element)
-                image_refs.append(ref)
+            return ("desc", pending.image_id, desc)
 
-        elements.sort(key=lambda el: (el.top, el.x0))
-        page_md = "\n\n".join(el.markdown for el in elements if el.markdown.strip())
-        return page_md, image_refs
+        coros: list[Awaitable[tuple[Any, ...]]] = []
+        for plan in pages:
+            if plan.route in (PageRoute.OCR_SCANNED, PageRoute.OCR_ARABIC):
+                assert plan.ocr_png_bytes is not None
+                hint = "ar" if plan.route is PageRoute.OCR_ARABIC else None
+                coros.append(_ocr_page(plan.page_number, plan.ocr_png_bytes, hint))
+            elif plan.route is PageRoute.DIGITAL:
+                for pending in plan.pending_images:
+                    coros.append(_describe(pending))
+
+        results = await _gather_checked(coros)
+        ocr_markdowns: dict[int, str] = {}
+        descriptions: dict[str, str | None] = {}
+        for kind, key, value in results:
+            if kind == "ocr":
+                ocr_markdowns[key] = value
+            else:
+                descriptions[key] = value
+        return ocr_markdowns, descriptions
 
     async def parse(self, raw: bytes, *, source: IngestionSource) -> ParsedDocument:
         """Parse raw PDF bytes into structured Markdown and extracted image references."""
@@ -567,7 +602,30 @@ class LightweightPdfParser:
             allow_ocr=self._vision_client is not None,
         )
 
-        # Clear any stale images from an earlier attempt on this source_id before saving new ones.
+        # Run all Vision calls before mutating ImageStore so retries remain non-destructive.
+        ocr_markdowns, descriptions = await self._run_vision_stage(cpu_result.pages)
+
+        has_extractable = any(
+            (
+                plan.route in (PageRoute.OCR_SCANNED, PageRoute.OCR_ARABIC)
+                and ocr_markdowns.get(plan.page_number, "").strip()
+            )
+            or (
+                plan.route is PageRoute.DIGITAL
+                and (
+                    any(el.markdown.strip() for el in plan.elements)
+                    or bool(plan.pending_images)
+                )
+            )
+            for plan in cpu_result.pages
+        )
+        if not has_extractable:
+            raise IngestionError(
+                IngestionErrorCode.EMPTY_CONTENT,
+                "PDF contains no extractable text",
+                retryable=False,
+            )
+
         if self._image_store is not None:
             try:
                 await self._image_store.delete_source(
@@ -580,34 +638,85 @@ class LightweightPdfParser:
                     str(exc),
                     retryable=False,
                 ) from exc
+            except OSError as exc:
+                raise IngestionError(
+                    IngestionErrorCode.PARSE_FAILED,
+                    "Failed to clear existing images",
+                    retryable=True,
+                ) from exc
+
+        async def _save_image(pending: _PendingImage) -> ExtractedImageRef:
+            if self._image_store is not None:
+                try:
+                    storage_key = await self._image_store.save(
+                        workspace_id=source.workspace_id,
+                        source_id=source.source_id,
+                        image_id=pending.image_id,
+                        data=pending.png_bytes,
+                        mime_type="image/png",
+                    )
+                except ValueError as exc:
+                    raise IngestionError(
+                        IngestionErrorCode.VALIDATION_ERROR,
+                        str(exc),
+                        retryable=False,
+                    ) from exc
+                except OSError as exc:
+                    raise IngestionError(
+                        IngestionErrorCode.PARSE_FAILED,
+                        "Failed to persist extracted image",
+                        retryable=True,
+                    ) from exc
+            else:
+                storage_key = f"memory://{pending.image_id}.png"
+
+            return ExtractedImageRef(
+                image_id=pending.image_id,
+                page_number=pending.page_number,
+                storage_key=storage_key,
+                mime_type="image/png",
+                sha256=pending.sha256,
+                description=descriptions.get(pending.image_id),
+            )
 
         try:
-            async def _resolve_page(
-                plan: _ExtractedPagePlan,
-            ) -> tuple[str, list[ExtractedImageRef]]:
-                if plan.route is PageRoute.EMPTY:
-                    return "", []
-                if plan.route in (PageRoute.OCR_SCANNED, PageRoute.OCR_ARABIC):
-                    assert self._vision_client is not None
-                    assert plan.ocr_png_bytes is not None
-                    hint = "ar" if plan.route is PageRoute.OCR_ARABIC else None
-                    md = await self._vision_client.ocr_page_to_markdown(
-                        plan.ocr_png_bytes,
-                        mime_type="image/png",
-                        language_hint=hint,
-                    )
-                    return md, []
-                return await self._resolve_digital_page(plan, source=source)
+            all_pending = [
+                pending
+                for plan in cpu_result.pages
+                if plan.route is PageRoute.DIGITAL
+                for pending in plan.pending_images
+            ]
+            saved_refs = await _gather_checked([_save_image(p) for p in all_pending])
+            ref_by_id = {ref.image_id: ref for ref in saved_refs}
 
-            resolved_pages = await _gather_checked(
-                [_resolve_page(plan) for plan in cpu_result.pages]
-            )
             page_texts: list[str] = []
             all_images: list[ExtractedImageRef] = []
-            for page_md, refs in resolved_pages:
+            for plan in cpu_result.pages:
+                if plan.route is PageRoute.EMPTY:
+                    continue
+                if plan.route in (PageRoute.OCR_SCANNED, PageRoute.OCR_ARABIC):
+                    page_md = ocr_markdowns.get(plan.page_number, "").strip()
+                    if page_md:
+                        page_texts.append(page_md)
+                    continue
+
+                elements = list(plan.elements)
+                for pending in plan.pending_images:
+                    ref = ref_by_id[pending.image_id]
+                    all_images.append(ref)
+                    elements.append(
+                        PageElement(
+                            top=pending.top,
+                            x0=pending.x0,
+                            markdown=_format_image_markdown(
+                                pending.image_id, ref.storage_key, ref.description
+                            ),
+                        )
+                    )
+                elements.sort(key=lambda el: (el.top, el.x0))
+                page_md = "\n\n".join(el.markdown for el in elements if el.markdown.strip())
                 if page_md.strip():
                     page_texts.append(page_md.strip())
-                all_images.extend(refs)
 
             markdown = sanitize_markdown("\n\n".join(page_texts))
             if not markdown:
@@ -629,11 +738,13 @@ class LightweightPdfParser:
                 page_routes=cpu_result.page_routes,
                 images=tuple(all_images),
             )
-        except Exception:
+        except BaseException:
             if self._image_store is not None:
                 with contextlib.suppress(Exception):
-                    await self._image_store.delete_source(
-                        workspace_id=source.workspace_id,
-                        source_id=source.source_id,
+                    await asyncio.shield(
+                        self._image_store.delete_source(
+                            workspace_id=source.workspace_id,
+                            source_id=source.source_id,
+                        )
                     )
             raise
