@@ -798,3 +798,81 @@ async def test_pipeline_parser_error_and_missing_fetcher_paths():
     assert parse_err.status is IngestionStatus.FAILED
     assert parse_err.error is IngestionErrorCode.PARSE_FAILED
     assert parse_err.retryable is True
+
+
+async def test_http_source_fetcher_sends_identity_and_rejects_compressed_responses():
+    import gzip
+
+    seen_headers: list[httpx.Headers] = []
+    bomb_reads = 0
+
+    class BombStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal bomb_reads
+            bomb_reads += 1
+            yield gzip.compress(b"A" * 4096)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers)
+        encoding = request.url.params.get("enc", "identity")
+        if encoding == "gzip":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/plain", "content-encoding": "gzip"},
+                stream=BombStream(),
+            )
+        if encoding == "deflate":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/plain", "content-encoding": "deflate"},
+                content=b"compressed",
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/plain", "content-encoding": "identity"},
+            content=b"plain-ok",
+        )
+
+    fetcher = HttpSourceFetcher(
+        max_bytes=64,
+        transport=httpx.MockTransport(handler),
+        resolver=_public_resolver,
+    )
+    assert await fetcher.fetch("https://example.com/a.txt?enc=identity") == b"plain-ok"
+    assert seen_headers[0]["accept-encoding"] == "identity"
+
+    for enc in ("gzip", "deflate"):
+        with pytest.raises(IngestionError) as err:
+            await fetcher.fetch(f"https://example.com/a.txt?enc={enc}")
+        assert err.value.code is IngestionErrorCode.FETCH_FAILED
+        assert err.value.retryable is False
+    assert bomb_reads == 0
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_retryable"),
+    [
+        (lambda req: httpx.DecodingError("decode failed", request=req), False),
+        (lambda _req: httpx.StreamClosed(), True),
+        (lambda req: httpx.RequestError("generic request error", request=req), True),
+    ],
+)
+async def test_http_source_fetcher_maps_stream_and_decoding_errors_without_leaking_ref(
+    exc_factory, expected_retryable
+):
+    secret_url = "https://s3.example.com/bucket/doc.pdf?X-Amz-Signature=SUPERSECRET123"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise exc_factory(request)
+
+    fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(handler),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as err:
+        await fetcher.fetch(secret_url, source_type=SourceType.PDF)
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+    assert err.value.retryable is expected_retryable
+    assert "SUPERSECRET123" not in str(err.value)
+    assert err.value.__cause__ is None
+    assert err.value.__context__ is None

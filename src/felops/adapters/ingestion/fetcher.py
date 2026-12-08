@@ -97,13 +97,17 @@ class HttpTextFetcher:
                 return await result
             return result
 
+        dns_failure: IngestionError | None = None
         try:
             result = await asyncio.wait_for(resolve(), timeout=self.timeout_seconds)
-        except asyncio.TimeoutError as exc:
-            raise self._fail("DNS resolution timed out", retryable=True) from exc
-        except Exception as exc:
-            raise self._fail("Unable to resolve host", retryable=True) from exc
+        except asyncio.TimeoutError:
+            dns_failure = self._fail("DNS resolution timed out", retryable=True)
+        except Exception:
+            dns_failure = self._fail("Unable to resolve host", retryable=True)
+        if dns_failure is not None:
+            raise dns_failure from None
         addresses: list[str] = []
+        validation_failure: IngestionError | None = None
         try:
             for entry in result:
                 value = entry[4][0] if isinstance(entry, tuple) and len(entry) >= 5 else entry
@@ -117,8 +121,11 @@ class HttpTextFetcher:
             return addresses
         except IngestionError:
             raise
-        except Exception as exc:
-            raise self._fail("Unable to validate resolved host") from exc
+        except Exception:
+            validation_failure = self._fail("Unable to validate resolved host")
+        if validation_failure is not None:
+            raise validation_failure from None
+        raise AssertionError("unreachable")
 
     def _validate_response_headers(
         self,
@@ -174,6 +181,7 @@ class HttpTextFetcher:
         *,
         source_type: SourceType = SourceType.TXT,
     ) -> bytes:
+        failure: IngestionError | None = None
         try:
             parsed = urlsplit(ref)
             if parsed.username is not None or parsed.password is not None:
@@ -202,7 +210,7 @@ class HttpTextFetcher:
                 trust_env=False,
             ) as client:
                 request_url = ref
-                headers = {"Host": host_header}
+                headers = {"Host": host_header, "Accept-Encoding": "identity"}
                 extensions = {}
                 if self.transport is None:
                     validated_ip = ipaddress.ip_address(addresses[0].split("%", 1)[0])
@@ -223,13 +231,24 @@ class HttpTextFetcher:
                             retryable=response.status_code >= 500
                             or response.status_code in (408, 429),
                         )
+                    content_encoding = response.headers.get("content-encoding", "").strip().lower()
+                    if content_encoding and content_encoding != "identity":
+                        raise self._fail(
+                            "Compressed responses are not supported",
+                            retryable=False,
+                        )
                     max_limit = self._validate_response_headers(
                         raw_content_type=response.headers.get("content-type", ""),
                         path_suffix=PurePosixPath(parsed.path).suffix.lower(),
                         source_type=source_type,
                     )
                     body = bytearray()
-                    async for chunk in response.aiter_bytes():
+                    chunk_iter = (
+                        response.aiter_bytes()
+                        if hasattr(response, "_content")
+                        else response.aiter_raw()
+                    )
+                    async for chunk in chunk_iter:
                         if len(body) + len(chunk) > max_limit:
                             raise IngestionError(
                                 IngestionErrorCode.VALIDATION_ERROR, "Response exceeds maximum size"
@@ -240,10 +259,18 @@ class HttpTextFetcher:
                     await response.aclose()
         except IngestionError:
             raise
-        except (httpx.TimeoutException, httpx.TransportError) as exc:
-            raise self._fail("HTTP request failed", retryable=True) from exc
-        except (ValueError, httpx.InvalidURL) as exc:
-            raise self._fail("Invalid URL or response") from exc
+        except httpx.DecodingError:
+            failure = self._fail("Response decoding failed", retryable=False)
+        except (
+            httpx.TimeoutException,
+            httpx.TransportError,
+            httpx.RequestError,
+            httpx.StreamError,
+        ):
+            failure = self._fail("HTTP request failed", retryable=True)
+        except (ValueError, httpx.InvalidURL):
+            failure = self._fail("Invalid URL or response")
+        raise failure from None
 
 
 HttpSourceFetcher = HttpTextFetcher
