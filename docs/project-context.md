@@ -19,8 +19,14 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **Messages** ([`routes/messages.py`](../src/felops/api/routes/messages.py)):
   `POST /workspaces/{workspace_id}/conversations/{conversation_id}/messages` returns 202 with a
   `job_id`. `Idempotency-Key` is required (400 without it); a repeated key returns the same `job_id`;
-  a second job on a busy conversation gets 409. Jobs and the key ledger are in memory
+  a second job on a busy conversation gets 409. Requests carry per-request `agent_config`
+  (`StrictAgentConfig`), and `MessageService` recomputes `effective_tools` via `ToolRegistry` and
+  passes both into `AgentState`. Jobs and the key ledger are in memory
   ([`message_service.py`](../src/felops/services/message_service.py)).
+- **Config validation** ([`routes/agents.py`](../src/felops/api/routes/agents.py)):
+  `POST /workspaces/{workspace_id}/agents/{agent_id}/config:validate` validates `StrictAgentConfig`
+  and returns `{valid: true, errors: [], warnings: [], effective_tools}` (minimal task 2.5 stub;
+  full diagnostics belong to task 4.10), returning 503 when `tool_registry` is unconfigured.
 - **SSE events** ([`routes/events.py`](../src/felops/api/routes/events.py)):
   `GET /workspaces/{workspace_id}/conversations/{conversation_id}/events` streams per-conversation
   events via the in-process [`EventBus`](../src/felops/services/event_bus.py) with `Last-Event-ID`
@@ -29,7 +35,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `POST /workspaces/{workspace_id}/knowledge-sources` (202; requires and echoes a positive integer
   `source_id` assigned by the Backend, returning 409 on duplicate `(workspace_id, source_id)`) and
   `GET .../knowledge-sources/{source_id}`. Records live in an in-memory store; the routes answer
-  503 when ingestion is not configured. No jobs, approvals, catalog, config or mode endpoints
+  503 when ingestion is not configured. No jobs, approvals, catalog or mode endpoints
   exist yet.
 - **Graph v1** ([`graph.py`](../src/felops/orchestrator/graph.py)):
   `guardrails_in → router → retriever → reasoner → responder`. A blocked input goes straight to the
@@ -40,14 +46,16 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **Wiring** ([`container.py`](../src/felops/app/container.py)): the file prompt store when the
   prompts root exists, LiteLLM when a real key and provider are set, TEI embeddings and Qdrant when
   their URLs are set, `BackendConnector` when `BACKEND__URL` and `AUTH__AI_IDENTITY_TOKEN` are set,
+  `ToolRegistry` when `settings.tools.subagents_dir` exists (with `settings.tools.catalog_path`
+  or an empty catalog fallback),
   a dense retriever over embeddings/vector store, and an ingestion pipeline (HTTP fetcher, fixed-size
-  chunker). It does not yet wire Tool Registry or Executor, and no runtime
+  chunker). It does not yet wire Executor, and no runtime
   node or route calls `container.connector` yet
   ([#148](https://github.com/FelOps-platform/felops-ai/issues/148) remains in progress: it wired `BackendConnector` and `container.connector`, while runtime invocation waits on #132–#135 / task 2.4).
 - **Settings** ([`settings.py`](../src/felops/app/settings.py)): priority is constructor arguments,
   environment (nested with `__`), the root `.env`, then [`config/default.yaml`](../config/default.yaml)
   ([#145](https://github.com/FelOps-platform/felops-ai/pull/145)). Groups: `embedding`, `vector`,
-  `ingestion`, `llm`, `prompts`, `auth`, `backend`. `docker/.env` is read only by
+  `ingestion`, `llm`, `prompts`, `tools`, `auth`, `backend`. `docker/.env` is read only by
   Compose and the [`Makefile`](../Makefile), never by the app.
 - **Prompts** ([`file_store.py`](../src/felops/adapters/prompts/file_store.py)): files under
   [`prompts/`](../prompts/) keyed by `sub_agent_id`, falling back to `prompts/platform/`; the version
@@ -67,7 +75,8 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **Tool registry** ([`tool_registry.py`](../src/felops/services/tool_registry.py), [`agent.py`](../src/felops/domain/agent.py), [`customer_support.json`](../config/subagents/customer_support.json)):
   `ToolRegistry` (task 2.1) loads the sub-agent manifests (`SubAgentSpec`), derives the effective
   tool set `E_s = P_s ∩ S` for usable tools, and validates call arguments against each tool's
-  JSON Schema. Not wired into [`container.py`](../src/felops/app/container.py) yet.
+  JSON Schema. Wired into [`container.py`](../src/felops/app/container.py) and
+  [`message_service.py`](../src/felops/services/message_service.py) (not yet called by graph nodes).
 - **Ports** ([`ports/`](../src/felops/ports/)): connector, embedding, ingestion, llm, memory, prompts,
   retrieval, vector. No memory adapter exists.
 - **Mocks** ([`mocks/`](../mocks/)): the mock backend serves `/catalog`, `/catalog/push`, config
@@ -129,7 +138,7 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 2.2 | Executor v0 | In review | [#24](https://github.com/FelOps-platform/felops-ai/issues/24) | [#134](https://github.com/FelOps-platform/felops-ai/pull/134) |
 | 2.3 | Policy Engine v0 | In review | [#25](https://github.com/FelOps-platform/felops-ai/issues/25) | [#132](https://github.com/FelOps-platform/felops-ai/pull/132) |
 | 2.4 | Graph v2 | Not started | [#26](https://github.com/FelOps-platform/felops-ai/issues/26) | – |
-| 2.5 | Per-request `agent_config`, minimal `config:validate` | Not started | [#27](https://github.com/FelOps-platform/felops-ai/issues/27) | – |
+| 2.5 | Per-request `agent_config`, minimal `config:validate` | In review | [#27](https://github.com/FelOps-platform/felops-ai/issues/27) | – |
 | 2.6 | `retrieval.completed` and `tool.*` events | Not started | [#28](https://github.com/FelOps-platform/felops-ai/issues/28) | – |
 | 2.7 | PDF and DOCX parsers | Not started | [#29](https://github.com/FelOps-platform/felops-ai/issues/29) | – |
 | 2.8 | Web URL parser | Not started | [#30](https://github.com/FelOps-platform/felops-ai/issues/30) | – |
