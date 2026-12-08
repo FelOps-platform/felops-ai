@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
@@ -10,13 +11,15 @@ from langgraph.graph.state import CompiledStateGraph
 from felops.adapters.connector import BackendConnector
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.ingestion.chunker import FixedSizeChunker
-from felops.adapters.ingestion.fetcher import HttpTextFetcher
+from felops.adapters.ingestion.fetcher import HttpSourceFetcher
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
-from felops.app.settings import Settings
+from felops.app.settings import Settings, VisionConfig
+from felops.domain.ingestion import SourceType
 from felops.orchestrator.graph import build_graph
 from felops.ports.connector import Connector
 from felops.ports.embedding import EmbeddingModel
+from felops.ports.ingestion import ImageStore, VisionClient
 from felops.ports.llm import LLMProvider
 from felops.ports.prompts import PromptStore
 from felops.ports.retrieval import RetrievalStrategy
@@ -54,6 +57,36 @@ def _resolve_connector(
     return BackendConnector(config)
 
 
+def _resolve_vision_config(
+    settings: Settings,
+    vision_client: VisionClient | None,
+) -> VisionConfig | None:
+    if vision_client is not None or not settings.ingestion.vision.is_configured:
+        return None
+    return settings.ingestion.vision.to_vision_config()
+
+
+def _resolve_vision_client(
+    settings: Settings,
+    vision_client: VisionClient | None,
+    vision_config: VisionConfig | None = None,
+) -> VisionClient | None:
+    if vision_client is not None:
+        return vision_client
+    resolved_config = (
+        vision_config
+        if vision_config is not None
+        else _resolve_vision_config(settings, vision_client)
+    )
+    if resolved_config is None:
+        return None
+    # Keep LiteLLM and its vendor dependencies off the API import path when
+    # no usable vision API key/provider/model configuration is available.
+    from felops.adapters.ingestion.vision import LiteLLMVisionClient
+
+    return LiteLLMVisionClient(**resolved_config.to_client_kwargs())
+
+
 def init_container(
     settings: Settings | None = None,
     *,
@@ -65,6 +98,8 @@ def init_container(
     prompt_store: PromptStore | None = None,
     retriever: RetrievalStrategy | None = None,
     event_bus: EventBus | None = None,
+    vision_client: VisionClient | None = None,
+    image_store: ImageStore | None = None,
 ) -> Container:
     """Build the process-level container once.
 
@@ -76,34 +111,83 @@ def init_container(
     resolved_settings = settings if settings is not None else Settings()
     resolved_event_bus = event_bus if event_bus is not None else EventBus()
 
-    resolved_prompt_store = prompt_store
-    if resolved_prompt_store is None:
-        prompts_root = resolved_settings.prompts.resolve_root()
-        if prompts_root.is_dir():
-            resolved_prompt_store = FilePromptStore(prompts_root)
-
-    resolved_llm = llm
-    if resolved_llm is None:
+    # Validate all external adapter configs before instantiating clients so
+    # startup failures never leave unclosed httpx/Qdrant clients behind.
+    prompts_root = resolved_settings.prompts.resolve_root()
+    llm_config: dict[str, Any] | None = None
+    if llm is None:
         try:
             llm_config = resolved_settings.llm.to_litellm_config()
         except ValueError:
             llm_config = None
-        if llm_config is not None:
-            # Keep LiteLLM and its vendor dependencies off the API import path
-            # when no usable API key/provider configuration is available.
-            from felops.adapters.llm.litellm import LiteLLMProvider
 
-            resolved_llm = LiteLLMProvider(**llm_config)
+    tei_config = (
+        resolved_settings.embedding.to_tei_config()
+        if embedding is None and resolved_settings.embedding.url is not None
+        else None
+    )
+    qdrant_config = (
+        resolved_settings.vector.to_qdrant_config()
+        if vector_store is None and resolved_settings.vector.url is not None
+        else None
+    )
+    connector_config = (
+        resolved_settings.backend.to_backend_connector_config(
+            ai_identity_token=resolved_settings.auth.ai_identity_token,
+        )
+        if connector is None and resolved_settings.backend.url is not None
+        else None
+    )
+    vision_config = _resolve_vision_config(resolved_settings, vision_client)
 
-    resolved_embedding = embedding
-    if resolved_embedding is None and resolved_settings.embedding.url is not None:
-        resolved_embedding = TeiEmbeddingModel(resolved_settings.embedding.to_tei_config())
+    ingestion_enabled = (embedding is not None or tei_config is not None) and (
+        vector_store is not None or qdrant_config is not None
+    )
+    fetcher: HttpSourceFetcher | None = None
+    pdf_parser_config = None
+    image_store_root = None
+    if ingestion_enabled:
+        fetch_settings = resolved_settings.ingestion.fetch
+        fetcher = HttpSourceFetcher(
+            timeout_seconds=fetch_settings.timeout_seconds,
+            max_bytes=fetch_settings.max_bytes,
+            max_pdf_bytes=fetch_settings.max_pdf_bytes,
+            allowed_hosts=frozenset(fetch_settings.allowed_hosts) or None,
+            allow_private_hosts=frozenset(fetch_settings.allow_private_hosts),
+            allowed_content_types=frozenset(fetch_settings.allowed_content_types),
+            require_https=fetch_settings.require_https,
+        )
+        pdf_parser_config = resolved_settings.ingestion.pdf.to_pdf_parser_config()
+        if image_store is None:
+            image_store_root = resolved_settings.ingestion.image_store.resolve_root()
 
-    resolved_vector_store = vector_store
-    if resolved_vector_store is None and resolved_settings.vector.url is not None:
-        resolved_vector_store = QdrantVectorStore(resolved_settings.vector.to_qdrant_config())
+    resolved_prompt_store = prompt_store
+    if resolved_prompt_store is None and prompts_root.is_dir():
+        resolved_prompt_store = FilePromptStore(prompts_root)
 
-    resolved_connector = _resolve_connector(resolved_settings, connector)
+    resolved_llm = llm
+    if resolved_llm is None and llm_config is not None:
+        # Keep LiteLLM and its vendor dependencies off the API import path
+        # when no usable API key/provider configuration is available.
+        from felops.adapters.llm.litellm import LiteLLMProvider
+
+        resolved_llm = LiteLLMProvider(**llm_config)
+
+    resolved_embedding = (
+        embedding
+        if embedding is not None
+        else (TeiEmbeddingModel(tei_config) if tei_config else None)
+    )
+    resolved_vector_store = (
+        vector_store
+        if vector_store is not None
+        else (QdrantVectorStore(qdrant_config) if qdrant_config else None)
+    )
+    resolved_connector = (
+        connector
+        if connector is not None
+        else (BackendConnector(connector_config) if connector_config else None)
+    )
 
     resolved_retriever = retriever
     if (
@@ -123,21 +207,40 @@ def init_container(
         raise RuntimeError("Graph was built without a checkpointer.")
 
     ingestion = None
-    if resolved_embedding is not None and resolved_vector_store is not None:
+    if ingestion_enabled:
+        assert resolved_embedding is not None
+        assert resolved_vector_store is not None
+        assert fetcher is not None
+        assert pdf_parser_config is not None
+        # Defer importing pdfplumber/pypdfium2 until ingestion is enabled.
+        from felops.adapters.ingestion.image_store import LocalFileImageStore
+        from felops.adapters.ingestion.pdf_parser import LightweightPdfParser
+
         fetch_settings = resolved_settings.ingestion.fetch
+        resolved_image_store = (
+            image_store if image_store is not None else LocalFileImageStore(image_store_root)
+        )
+        resolved_vision_client = _resolve_vision_client(
+            resolved_settings,
+            vision_client,
+            vision_config=vision_config,
+        )
+        pdf_parser = LightweightPdfParser(
+            vision_client=resolved_vision_client,
+            image_store=resolved_image_store,
+            config=pdf_parser_config,
+        )
         ingestion = IngestionPipeline(
             resolved_embedding,
             resolved_vector_store,
-            text_fetcher=HttpTextFetcher(
-                timeout_seconds=fetch_settings.timeout_seconds,
-                max_bytes=fetch_settings.max_bytes,
-                allowed_hosts=frozenset(fetch_settings.allowed_hosts) or None,
-                allow_private_hosts=frozenset(fetch_settings.allow_private_hosts),
-                allowed_content_types=frozenset(fetch_settings.allowed_content_types),
-                require_https=fetch_settings.require_https,
-            ),
+            text_fetcher=fetcher,
+            source_fetcher=fetcher,
+            parsers={SourceType.PDF: pdf_parser},
+            image_store=resolved_image_store,
             chunker=FixedSizeChunker(),
             max_bytes=fetch_settings.max_bytes,
+            max_binary_bytes=fetch_settings.max_pdf_bytes,
+            max_extracted_chars=resolved_settings.ingestion.pdf.max_extracted_chars,
         )
 
     knowledge_sources = None

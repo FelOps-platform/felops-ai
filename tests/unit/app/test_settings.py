@@ -2,53 +2,41 @@
 
 from __future__ import annotations
 
+import math
+import os
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
-from felops.app.settings import Settings
+from felops.app.settings import (
+    EmbeddingSettings,
+    IngestionFetchSettings,
+    IngestionImageStoreSettings,
+    IngestionPdfSettings,
+    IngestionVisionSettings,
+    Settings,
+    VisionConfig,
+)
 from felops.ports.llm import ProviderCaps
 
-_EXTERNAL_ENV_KEYS = (
-    "FELOPS_CONFIG_PATH",
-    "EMBEDDING__URL",
-    "EMBEDDING__MODEL_ID",
-    "EMBEDDING__DIM",
-    "EMBEDDING__BATCH_SIZE",
-    "EMBEDDING__TIMEOUT",
-    "EMBEDDING__TRUNCATE",
-    "VECTOR__URL",
-    "VECTOR__API_KEY",
-    "VECTOR__COLLECTION_NAME",
-    "VECTOR__TIMEOUT",
-    "INGESTION__FETCH__TIMEOUT_SECONDS",
-    "INGESTION__FETCH__MAX_BYTES",
-    "INGESTION__FETCH__REQUIRE_HTTPS",
-    "INGESTION__FETCH__ALLOWED_HOSTS",
-    "INGESTION__FETCH__ALLOW_PRIVATE_HOSTS",
-    "INGESTION__FETCH__ALLOWED_CONTENT_TYPES",
-    "LLM__API_KEY",
-    "LLM__PROVIDER",
-    "LLM__MODEL",
-    "LLM__TIMEOUT",
-    "LLM__TOOLS",
-    "LLM__JSON_MODE",
-    "LLM__MAX_CTX",
-    "PROMPTS__ROOT",
-    "AUTH__BACKEND_IDENTITY_TOKEN",
-    "AUTH__AI_IDENTITY_TOKEN",
-    "BACKEND__URL",
-    "BACKEND__TIMEOUT",
-    "BACKEND__MAX_RUNNING_POLLS",
-    "BACKEND__RUNNING_POLL_INTERVAL",
+_ENV_PREFIXES = (
+    "EMBEDDING__",
+    "VECTOR__",
+    "INGESTION__",
+    "LLM__",
+    "PROMPTS__",
+    "AUTH__",
+    "BACKEND__",
 )
 
 
 @pytest.fixture(autouse=True)
 def _clear_external_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in _EXTERNAL_ENV_KEYS:
-        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("FELOPS_CONFIG_PATH", raising=False)
+    for key in list(os.environ):
+        if key.startswith(_ENV_PREFIXES):
+            monkeypatch.delenv(key, raising=False)
 
 
 def test_loads_defaults_from_default_yaml() -> None:
@@ -83,6 +71,15 @@ def test_loads_defaults_from_default_yaml() -> None:
     assert settings.backend.timeout == 10.0
     assert settings.backend.max_running_polls == 5
     assert settings.backend.running_poll_interval == 0.5
+
+    assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
+    assert settings.ingestion.pdf.max_pages == 50
+    assert settings.ingestion.pdf.max_extracted_chars == 2_000_000
+    assert settings.ingestion.pdf.render_dpi == 150
+    assert settings.ingestion.vision.api_key is None
+    assert settings.ingestion.vision.timeout == 45.0
+    assert settings.ingestion.vision.max_concurrency == 3
+    assert settings.ingestion.image_store.root == "data/ingested_images"
 
 
 def test_dotenv_and_env_override_yaml_defaults(
@@ -208,6 +205,15 @@ def test_empty_env_preserves_yaml_defaults_and_whitespace_normalizes_to_none(
     assert settings.backend.max_running_polls == 5
     assert settings.backend.running_poll_interval == 0.5
 
+    assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
+    assert settings.ingestion.pdf.max_pages == 50
+    assert settings.ingestion.pdf.max_extracted_chars == 2_000_000
+    assert settings.ingestion.pdf.render_dpi == 150
+    assert settings.ingestion.vision.api_key is None
+    assert settings.ingestion.vision.timeout == 45.0
+    assert settings.ingestion.vision.max_concurrency == 3
+    assert settings.ingestion.image_store.root == "data/ingested_images"
+
 
 def test_prompts_resolve_root_supports_absolute_and_repo_relative_paths(
     tmp_path: Path,
@@ -270,6 +276,15 @@ def test_legacy_flat_env_names_are_ignored(monkeypatch: pytest.MonkeyPatch) -> N
     assert settings.backend.timeout == 10.0
     assert settings.backend.max_running_polls == 5
     assert settings.backend.running_poll_interval == 0.5
+
+    assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
+    assert settings.ingestion.pdf.max_pages == 50
+    assert settings.ingestion.pdf.max_extracted_chars == 2_000_000
+    assert settings.ingestion.pdf.render_dpi == 150
+    assert settings.ingestion.vision.api_key is None
+    assert settings.ingestion.vision.timeout == 45.0
+    assert settings.ingestion.vision.max_concurrency == 3
+    assert settings.ingestion.image_store.root == "data/ingested_images"
 
 
 def test_ingestion_fetch_nested_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -339,3 +354,161 @@ def test_backend_connector_config_rejects_missing_url() -> None:
     assert settings.backend.running_poll_interval == 0.5
     with pytest.raises(ValueError, match="BACKEND__URL"):
         settings.backend.to_backend_connector_config(ai_identity_token="dev_ai_token")
+
+
+def test_ingestion_pdf_vision_and_image_store_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INGESTION__FETCH__MAX_PDF_BYTES", "10485760")
+    monkeypatch.setenv("INGESTION__PDF__MAX_PAGES", "25")
+    monkeypatch.setenv("INGESTION__VISION__PROVIDER", "gemini")
+    monkeypatch.setenv("INGESTION__VISION__MODEL", "gemini-2.5-flash-lite")
+    monkeypatch.setenv("INGESTION__VISION__API_KEY", "vision-secret")
+    monkeypatch.setenv("INGESTION__IMAGE_STORE__ROOT", str(tmp_path / "imgs"))
+
+    settings = Settings(_env_file=None)
+    assert settings.ingestion.fetch.max_pdf_bytes == 10_485_760
+    assert settings.ingestion.pdf.max_pages == 25
+    assert settings.ingestion.image_store.resolve_root() == (tmp_path / "imgs").resolve()
+
+    vision_cfg = settings.ingestion.vision.to_vision_config()
+    assert isinstance(vision_cfg, VisionConfig)
+    assert vision_cfg.provider == "gemini"
+    assert vision_cfg.model == "gemini-2.5-flash-lite"
+    assert vision_cfg.api_key == "vision-secret"
+    assert vision_cfg.max_concurrency == 3
+    assert vision_cfg.to_client_kwargs()["api_key"] == "vision-secret"
+
+    placeholder = Settings(
+        _env_file=None,
+        ingestion={
+            "vision": {
+                "provider": "gemini",
+                "model": "gemini-2.5-flash-lite",
+                "api_key": "changeme",
+            }
+        },
+    )
+    with pytest.raises(ValueError, match="INGESTION__VISION__API_KEY"):
+        placeholder.ingestion.vision.to_vision_config()
+
+
+def test_vision_api_key_is_secret_str_and_never_leaks_on_serialization() -> None:
+    settings = Settings(
+        _env_file=None,
+        ingestion={
+            "vision": {
+                "provider": "gemini",
+                "model": "gemini-2.5-flash-lite",
+                "api_key": "super-secret-vision-key",
+            }
+        },
+    )
+    assert isinstance(settings.ingestion.vision.api_key, SecretStr)
+    assert "super-secret-vision-key" not in repr(settings.ingestion.vision)
+    assert "super-secret-vision-key" not in str(settings.model_dump())
+    assert "super-secret-vision-key" not in settings.model_dump_json()
+
+    vision_cfg = settings.ingestion.vision.to_vision_config()
+    assert "super-secret-vision-key" not in repr(vision_cfg)
+
+
+@pytest.mark.parametrize("bad_float", [math.inf, -math.inf, math.nan])
+def test_non_finite_floats_are_rejected_for_timeouts_and_ratios(bad_float: float) -> None:
+    with pytest.raises(ValidationError):
+        EmbeddingSettings(model_id="BAAI/bge-m3", dim=1024, batch_size=32, timeout=bad_float)
+    with pytest.raises(ValidationError):
+        IngestionFetchSettings(timeout_seconds=bad_float)
+    with pytest.raises(ValidationError):
+        IngestionVisionSettings(timeout=bad_float)
+    with pytest.raises(ValidationError):
+        IngestionPdfSettings(arabic_char_ratio=bad_float)
+
+
+@pytest.mark.parametrize(
+    "vision_kwargs",
+    [
+        {"provider": "gemini"},
+        {"provider": "gemini", "api_key": "vision-secret"},
+        {"api_base": "https://vision.example/v1"},
+        {"api_key": "changeme"},
+    ],
+)
+def test_partial_vision_configuration_fails_fast(vision_kwargs: dict[str, str]) -> None:
+    with pytest.raises(ValidationError, match="Partial ingestion.vision configuration"):
+        Settings(_env_file=None, ingestion={"vision": vision_kwargs})
+
+
+@pytest.mark.parametrize("bad_api_base", ["ftp://vision.example", "http://", "not-a-url"])
+def test_vision_api_base_requires_http_or_https_url(bad_api_base: str) -> None:
+    with pytest.raises(ValidationError, match="api_base"):
+        Settings(
+            _env_file=None,
+            ingestion={
+                "vision": {
+                    "provider": "openai",
+                    "model": "gpt-4o-mini",
+                    "api_key": "real-key",
+                    "api_base": bad_api_base,
+                }
+            },
+        )
+
+
+def test_vision_api_base_accepts_https_url() -> None:
+    settings = Settings(
+        _env_file=None,
+        ingestion={
+            "vision": {
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "api_key": "real-key",
+                "api_base": "https://vision.example/v1",
+            }
+        },
+    )
+    assert settings.ingestion.vision.is_configured is True
+    assert settings.ingestion.vision.to_vision_config().api_base == "https://vision.example/v1"
+
+
+def test_ingestion_pdf_settings_validate_scan_bounds_and_round_trip() -> None:
+    with pytest.raises(ValidationError, match="scan_max_chars"):
+        IngestionPdfSettings(min_digital_chars=100, scan_max_chars=50)
+
+    pdf_settings = IngestionPdfSettings(
+        max_pages=12,
+        max_extracted_chars=500_000,
+        render_dpi=200,
+        min_digital_chars=30,
+        arabic_char_ratio=0.2,
+        arabic_min_chars=10,
+        garbled_char_ratio=0.25,
+        scan_image_area_ratio=0.75,
+        scan_max_chars=60,
+        min_image_px=96,
+        min_image_area_ratio=0.02,
+        max_images_per_page=3,
+        max_images_per_doc=9,
+    )
+    cfg = pdf_settings.to_pdf_parser_config()
+    assert cfg.max_pages == 12
+    assert cfg.max_extracted_chars == 500_000
+    assert cfg.render_dpi == 200
+    assert cfg.min_digital_chars == 30
+    assert cfg.arabic_char_ratio == 0.2
+    assert cfg.arabic_min_chars == 10
+    assert cfg.garbled_char_ratio == 0.25
+    assert cfg.scan_image_area_ratio == 0.75
+    assert cfg.scan_max_chars == 60
+    assert cfg.min_image_px == 96
+    assert cfg.min_image_area_ratio == 0.02
+    assert cfg.max_images_per_page == 3
+    assert cfg.max_images_per_doc == 9
+
+
+def test_ingestion_image_store_resolve_root_resolves_relative_path(tmp_path: Path) -> None:
+    rel = IngestionImageStoreSettings(root="custom-images")
+    abs_path = IngestionImageStoreSettings(root=str(tmp_path / "abs-images"))
+
+    assert rel.resolve_root() == (Path(__file__).resolve().parents[3] / "custom-images").resolve()
+    assert abs_path.resolve_root() == (tmp_path / "abs-images").resolve()
