@@ -146,9 +146,10 @@ class _BlockingGraph:
     def __init__(self, gate: threading.Event) -> None:
         self._gate = gate
 
-    async def ainvoke(self, *args, **kwargs):
+    async def astream(self, *args, **kwargs):
         await asyncio.to_thread(self._gate.wait, 5.0)
-        return {}
+        if False:
+            yield {}
 
 
 def test_submit_message_whitespace_idempotency_key_returns_400(client: TestClient) -> None:

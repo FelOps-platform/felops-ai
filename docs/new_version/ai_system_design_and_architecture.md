@@ -3,7 +3,7 @@
 ## 1. Executive note
 
 - **V1 scope: each agent contains exactly one sub-agent, customer-support** (external, customer-facing, action-capable via tools). V1 ships no multi-sub-agent orchestration, no internal employee sub-agents and no sub-agent selection logic. Both are a later refactor, not a redesign. V1 ships only the seams: `AgentRef` in state and events, `SubAgentRegistry`, `SubAgentResolver`, a per-sub-agent persona (Prompt Registry), a per-sub-agent effective tool set (Tool Registry), and a documented graph insertion point (§4.1, §4.2, §6.6).
-- **AI repo owns:** orchestration (LangGraph), retrieval and ingestion, model access, policy, guardrails, evaluation. **Backend repo owns:** auth, workspaces, config persistence, billing, channel delivery, connectors, connections and credentials, OAuth, tool verification, MCP servers and the system catalog.
+- **AI repo owns:** orchestration (LangGraph), retrieval and ingestion, model access, policy, guardrails, evaluation. **Backend repo owns:** auth, workspaces, config persistence, billing, channel delivery, connectors, connections and credentials, OAuth, tool verification, internal MCP/provider handlers, and the system catalog.
 - **Interface:** REST for config and control (one dependency reads the workspace context from the `/workspaces/{workspace_id}` path parameter), async jobs with webhooks for plan execution, and SSE for tokens and trace events. The backend stores every agent config and sends it with each request. The AI repo holds only derived state: the system catalog copy, indexes, effective tool sets, checkpoints (with the run's copy of `agent_config`), traces, events, jobs and the idempotency ledger.
 
 **Terminology (used consistently in this document)**
@@ -46,9 +46,9 @@ flowchart TB
   RT --> VS[("Qdrant: dense + sparse")]
   ORCH --> PG[("Postgres: checkpoints, traces, events, jobs, idempotency ledger")]
 
-  EX --> TR["Tool Registry"] --> MCP["MCP Client"]
-  MCP --> CONN["Connectors / MCP servers (backend repo)"]
-  CONN --> EXT["Shopify · QuickBooks · Salesforce · Gmail"]
+  EX --> TR["Tool Registry"] --> CONN_ADAPTER["Backend Tool Connector (REST)"]
+  CONN_ADAPTER -->|"POST /internal/.../tools/call"| GW
+  GW --> MCP_INTERNAL["Backend-owned MCP / connectors"] --> EXT["Shopify · QuickBooks · Salesforce · Gmail"]
   EX --> RESP["Responder"]
   RESP --> EVT["Events: SSE stream + webhook to backend"]
   EVT --> GW
@@ -85,13 +85,13 @@ flowchart LR
 
 | Concern | Mechanism |
 |---|---|
-| `workspace_id` propagation | Set once at ingress by the `get_workspace_context()` dependency (`/workspaces/{workspace_id}/` path parameter) into a `WorkspaceContext` contextvar. Copied into graph state, the background-task context, MCP calls, log and trace baggage. Resume runs read it from their own request, and startup recovery rebuilds it from the job row. Repositories require it as a non-optional argument. |
-| Knowledge namespaces | `NameSpace(workspace_id, agent_id, source_id)`. Knowledge is agent-level and shared by all of the agent's sub-agents. A source belongs to exactly one agent. Default: shared collection per embedding model with indexed `workspace_id` payload. Workspace scoping is derived exclusively from `NameSpace.workspace_id`; `workspace_id` is not a filter key and is never duplicated into `Filter`. Enterprise tier: dedicated collection. |
+| `workspace_id` propagation | Set once at ingress by the `get_workspace_context()` dependency (`/workspaces/{workspace_id}/` path parameter) into a `WorkspaceContext` contextvar. Copied into graph state, the background-task context, Backend tool calls, log and trace baggage. Resume runs read it from their own request, and startup recovery rebuilds it from the job row. Repositories require it as a non-optional argument. |
+| Knowledge namespaces | `NameSpace(workspace_id, agent_id, source_id)`. The Backend assigns each source's integer ID; the AI Service normalizes it to a string internally. Knowledge is agent-level and shared by all of the agent's sub-agents. A source belongs to exactly one agent. Default: shared collection per embedding model with indexed `workspace_id` payload. Workspace scoping is derived exclusively from `NameSpace.workspace_id`; `workspace_id` is not a filter key and is never duplicated into `Filter`. Enterprise tier: dedicated collection. |
 | Model config | `ModelPolicy` per workspace: allowed providers, tier-to-model map, local-only flag for sensitive data, monthly budget cap. The UI's "Model: Automatic (by plan)" is the default tier map. |
 | Prompts | File-backed templates in the repo (`prompts/`), versioned in Git with content-hash versions. Resolution order: sub-agent template (`prompts/<sub_agent_id>/<name>.md`) > platform default (`prompts/platform/<name>.md`). Prompts are never workspace-scoped; per-agent customization comes exclusively from `agent_config.instructions` injected at run time via the wizard block. |
 | Agent scope | `AgentRef(agent_id, sub_agent_id, audience)` is resolved at ingress and pinned in graph state, checkpoint, events and usage records. V1: `sub_agent_id` is always `customer_support`, audience `external`. |
 | State | Checkpoint `thread_id = {workspace_id}:{conversation_id}`. Cache keys are prefixed by workspace. |
-| Connections and credentials | The AI repo never stores or sees connector secrets and is not told when a workspace connects or disconnects a connector. MCP Client sends `(workspace_id, connector_id, tool_id, args)` and the backend side resolves the connection. V1: one connection per connector per workspace. |
+| Connections and credentials | The AI repo never stores or sees connector secrets and is not told when a workspace connects or disconnects a connector. `BackendConnector` calls `POST /internal/workspaces/{workspace_id}/tools/call` with `(agentId, conversationId?, callId, connectorId, toolId, arguments, idempotencyKey)` and the backend resolves the connection. V1: one connection per connector per workspace. |
 | Verification | Cross-workspace contract test runs in CI: two workspaces, identical queries, assert zero leakage in retrieval, memory and cache. |
 
 ---
@@ -128,10 +128,10 @@ Modules marked **(§5)** implement a Protocol shown in §5. Their remaining meth
 | **Retriever** | Dense + BM25 in parallel, RRF fusion, rerank, top-k with citations and namespace filters. | `retrieve(query, ctx, k)` · `RetrievalStrategy` (§5) | Better recall than dense-only, strategy per agent. | Embedding, VectorStore, Reranker, Reasoner |
 | **Prompt Registry** | File-backed templates (`prompts/`) versioned in Git and resolved by `sub_agent_id` (falling back to platform defaults). Composes the sub-agent's persona template with the agent-level wizard block (Role, Language & constraints, Response format). Templates are general; slots (agent fields, tool block) are filled at run time. **Per-sub-agent seam: persona (§4.2).** | `resolve(name, sub_agent_id=None) -> PromptVersion` · `PromptStore` (§5) | Simple, reviewable Git-versioned templates with content-hash traceability and CI eval gating. No prompt database needed. A new sub-agent brings its own persona file. | Planner, Reasoner, Responder, Evaluation |
 | **Planner** | Turns a goal into a bounded plan over the active sub-agent's effective tools only: steps, dependencies, tool candidates. Caps on steps and time. Replans on failure. | `plan(state)`, `replan(state, failure)` | Prevents uncontrolled agent loops. Plans are inspectable. Cannot propose a tool the sub-agent does not hold. | Prompt Registry, Tool Registry, Model Gateway |
-| **Tool Registry** | Holds the system catalog copy and computes each sub-agent's effective tool set from the request's `agent_config` (§4.1). Per tool: description, input schema (`parameters`), `result_summary` and `effect_summary` templates, `connector_id`, version, `deprecated`. `requires_approval` is the user's setting, sent in `agent_config`; the AI repo adds no policy floor. **Per-sub-agent seam: effective tool set (§4.2).** | `apply_catalog(snapshot)`, `effective_for(agent_ref, agent_config)`, `get(tool_id)`, `validate_args(call)`, `recompute(agent_config)` | Single definition feeds planner, policy and executor. Sub-agent sets cannot drift from the user's selection. | Sub-Agent Registry, Policy Engine, MCP Client, backend catalog push |
-| **MCP Client** | Pooled MCP sessions, tool discovery, timeouts. Never handles credentials. A call to a connector that is not connected returns `connector_not_connected`. | `call_tool(connector_id, tool_id, args, idem_key)`, `list_tools(connector_id)` · adapts `Connector` (§5) | Connectors are decoupled from orchestration. | Executor, connectors (backend) |
-| **Executor** | Runs authorized calls with an idempotency key. Backend handles transient provider errors and retries; emits `tool.*` events. | `execute(call) -> ToolOutcome`, `ledger.get(key)` | No duplicate executions on redelivery. | Tool Registry, MCP Client, Postgres |
-| **Policy Engine** | Returns `allow`, `require_approval` or `deny` from allowlist (the active sub-agent's effective tool set), the tool's `requires_approval` flag (the user's setting), args (e.g. amount), actor. The AI repo adds no risk classification. | `evaluate(call, ctx) -> Decision` | Governance in one auditable place. Last line of defense against out-of-set calls. | Tool Registry, Executor, approval gate |
+| **Tool Registry** | Holds the system catalog copy and computes each sub-agent's effective tool set from the request's `agent_config` (§4.1). Per tool: description, input schema (`parameters`), `result_summary` and `effect_summary` templates, `connector_id`, version, `deprecated`. `requires_approval` is the user's setting, sent in `agent_config`; the AI repo adds no policy floor. **Per-sub-agent seam: effective tool set (§4.2).** | `apply_catalog(snapshot)`, `effective_for(agent_ref, agent_config)`, `get(tool_id)`, `validate_args(call)`, `recompute(agent_config)` | Single definition feeds planner, policy and executor. Sub-agent sets cannot drift from the user's selection. | Sub-Agent Registry, Policy Engine, Executor, backend catalog push |
+| **Backend Tool Connector** | Calls `POST /internal/workspaces/{workspace_id}/tools/call` with `AI_IDENTITY_TOKEN`, omits `conversationId` for preview reads, and polls bounded `202 running` responses. Never handles credentials. A call to a disconnected connector returns `connector_not_connected`. | `call(request: ToolCallRequest, ctx: WorkspaceContext) -> ToolResult` · adapts `Connector` (§5) | Tool transport and backend contract are decoupled from orchestration. | Executor, Backend REST API (`tools/call`) |
+| **Executor** | Runs authorized calls with an idempotency key. Backend handles transient provider errors and retries; emits `tool.*` events. | `execute(call) -> ToolOutcome`, `ledger.get(key)` | No duplicate executions on redelivery. | Tool Registry, Backend Tool Connector, Postgres |
+| **Policy Engine** | Returns `allow`, `require_approval` or `deny` from allowlist (the active sub-agent's effective tool set), the tool's `requires_approval` flag (the user's setting), args (e.g. amount), actor. The AI repo adds no risk classification. | `evaluate(call, agent_ref, agent_config) -> Decision` | Governance in one auditable place. Last line of defense against out-of-set calls. | Tool Registry, Executor, approval gate |
 | **Memory** | Short-term window plus rolling summary. Long-term customer facts, workspace-scoped. | `read(scope, q)`, `write(scope, items)`, `summarize(thread)` · `MemoryStore` (§5) | Context continuity across turns and channels at bounded token cost. | Conversation Manager, Retriever, Embedding |
 | **Conversation Manager** | Thread state and mode: Active / Assistance requested / Human control / Closed. Message ordering, job-to-thread mapping. Holds `Thread.active_sub_agent_id` (V1: constant). | `append(msg)`, `set_mode(mode, actor)`, `get_thread(id)` | Agent is silenced under human control and resumes cleanly. Thread ownership is ready for sub-agent pinning. | Orchestrator, Memory, API layer |
 | **Ingestion Pipeline** | Fetch, parse, clean, chunk, embed, upsert. Files come from a presigned S3 URL. Status machine, content-hash dedupe. | `ingest(source)`, `retry(source_id, ref?)`, `delete(source_id)`, `purge(agent_id)`, `status(source_id)` | Idempotent, resumable, per-source failure isolation. | Parsers, Embedding, VectorStore, backend webhook |
@@ -241,9 +241,8 @@ class PromptStore(Protocol):          # file-backed, keyed by sub_agent_id (fall
 class RetrievalStrategy(Protocol):    # dense | hybrid_rrf | hybrid_rerank | graph (later)
     async def retrieve(self, q: Query, ctx: WorkspaceContext) -> list[RetrievedChunk]: ...
 
-class Connector(Protocol):            # MCP server, REST connector, native SDK
-    async def list_tools(self, ctx: WorkspaceContext) -> list[ToolSpec]: ...
-    async def call(self, tool: str, args: dict, ctx: WorkspaceContext, idem_key: str) -> ToolResult: ...  # idem_key required for all calls
+class Connector(Protocol):            # Backend REST connector (dev + prod), test fakes
+    async def call(self, request: ToolCallRequest, ctx: WorkspaceContext) -> ToolResult: ...  # idem_key required for all calls
 
 class MemoryStore(Protocol):          # postgres | redis | vector-backed
     async def read(self, scope: MemoryScope, q: str | None) -> list[MemoryItem]: ...
@@ -276,7 +275,7 @@ sub_agents: {enabled: [customer_support], resolver: static}
 | Embedding | bge-m3, OpenAI-compatible | `embedding.model` |
 | Prompts | File-backed (`prompts/` directory, Git-versioned) | `prompts.root` |
 | Retriever | dense, hybrid_rrf, hybrid_rerank | `retrieval.strategy` |
-| Tools | MCP, REST, native | per-tool `connector_id` |
+| Tools | Backend REST (`BackendConnector`) | per-tool `connector_id` |
 | Memory | postgres, redis | `memory.backend` |
 | Sub-agents and resolver | file manifests, static (V1); db manifests, channel_audience (later) | `sub_agents.enabled`, `sub_agents.resolver` |
 
@@ -287,7 +286,7 @@ sub_agents: {enabled: [customer_support], resolver: static}
 | **Ports & Adapters** | `ports/` Protocols with `adapters/` per vendor. Orchestrator depends only on ports. |
 | **Strategy** | `RetrievalStrategy`, model routing policy, chunking strategy per source type, sub-agent resolution policy (`SubAgentResolver`). |
 | **Factory** | Registry builds adapters from config (`build_llm(cfg)`, `build_vector_store(cfg)`), cached per workspace config version. |
-| **Adapter** | LiteLLM to `LLMProvider`. MCP session to `Connector`. Qdrant client to `VectorStore`. |
+| **Adapter** | LiteLLM to `LLMProvider`. `BackendConnector` (REST `tools/call`) to `Connector`. Qdrant client to `VectorStore`. |
 | **Repository** | Checkpoints, traces, events, jobs, idempotency ledger, catalog copy. Postgres hidden behind interfaces. |
 | **Chain of Responsibility** | Policy rules (allowlist, requires_approval, amount threshold, rate limit). Guardrail checks. Gateway fallback chain. |
 
@@ -438,7 +437,7 @@ In every path below, `{workspace_id}` is the workspace id, and `{id}` under `/ag
 | POST | `/workspaces/{workspace_id}/agents/{id}/preview` | `{message, agent_config}`; tools with a non-null `effect_summary` are mocked, tools with `effect_summary: null` run live | SSE stream | stream |
 | PUT | `/catalog` | `{tools[]}`, the full catalog (§4.3) | `{applied}` | no |
 | GET | `/catalog` | n/a (`?full=true` returns the tools) | `{tools[]}` | no |
-| POST | `/workspaces/{workspace_id}/knowledge-sources` | `{agent_id, type: url\|text\|txt\|pdf\|docx, ref, name}`. `ref` is a presigned S3 URL for files. No source id is sent: the AI repo creates it and the backend stores it. | `202 {source_id, status: processing}` | yes |
+| POST | `/workspaces/{workspace_id}/knowledge-sources` | `{source_id, agent_id, type: url\|text\|txt\|pdf\|docx, ref, name}`. `source_id` is a positive integer assigned by the Backend; `ref` is a presigned S3 URL for files. | `202 {source_id, status: processing}` (same integer) | yes |
 | GET | `/workspaces/{workspace_id}/knowledge-sources/{id}` | n/a | `{status, chunks, error?}` | no |
 | POST | `/workspaces/{workspace_id}/knowledge-sources/{id}/retry` | `{ref?}` (a fresh URL if the old one expired) | `202` | yes |
 | DELETE | `/workspaces/{workspace_id}/knowledge-sources/{id}` | n/a | `204` (purges vectors) | no |
@@ -489,7 +488,7 @@ Envelope: `{event_id, seq, ts, type, workspace_id, agent_id, sub_agent_id, conve
 | Step | UI | AI repo stores | AI repo validates |
 |---|---|---|---|
 | 1. Name & Instructions | Agent name, Role, Language & constraints, Response format | Nothing. The backend stores name and instructions and sends them in `agent_config`; they fill the template slots at run time, composed with the `customer_support` sub-agent persona | Token budget, supported languages (English, Arabic), injection patterns in free text, contradictions with platform-level rules |
-| 2. Knowledge | Website URL, Text snippet, TXT, PDF, DOCX; per-source status | Source records, chunks and vectors under `NameSpace(workspace, agent, source)`. The backend sends each source to `POST /workspaces/{workspace_id}/knowledge-sources` (S3 URL for files) | Reachability, mime and size limits, content-hash duplicates. Continue allowed while Processing; a Failed source becomes a review warning. |
+| 2. Knowledge | Website URL, Text snippet, TXT, PDF, DOCX; per-source status | Source records, chunks and vectors under `NameSpace(workspace, agent, source)`. The Backend assigns each source's integer ID and sends it with each request to `POST /workspaces/{workspace_id}/knowledge-sources` (S3 URL for files); the AI Service normalizes it internally for ingestion. | Reachability, mime and size limits, content-hash duplicates. Continue allowed while Processing; a Failed source becomes a review warning. |
 | 3. Actions | Six actions with checkbox and Approval toggle | Nothing. The backend stores `S` and the per-tool approval flag and sends them in `agent_config.tools`. Tool Registry derives `E(customer_support) = P(customer_support) ∩ S` at run time (§4.1). | `config:validate`: every `tool_id` exists in the catalog (`unknown_tool`). The AI repo does not change `requires_approval`. |
 | 4. Channels | Chat widget, Hosted page, Custom UI (API), WhatsApp | Nothing. The channel binding is backend-owned, and each message carries `channel` | Channel capabilities: streaming on widget, hosted page and API; none on WhatsApp (final message only) |
 | 5. Preview & Review | Counts: sources and chunks, allowed actions, approvals required, channel status | Nothing | `config:validate` returns readiness report, with action counts computed from `E` (source counts come from `ingestion.status` webhooks). `/workspaces/{workspace_id}/agents/{id}/preview` runs the real graph with tools that have a non-null `effect_summary` mocked and `effect_summary: null` tools live. |
@@ -503,7 +502,7 @@ Draft persistence ("Save draft") is backend-side. AI validation is stateless. Ag
 |---|---|---|---|
 | 1 | Sara asks "Where is my order #1042?" via WhatsApp, chat widget or hosted page | Backend posts the message with `agent_id` and `agent_config`. AI returns `202 + job_id`. The use case resolves `AgentRef` (`agent_id` from the request, `sub_agent_id` = `customer_support`, external) into state. Guardrails pass, router sees task intent. | n/a |
 | 2 | Agent replies "Let me check…" | Planner builds the plan: lookup order, then answer. Retriever pulls shipping-policy chunks from Customer Experience sources. | `plan.created`, `retrieval.completed` |
-| 3 | Trace row "Looked up order · Shopify · Done" | `tool_selector` picks `Lookup order` from the sub-agent's effective set (Custom API, Shopify, `GET /orders/1042`). Policy: allow, no approval. Executor calls via MCP. | `tool.started`, `tool.completed` |
+| 3 | Trace row "Looked up order · Shopify · Done" | `tool_selector` picks `Lookup order` from the sub-agent's effective set (Custom API, Shopify, `GET /orders/1042`). Policy: allow, no approval. Executor calls Backend `POST /internal/workspaces/{workspace_id}/tools/call`. | `tool.started`, `tool.completed` |
 | 4 | Agent: shipped, tracking #TRK8812 | Reasoner grounds the reply in the tool result. Output guardrails pass. | `message.delta`, `message.final` |
 | 5 | Sara: "send me the invoice" | New turn. Plan: `Send invoice` (QuickBooks), params invoice #, amount, recipient email. | `plan.created` |
 | 6 | Card: "Action is waiting for approval" with Approve / Reject. Trace row "Send invoice · QuickBooks · Pending". | `policy_check`: the allowlist rule passes, then the approval rule returns `require_approval`. Gate snapshots params, renders `effect_summary` from a deterministic template (never free LLM text), calls `interrupt()`. | `approval.required` |
@@ -548,7 +547,7 @@ flowchart LR
 
 - **Fetch:** files come from the presigned S3 URL in `ref`, and the AI repo has no S3 credentials. File hosts are allowlisted, and website fetches block private address ranges.
 - **Chunking:** structure-aware, with section headings carried in chunk metadata. Arabic text is normalized (diacritics, alef/yā variants) before the BM25 leg. The source's content hash makes ingestion idempotent.
-- **Status:** `ingestion.status` webhooks carry `source_id`, `agent_id`, `processing`, `ready`, `failed`, `chunks` and an error code (`fetch_failed` for an expired or failed URL).
+- **Status:** `ingestion.status` webhooks carry the integer `source_id`, `agent_id`, `processing`, `ready`, `failed`, `chunks` and an error code (`fetch_failed` for an expired or failed URL).
 - **Retry:** `POST /workspaces/{workspace_id}/knowledge-sources/{id}/retry` is the "Retry available" action on a failed DOCX like `onboarding-guide.docx`. After `fetch_failed` the backend retries with a fresh `ref`.
 - **Delete:** purges vectors by `source_id` (`DELETE /workspaces/{workspace_id}/knowledge-sources/{id}`). `DELETE /workspaces/{workspace_id}/agents/{id}/knowledge-sources` purges all sources of a deleted agent.
 
@@ -579,7 +578,7 @@ flowchart LR
 - **Billing and plan limits:** the AI repo emits `usage.recorded`. Metering, quotas and invoicing are backend.
 - **Multi-workspace config persistence:** the AI repo keeps no workspace, member or agent source of truth, only derived artifacts.
 - **UI:** no dashboards, builders, approval screens or notification rendering. The AI repo emits events and the frontend renders them.
-- **Connector and OAuth flows:** OAuth, token refresh, credential storage and connector or MCP server implementations (Odoo included) are backend. The AI repo is an MCP client. It is not notified when a workspace connects or disconnects a connector and never receives credentials.
+- **Connector and OAuth flows:** OAuth, token refresh, credential storage, and connector or MCP server implementations (Odoo included) are backend-owned. The AI repo executes tools solely via the Backend's REST `tools/call` endpoint. It is not notified when a workspace connects or disconnects a connector and never receives credentials.
 - **AI-initiated runs:** every V1 run starts from a request that carries `agent_config`. A run started by the AI repo itself (SLA timers, scheduled follow-ups) needs a backend call to fetch the config and is not part of V1.
 - **Channel delivery:** WhatsApp, widget and hosted-page transport and webhooks are backend. The AI repo emits messages.
 - **Mobile app:** out of scope for the AI repo. It consumes the same events through the backend.

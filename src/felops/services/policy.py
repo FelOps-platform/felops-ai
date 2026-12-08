@@ -2,23 +2,27 @@
 
 Rules are evaluated in order:
 
-1. **Allowlist** — the tool must be in the active sub-agent's effective set.
+1. **Config guard** — ``agent_config`` must be present; ``None`` fails closed
+   with ``DENY`` (``missing_agent_config``).
+2. **Allowlist** — the tool must be in the active sub-agent's effective set.
    Every consumer obtains it through ``ToolRegistry.effective_for`` (§4.1
    inv. 6), so a tool the user deselected, a tool the sub-agent does not hold,
    and a tool missing from the catalog or deprecated are all denied.
-2. **Approval** — ``requires_approval`` is the user's per-(agent, tool) flag,
+3. **Approval** — ``requires_approval`` is the user's per-(agent, tool) flag,
    delivered in ``agent_config.tools``.  It applies to every sub-agent that
    holds the tool and is checked *after* the allowlist, so removing a tool
-   also revokes its pending approvals (§4.1 inv. 2 and 5).
+   also revokes its pending approvals (§4.1 inv. 2 and 5).  Callers must treat
+   ``REQUIRE_APPROVAL`` fail-closed (never executing the call) until
+   ``approval_gate`` (task 3.2) is wired.
 
 The AI repo adds no risk classification of its own.
 """
 
 from __future__ import annotations
 
-from felops.domain.agent import AgentRef
+from felops.domain.agent import AgentConfig, AgentRef
 from felops.domain.policy import Decision, PolicyDecision
-from felops.domain.state import AgentConfig, ToolCall
+from felops.domain.tools import ToolCall
 from felops.services.tool_registry import ToolRegistry
 
 
@@ -29,9 +33,17 @@ class PolicyEngine:
         self._registry = registry
 
     def evaluate(
-        self, call: ToolCall, agent_ref: AgentRef, agent_config: AgentConfig
+        self,
+        call: ToolCall,
+        agent_ref: AgentRef,
+        agent_config: AgentConfig | None,
     ) -> Decision:
         """Return ``ALLOW``, ``REQUIRE_APPROVAL`` or ``DENY`` for *call*."""
+        if agent_config is None:
+            return Decision(
+                decision=PolicyDecision.DENY,
+                reason="missing_agent_config",
+            )
         effective = self._registry.effective_for(agent_ref, agent_config)
         if call.tool_id not in effective:
             return Decision(
@@ -51,8 +63,7 @@ class PolicyEngine:
     @staticmethod
     def _requires_approval(tool_id: str, agent_config: AgentConfig) -> bool:
         return any(
-            tool.tool_id == tool_id and tool.requires_approval
-            for tool in agent_config.tools
+            tool.tool_id == tool_id and tool.requires_approval for tool in agent_config.tools
         )
 
 

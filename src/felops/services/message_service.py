@@ -8,12 +8,11 @@ Responsibilities:
   5. Build initial AgentState from the request.
   6. Spawn an asyncio background task that:
      a. Sets job status to RUNNING.
-     b. Calls graph.ainvoke() with the initial state and thread config.
+     b. Streams graph updates with the initial state and thread config.
      c. Sets job status to DONE on success, FAILED on exception.
   7. Return the Job (caller extracts job_id for the 202 response).
 
 Future extension points (documented, not built):
-  - Task 1.8: event bus notification inside the background task.
   - Task 2.5: agent_config parsing + ToolRegistry.recompute() after step 5.
   - Task 3.4: resume_job() function for approval decisions.
   - Task 3.5: replace in-memory dicts with Postgres-backed JobRepository.
@@ -26,6 +25,8 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -35,15 +36,32 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph.state import CompiledStateGraph
 
 from felops.domain.agent import DEFAULT_AUDIENCE, DEFAULT_SUB_AGENT_ID
+from felops.domain.events import EventType
 from felops.domain.job import Job, JobSender, JobStatus, JobType
-from felops.domain.state import AgentConfig
+from felops.domain.state import AgentConfig, TraceEvent
 from felops.domain.workspace import WorkspaceContext, make_thread_id, workspace_ctx_var
+from felops.services.event_bus import EventBus
 
 logger = logging.getLogger(__name__)
 
 # Sanitized values stored in Job.error. Never store str(exc): it can leak secrets.
 ERROR_INTERNAL = "internal_error"
 ERROR_CANCELLED = "cancelled"
+_TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (TimeoutError, ConnectionError)
+
+
+def _iter_text_deltas(text: str) -> Iterator[str]:
+    if not text:
+        return
+    for match in re.finditer(r"\S+\s*|\s+", text):
+        yield match.group(0)
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    flag = getattr(exc, "retryable", None)
+    if isinstance(flag, bool):
+        return flag
+    return isinstance(exc, _TRANSIENT_ERRORS)
 
 
 @dataclass(frozen=True)
@@ -93,12 +111,21 @@ class MessageService:
         _tasks:              Strong refs to running background tasks.
     """
 
-    def __init__(self, graph: CompiledStateGraph) -> None:
+    def __init__(
+        self,
+        graph: CompiledStateGraph,
+        event_bus: EventBus | None = None,
+    ) -> None:
         self._graph = graph
+        self._event_bus = event_bus if event_bus is not None else EventBus()
         self._idempotency_ledger: dict[tuple[str, str], Job] = {}
         self._active_jobs: dict[tuple[str, str], Job] = {}
         self._jobs: dict[tuple[str, str], Job] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def event_bus(self) -> EventBus:
+        return self._event_bus
 
     def get_job(self, workspace_id: str, job_id: str) -> Job | None:
         """Look up a job by workspace and id. Used by GET /jobs/{id} (task 3.5)."""
@@ -185,6 +212,27 @@ class MessageService:
         if self._active_jobs.get(conv_key) is job:
             del self._active_jobs[conv_key]
 
+    def _publish(
+        self,
+        job: Job,
+        event_type: EventType,
+        data: dict[str, Any],
+        sub_agent_id: str = DEFAULT_SUB_AGENT_ID,
+    ) -> None:
+        """Publish one event for this job without allowing bus errors to fail it."""
+        try:
+            self._event_bus.publish(
+                event_type=event_type,
+                workspace_id=job.workspace_id,
+                agent_id=job.agent_id,
+                conversation_id=job.conversation_id,
+                job_id=job.job_id,
+                sub_agent_id=sub_agent_id,
+                data=data,
+            )
+        except Exception:
+            logger.exception("Failed to publish %s for job %s.", event_type.value, job.job_id)
+
     async def _run_graph(
         self,
         job: Job,
@@ -194,18 +242,50 @@ class MessageService:
         """Background task that runs the LangGraph graph for one job.
 
         Future extension points:
-          - Task 1.8: emit events to the in-process EventBus here.
           - Task 3.4: when the run pauses for approval, set WAITING_APPROVAL and
             return WITHOUT calling _finish (the slot must stay occupied).
           - Task 3.10: call webhook sender for job.completed here.
         """
         job.status = JobStatus.RUNNING
+        channel = str(turn_input.get("channel", ""))
+        raw_sub_agent_id = turn_input.get("sub_agent_id")
+        sub_agent_id = (
+            raw_sub_agent_id.strip()
+            if isinstance(raw_sub_agent_id, str) and raw_sub_agent_id.strip()
+            else DEFAULT_SUB_AGENT_ID
+        )
         try:
-            await self._graph.ainvoke(turn_input, config=thread_config)
+            streamed = False
+            final_published = False
+            async for mode, payload in self._graph.astream(
+                turn_input,
+                config=thread_config,
+                stream_mode=["updates", "custom"],
+            ):
+                if mode == "updates":
+                    final_published = (
+                        self._emit_node_updates(
+                            job,
+                            channel,
+                            payload,
+                            sub_agent_id,
+                            streamed=streamed,
+                        )
+                        or final_published
+                    )
+                elif mode == "custom" and channel != "whatsapp":
+                    if isinstance(payload, dict) and isinstance(payload.get("text"), str):
+                        self._publish(
+                            job,
+                            EventType.MESSAGE_DELTA,
+                            {"text": payload["text"]},
+                            sub_agent_id,
+                        )
+                        streamed = True
         except asyncio.CancelledError:
             self._finish(job, JobStatus.FAILED, ERROR_CANCELLED)
             raise
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "Job %s failed (workspace=%s, conversation=%s).",
                 job.job_id,
@@ -213,6 +293,88 @@ class MessageService:
                 job.conversation_id,
             )
             self._finish(job, JobStatus.FAILED, ERROR_INTERNAL)
+            self._publish(
+                job,
+                EventType.ERROR,
+                {
+                    "code": ERROR_INTERNAL,
+                    "retryable": _is_retryable(exc),
+                    "message": "Internal error",
+                },
+                sub_agent_id,
+            )
         else:
-            self._finish(job, JobStatus.DONE)
+            if job.status is JobStatus.RUNNING:
+                self._finish(job, JobStatus.DONE)
+            if job.status is JobStatus.DONE and final_published:
+                self._publish(
+                    job,
+                    EventType.JOB_COMPLETED,
+                    {"status": job.status.value},
+                    sub_agent_id,
+                )
             logger.info("Job %s completed successfully.", job.job_id)
+
+    def _emit_node_updates(
+        self,
+        job: Job,
+        channel: str,
+        update: dict[str, Any],
+        sub_agent_id: str,
+        *,
+        streamed: bool = False,
+    ) -> bool:
+        final_published = False
+        for node_output in update.values():
+            if not isinstance(node_output, dict):
+                continue
+            for trace_event in node_output.get("execution_trace") or ():
+                if not isinstance(trace_event, TraceEvent):
+                    logger.warning("Malformed execution trace entry; skipping.")
+                    continue
+                final_published = (
+                    self._emit_trace_event(
+                        job,
+                        channel,
+                        trace_event,
+                        sub_agent_id,
+                        streamed=streamed,
+                    )
+                    or final_published
+                )
+        return final_published
+
+    def _emit_trace_event(
+        self,
+        job: Job,
+        channel: str,
+        trace_event: TraceEvent,
+        sub_agent_id: str,
+        *,
+        streamed: bool = False,
+    ) -> bool:
+        try:
+            event_type = EventType(trace_event.event_type)
+        except ValueError:
+            logger.warning("Unknown trace event type %r; skipping.", trace_event.event_type)
+            return False
+
+        data = dict(trace_event.data)
+        if event_type is EventType.MESSAGE_FINAL:
+            self._finish(job, JobStatus.DONE)
+
+        if event_type is EventType.MESSAGE_FINAL and channel != "whatsapp" and not streamed:
+            text = data.get("text")
+            if isinstance(text, str):
+                # NOTE: post-completion chunking, NOT token streaming (Task 1.8 Phase D
+                # replaces this).
+                for chunk in _iter_text_deltas(text):
+                    self._publish(
+                        job,
+                        EventType.MESSAGE_DELTA,
+                        {"text": chunk},
+                        sub_agent_id,
+                    )
+
+        self._publish(job, event_type, data, sub_agent_id)
+        return event_type is EventType.MESSAGE_FINAL
