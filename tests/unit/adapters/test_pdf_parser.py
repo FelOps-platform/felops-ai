@@ -6,9 +6,13 @@ import asyncio
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+import pdfplumber
 import pytest
+from PIL import Image
 
+from felops.adapters.ingestion._pdf_layout import extract_tables_and_bboxes
 from felops.adapters.ingestion.image_store import LocalFileImageStore
 from felops.adapters.ingestion.pdf_parser import LightweightPdfParser, PdfParserConfig
 from felops.domain.ingestion import (
@@ -84,8 +88,13 @@ def _build_pdf(
         c_id = add_obj(
             f"<< /Length {len(content)} >>\nstream\n".encode("ascii") + content + b"\nendstream"
         )
+        cropbox_str = ""
+        if spec.get("cropbox") is not None:
+            cx0, cy0, cx1, cy1 = spec["cropbox"]  # type: ignore[misc]
+            cropbox_str = f"/CropBox [{cx0} {cy0} {cx1} {cy1}] "
         p_id = add_obj(
             f"<< /Type /Page /Parent {pages_placeholder} 0 R /MediaBox [0 0 612 792] "
+            f"{cropbox_str}"
             f"/Resources << {' '.join(res_parts)} >> /Contents {c_id} 0 R >>".encode("ascii")
         )
         page_ids.append(p_id)
@@ -526,3 +535,114 @@ async def test_concurrent_pdf_parses_with_pdfium_succeed(tmp_path: Path) -> None
         parser.parse(scanned_pdf, source=_source("src_c4")),
     )
     assert all(res.text.strip() for res in results)
+
+
+@pytest.mark.asyncio
+async def test_cropbox_aligned_image_cropping(tmp_path: Path) -> None:
+    red_rgb = bytes([255, 0, 0] * (120 * 80))
+    content = (
+        b"0 0 1 rg 0 0 612 792 re f\n"
+        b"0 0 0 rg BT /F1 11 Tf 1 0 0 1 100 660 Tm "
+        b"(Digital text placed clearly inside the page CropBox region.) Tj ET\n"
+        b"q 120 0 0 80 80 500 cm /Im1 Do Q\n"
+    )
+    raw = _build_pdf(
+        [
+            {
+                "content": content,
+                "image": (120, 80, red_rgb),
+                "cropbox": (72, 100, 540, 720),
+            }
+        ]
+    )
+    store = LocalFileImageStore(tmp_path)
+    parser = LightweightPdfParser(vision_client=_FakeVision(), image_store=store)
+    parsed = await parser.parse(raw, source=_source("src_cropbox"))
+    assert len(parsed.images) == 1
+    saved_path = tmp_path / "ws-1" / "src_cropbox" / "p1_img1.png"
+    with Image.open(saved_path) as img:
+        w, h = img.size
+        for px, py in ((w // 2, h // 2), (2, 2), (w - 3, h - 3)):
+            r, g, b = img.getpixel((px, py))[:3]
+            assert r > 200 and g < 50 and b < 50
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [
+        zlib.error("corrupt flate stream"),
+        IndexError("bad xref"),
+        Image.DecompressionBombError("image exceeds pixel limit"),
+    ],
+)
+async def test_malformed_pdf_internal_errors_map_to_non_retryable_parse_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    exc: Exception,
+) -> None:
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise exc
+
+    monkeypatch.setattr(pdfplumber, "open", boom)
+    raw = _build_pdf([{"content": b"BT /F1 11 Tf 1 0 0 1 72 700 Tm (Sample text.) Tj ET\n"}])
+    with pytest.raises(IngestionError) as err:
+        await LightweightPdfParser().parse(raw, source=_source())
+    assert err.value.code is IngestionErrorCode.PARSE_FAILED
+    assert err.value.retryable is False
+
+
+@pytest.mark.asyncio
+async def test_vector_heavy_page_skips_find_tables_and_extracts_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _VectorHeavyPage:
+        lines = [object()] * 2001
+        rects: list[object] = []
+        edges: list[object] = []
+
+        def find_tables(self) -> list[object]:
+            raise AssertionError("find_tables should not be called on vector-heavy page")
+
+    assert extract_tables_and_bboxes(_VectorHeavyPage()) == ([], [])
+
+    draw_lines = b"0.5 w\n" + (b"72 500 m 200 500 l S\n" * 2005)
+    content = draw_lines + (
+        b"BT /F1 11 Tf 1 0 0 1 72 700 Tm "
+        b"(Digital text extracted safely alongside thousands of vector lines.) Tj ET\n"
+    )
+    raw = _build_pdf([{"content": content}])
+    called = False
+    orig_find = pdfplumber.page.Page.find_tables
+
+    def spy_find(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal called
+        called = True
+        return orig_find(self, *args, **kwargs)
+
+    monkeypatch.setattr(pdfplumber.page.Page, "find_tables", spy_find)
+    parsed = await LightweightPdfParser().parse(raw, source=_source("src_vectors"))
+    assert called is False
+    assert "Digital text extracted safely alongside thousands of vector lines." in parsed.text
+
+
+def test_pdf_parser_config_validates_all_fields() -> None:
+    with pytest.raises(ValueError):
+        PdfParserConfig(arabic_char_ratio=0.0)
+    with pytest.raises(ValueError):
+        PdfParserConfig(arabic_char_ratio=1.5)
+    with pytest.raises(ValueError):
+        PdfParserConfig(arabic_char_ratio=float("nan"))
+    with pytest.raises(ValueError):
+        PdfParserConfig(arabic_min_chars=0)
+    with pytest.raises(ValueError):
+        PdfParserConfig(garbled_char_ratio=0.0)
+    with pytest.raises(ValueError):
+        PdfParserConfig(scan_image_area_ratio=1.2)
+    with pytest.raises(ValueError):
+        PdfParserConfig(min_image_px=0)
+    with pytest.raises(ValueError):
+        PdfParserConfig(min_image_area_ratio=-0.1)
+    with pytest.raises(ValueError):
+        PdfParserConfig(min_digital_chars=-1)
+    with pytest.raises(ValueError):
+        PdfParserConfig(min_digital_chars=80, scan_max_chars=40)

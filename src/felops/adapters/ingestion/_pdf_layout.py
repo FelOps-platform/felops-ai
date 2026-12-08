@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import statistics
 from collections import Counter
@@ -11,11 +12,14 @@ from typing import Any
 
 from felops.domain.ingestion import PageRoute
 
+logger = logging.getLogger(__name__)
+
 _CID_RE = re.compile(r"\(cid:\d+\)")
 _BULLET_RE = re.compile(r"^[•▪◦●‣⁃\-*]\s*(.+)$")
 _NUMBERED_RE = re.compile(r"^\d+[.)]\s+.+$")
 _SENTENCE_END_RE = re.compile(r"[.?!:;,]$")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+_MAX_TABLE_FIND_EDGES = 2000
 
 BBox = tuple[float, float, float, float]
 
@@ -152,6 +156,21 @@ def format_gfm_table(rows: Sequence[Sequence[str | None]]) -> str | None:
 
 def extract_tables_and_bboxes(page: Any) -> tuple[list[PageElement], list[BBox]]:
     """Extract bordered tables as GFM Markdown and return their bounding boxes."""
+    raw_vectors = len(getattr(page, "lines", None) or ()) + len(getattr(page, "rects", None) or ())
+    if raw_vectors > _MAX_TABLE_FIND_EDGES:
+        logger.warning(
+            "skipping table detection on vector-heavy page",
+            extra={"vector_count": raw_vectors},
+        )
+        return [], []
+    edge_count = len(getattr(page, "edges", None) or ())
+    if edge_count > _MAX_TABLE_FIND_EDGES:
+        logger.warning(
+            "skipping table detection on edge-heavy page",
+            extra={"edge_count": edge_count},
+        )
+        return [], []
+
     elements: list[PageElement] = []
     bboxes: list[BBox] = []
     for table in page.find_tables() or ():

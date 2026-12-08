@@ -7,21 +7,26 @@ import contextlib
 import hashlib
 import io
 import logging
+import math
+import struct
 import threading
+import zlib
 from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
 import pdfplumber
 import pypdfium2
+from pdfminer.pdfdocument import PDFEncryptionError
 from pdfminer.pdfexceptions import PDFException
 from pdfplumber.utils.exceptions import MalformedPDFException, PdfminerException
-from pypdfium2._helpers.misc import PdfiumError
+from PIL import Image
+from pypdfium2 import PdfiumError
 
+from felops.adapters.ingestion._pdf_config import PdfParserConfig
 from felops.adapters.ingestion._pdf_layout import (
     BBox,
     PageElement,
-    PdfClassifierThresholds,
     classify_page,
     compute_body_font_size,
     extract_tables_and_bboxes,
@@ -38,50 +43,17 @@ from felops.domain.ingestion import (
 )
 from felops.ports.ingestion import ImageStore, VisionClient
 
+__all__ = ["LightweightPdfParser", "PdfParserConfig"]
+
 logger = logging.getLogger(__name__)
 
 _PDF_MAGIC = b"%PDF-"
 _MAX_OCR_RENDER_PX = 2048
+_MAX_RENDER_PIXELS = 25_000_000
+_MAX_BUFFERED_PNG_BYTES = 64 * 1024 * 1024
 _OMITTED_IMAGE_NOTE = "[Image omitted: vision model not configured]"
 # PDFium (libpdfium.so + pypdfium2's global ObjectTracker) is not thread-safe.
 _PDFIUM_LOCK = threading.Lock()
-
-
-@dataclass(frozen=True, slots=True)
-class PdfParserConfig:
-    """Configuration bounds and thresholds for ``LightweightPdfParser``."""
-
-    max_pages: int = 50
-    max_extracted_chars: int = 2_000_000
-    render_dpi: int = 150
-    min_digital_chars: int = 40
-    arabic_char_ratio: float = 0.10
-    arabic_min_chars: int = 15
-    garbled_char_ratio: float = 0.15
-    scan_image_area_ratio: float = 0.85
-    scan_max_chars: int = 80
-    min_image_px: int = 64
-    min_image_area_ratio: float = 0.01
-    max_images_per_page: int = 5
-    max_images_per_doc: int = 20
-
-    def __post_init__(self) -> None:
-        if self.max_pages <= 0 or self.max_extracted_chars <= 0:
-            raise ValueError("max_pages and max_extracted_chars must be positive")
-        if self.render_dpi < 72 or self.render_dpi > 300:
-            raise ValueError("render_dpi must be between 72 and 300")
-        if self.max_images_per_page < 0 or self.max_images_per_doc < 0:
-            raise ValueError("image caps must be non-negative")
-
-    def to_classifier_thresholds(self) -> PdfClassifierThresholds:
-        return PdfClassifierThresholds(
-            min_digital_chars=self.min_digital_chars,
-            arabic_char_ratio=self.arabic_char_ratio,
-            arabic_min_chars=self.arabic_min_chars,
-            garbled_char_ratio=self.garbled_char_ratio,
-            scan_image_area_ratio=self.scan_image_area_ratio,
-            scan_max_chars=self.scan_max_chars,
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,21 +99,86 @@ def _bbox_iou(a: BBox, b: BBox) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def _effective_render_box(page: Any) -> BBox:
+    mb_raw = getattr(page, "mediabox", None) or page.bbox
+    cb_raw = getattr(page, "cropbox", None) or mb_raw
+    mb = (float(mb_raw[0]), float(mb_raw[1]), float(mb_raw[2]), float(mb_raw[3]))
+    cb = (float(cb_raw[0]), float(cb_raw[1]), float(cb_raw[2]), float(cb_raw[3]))
+    if not all(math.isfinite(v) for v in (*mb, *cb)):
+        raise IngestionError(
+            IngestionErrorCode.PARSE_FAILED,
+            "PDF page has invalid dimensions",
+            retryable=False,
+        )
+    x0 = max(mb[0], cb[0])
+    top = max(mb[1], cb[1])
+    x1 = min(mb[2], cb[2])
+    bottom = min(mb[3], cb[3])
+    if x1 <= x0 or bottom <= top:
+        x0, top, x1, bottom = mb
+    if x1 <= x0 or bottom <= top:
+        raise IngestionError(
+            IngestionErrorCode.PARSE_FAILED,
+            "PDF page has invalid dimensions",
+            retryable=False,
+        )
+    return (x0, top, x1, bottom)
+
+
 def _render_page_pil(pdfium_doc: pypdfium2.PdfDocument, page_index: int, dpi: int) -> Any:
     pdf_page = pdfium_doc[page_index]
     try:
         width, height = pdf_page.get_size()
+        if not (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0):
+            raise IngestionError(
+                IngestionErrorCode.PARSE_FAILED,
+                "PDF page has invalid dimensions",
+                retryable=False,
+            )
         scale = dpi / 72.0
         max_dim = max(width, height, 1.0)
         if max_dim * scale > _MAX_OCR_RENDER_PX:
             scale = _MAX_OCR_RENDER_PX / max_dim
+        est_pixels = max(1, math.ceil(width * scale)) * max(1, math.ceil(height * scale))
+        if est_pixels > _MAX_RENDER_PIXELS:
+            raise IngestionError(
+                IngestionErrorCode.PARSE_FAILED,
+                "Rendered PDF page exceeds pixel limit",
+                retryable=False,
+            )
         bitmap = pdf_page.render(scale=scale)
         try:
-            return bitmap.to_pil().convert("RGB")
+            raw_pil = bitmap.to_pil()
+            try:
+                if raw_pil.width < 1 or raw_pil.height < 1:
+                    raise IngestionError(
+                        IngestionErrorCode.PARSE_FAILED,
+                        "Rendered PDF page is empty",
+                        retryable=False,
+                    )
+                if raw_pil.width * raw_pil.height > _MAX_RENDER_PIXELS:
+                    raise IngestionError(
+                        IngestionErrorCode.PARSE_FAILED,
+                        "Rendered PDF page exceeds pixel limit",
+                        retryable=False,
+                    )
+                return raw_pil.convert("RGB")
+            finally:
+                raw_pil.close()
         finally:
             bitmap.close()
     finally:
         pdf_page.close()
+
+
+def _render_single_page_pil(raw: bytes, page_index: int, dpi: int) -> Any:
+    with _PDFIUM_LOCK:
+        pdfium_doc = pypdfium2.PdfDocument(raw)
+        try:
+            return _render_page_pil(pdfium_doc, page_index, dpi)
+        finally:
+            with contextlib.suppress(Exception):
+                pdfium_doc.close()
 
 
 def _pil_to_png_bytes(pil_img: Any) -> bytes:
@@ -151,7 +188,17 @@ def _pil_to_png_bytes(pil_img: Any) -> bytes:
 
 
 def _is_password_error(exc: Exception) -> bool:
-    return "password" in str(exc).lower() or "encrypted" in str(exc).lower()
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, PDFEncryptionError):
+            return True
+        msg = str(cur).lower()
+        if "password" in msg or "encrypted" in msg:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 _T = TypeVar("_T")
@@ -228,29 +275,31 @@ class LightweightPdfParser:
     def _crop_digital_images(
         self,
         *,
-        pdfium_doc: pypdfium2.PdfDocument,
-        page: Any,
+        rendered: Any,
+        render_box: BBox,
         page_index: int,
         image_bboxes: list[BBox],
         context_hint: str | None,
     ) -> list[_PendingImage]:
         if not image_bboxes:
             return []
-        rendered = _render_page_pil(pdfium_doc, page_index, self._config.render_dpi)
         pil_w, pil_h = rendered.size
-        bx0, btop, bx1, bbottom = (float(v) for v in page.bbox)
+        bx0, btop, bx1, bbottom = render_box
         bw = max(bx1 - bx0, 1.0)
         bh = max(bbottom - btop, 1.0)
         pending: list[_PendingImage] = []
         for img_idx, (ix0, itop, ix1, ibottom) in enumerate(image_bboxes, start=1):
-            left = int(max(0, min(pil_w, ((ix0 - bx0) / bw) * pil_w)))
-            upper = int(max(0, min(pil_h, ((itop - btop) / bh) * pil_h)))
-            right = int(max(0, min(pil_w, ((ix1 - bx0) / bw) * pil_w)))
-            lower = int(max(0, min(pil_h, ((ibottom - btop) / bh) * pil_h)))
+            left = max(0, min(pil_w, math.floor(((ix0 - bx0) / bw) * pil_w)))
+            upper = max(0, min(pil_h, math.floor(((itop - btop) / bh) * pil_h)))
+            right = max(0, min(pil_w, math.ceil(((ix1 - bx0) / bw) * pil_w)))
+            lower = max(0, min(pil_h, math.ceil(((ibottom - btop) / bh) * pil_h)))
             if right <= left or lower <= upper:
                 continue
             cropped = rendered.crop((left, upper, right, lower))
-            png_bytes = _pil_to_png_bytes(cropped)
+            try:
+                png_bytes = _pil_to_png_bytes(cropped)
+            finally:
+                cropped.close()
             image_id = f"p{page_index + 1}_img{img_idx}"
             sha256 = hashlib.sha256(png_bytes).hexdigest()
             pending.append(
@@ -274,8 +323,10 @@ class LightweightPdfParser:
                 retryable=False,
             )
 
-        pdfium_doc: pypdfium2.PdfDocument | None = None
         try:
+            page_extractions: list[
+                tuple[int, PageRoute, list[PageElement], list[BBox], BBox, str | None]
+            ] = []
             with pdfplumber.open(io.BytesIO(raw)) as pdf:
                 page_count = len(pdf.pages)
                 if page_count == 0:
@@ -290,6 +341,18 @@ class LightweightPdfParser:
                         f"PDF exceeds maximum page limit of {self._config.max_pages}",
                         retryable=False,
                     )
+                render_boxes: list[BBox] = []
+                for page in pdf.pages:
+                    pw = float(page.width)
+                    ph = float(page.height)
+                    if not (math.isfinite(pw) and math.isfinite(ph) and pw > 0 and ph > 0):
+                        raise IngestionError(
+                            IngestionErrorCode.PARSE_FAILED,
+                            "PDF page has invalid dimensions",
+                            retryable=False,
+                        )
+                    render_boxes.append(_effective_render_box(page))
+
                 thresholds = self._config.to_classifier_thresholds()
                 routes = tuple(classify_page(page, thresholds) for page in pdf.pages)
                 if not allow_ocr and any(
@@ -303,17 +366,17 @@ class LightweightPdfParser:
 
                 body_size = compute_body_font_size(pdf.pages, routes)
                 remaining_doc_images = self._config.max_images_per_doc
-                page_extractions: list[
-                    tuple[int, PageRoute, Any, list[PageElement], list[BBox], str | None]
-                ] = []
-                needs_pdfium = False
-                for page_index, (page, route) in enumerate(zip(pdf.pages, routes, strict=True)):
+                cumulative_digital_chars = 0
+                for page_index, (page, route, render_box) in enumerate(
+                    zip(pdf.pages, routes, render_boxes, strict=True)
+                ):
                     if route is PageRoute.EMPTY:
-                        page_extractions.append((page_index, route, page, [], [], None))
+                        page.flush_cache()
+                        page_extractions.append((page_index, route, [], [], render_box, None))
                         continue
                     if route in (PageRoute.OCR_SCANNED, PageRoute.OCR_ARABIC):
-                        needs_pdfium = True
-                        page_extractions.append((page_index, route, page, [], [], None))
+                        page.flush_cache()
+                        page_extractions.append((page_index, route, [], [], render_box, None))
                         continue
 
                     table_elements, table_bboxes = extract_tables_and_bboxes(page)
@@ -322,89 +385,116 @@ class LightweightPdfParser:
                         body_size=body_size,
                         exclude_bboxes=table_bboxes,
                     )
+                    elements = table_elements + text_elements
+                    page_text = sanitize_markdown("\n\n".join(el.markdown for el in elements))
+                    cumulative_digital_chars += len(page_text)
+                    if cumulative_digital_chars > self._config.max_extracted_chars:
+                        raise IngestionError(
+                            IngestionErrorCode.VALIDATION_ERROR,
+                            f"Extracted Markdown exceeds maximum length of "
+                            f"{self._config.max_extracted_chars} characters",
+                            retryable=False,
+                        )
                     hint = text_elements[0].markdown[:200] if text_elements else None
                     kept_bboxes = self._select_kept_images(
                         page, remaining_doc_budget=remaining_doc_images
                     )
-                    if kept_bboxes:
-                        needs_pdfium = True
                     remaining_doc_images -= len(kept_bboxes)
+                    page.flush_cache()
                     page_extractions.append(
                         (
                             page_index,
                             route,
-                            page,
-                            table_elements + text_elements,
+                            elements,
                             kept_bboxes,
+                            render_box,
                             hint,
                         )
                     )
 
-                plans: list[_ExtractedPagePlan] = []
-                if needs_pdfium:
-                    with _PDFIUM_LOCK:
-                        pdfium_doc = pypdfium2.PdfDocument(raw)
-                        try:
-                            for (
-                                page_index,
-                                route,
-                                page,
-                                elements,
-                                kept_bboxes,
-                                hint,
-                            ) in page_extractions:
-                                if route is PageRoute.EMPTY:
-                                    plans.append(
-                                        _ExtractedPagePlan(page_number=page_index + 1, route=route)
-                                    )
-                                elif route in (PageRoute.OCR_SCANNED, PageRoute.OCR_ARABIC):
-                                    rendered = _render_page_pil(
-                                        pdfium_doc, page_index, self._config.render_dpi
-                                    )
-                                    plans.append(
-                                        _ExtractedPagePlan(
-                                            page_number=page_index + 1,
-                                            route=route,
-                                            ocr_png_bytes=_pil_to_png_bytes(rendered),
-                                        )
-                                    )
-                                else:
-                                    pending_images = self._crop_digital_images(
-                                        pdfium_doc=pdfium_doc,
-                                        page=page,
-                                        page_index=page_index,
-                                        image_bboxes=kept_bboxes,
-                                        context_hint=hint,
-                                    )
-                                    plans.append(
-                                        _ExtractedPagePlan(
-                                            page_number=page_index + 1,
-                                            route=route,
-                                            elements=tuple(elements),
-                                            pending_images=tuple(pending_images),
-                                        )
-                                    )
-                        finally:
-                            with contextlib.suppress(Exception):
-                                pdfium_doc.close()
-                            pdfium_doc = None
-                else:
-                    for page_index, route, _page, elements, _kept, _hint in page_extractions:
-                        plans.append(
-                            _ExtractedPagePlan(
-                                page_number=page_index + 1,
-                                route=route,
-                                elements=tuple(elements),
-                            )
+            plans: list[_ExtractedPagePlan] = []
+            buffered_png_bytes = 0
+            for (
+                page_index,
+                route,
+                elements,
+                kept_bboxes,
+                render_box,
+                hint,
+            ) in page_extractions:
+                if route is PageRoute.EMPTY:
+                    plans.append(_ExtractedPagePlan(page_number=page_index + 1, route=route))
+                elif route in (PageRoute.OCR_SCANNED, PageRoute.OCR_ARABIC):
+                    rendered = _render_single_page_pil(raw, page_index, self._config.render_dpi)
+                    try:
+                        ocr_png = _pil_to_png_bytes(rendered)
+                    finally:
+                        rendered.close()
+                    buffered_png_bytes += len(ocr_png)
+                    if buffered_png_bytes > _MAX_BUFFERED_PNG_BYTES:
+                        raise IngestionError(
+                            IngestionErrorCode.VALIDATION_ERROR,
+                            "Rendered PDF images exceed maximum buffer limit",
+                            retryable=False,
                         )
-                return _CpuExtractionResult(
-                    page_count=page_count,
-                    page_routes=routes,
-                    pages=tuple(plans),
-                )
+                    plans.append(
+                        _ExtractedPagePlan(
+                            page_number=page_index + 1,
+                            route=route,
+                            ocr_png_bytes=ocr_png,
+                        )
+                    )
+                else:
+                    pending_images: list[_PendingImage] = []
+                    if kept_bboxes:
+                        rendered = _render_single_page_pil(raw, page_index, self._config.render_dpi)
+                        try:
+                            pending_images = self._crop_digital_images(
+                                rendered=rendered,
+                                render_box=render_box,
+                                page_index=page_index,
+                                image_bboxes=kept_bboxes,
+                                context_hint=hint,
+                            )
+                        finally:
+                            rendered.close()
+                        buffered_png_bytes += sum(len(img.png_bytes) for img in pending_images)
+                        if buffered_png_bytes > _MAX_BUFFERED_PNG_BYTES:
+                            raise IngestionError(
+                                IngestionErrorCode.VALIDATION_ERROR,
+                                "Rendered PDF images exceed maximum buffer limit",
+                                retryable=False,
+                            )
+                    plans.append(
+                        _ExtractedPagePlan(
+                            page_number=page_index + 1,
+                            route=route,
+                            elements=tuple(elements),
+                            pending_images=tuple(pending_images),
+                        )
+                    )
+            return _CpuExtractionResult(
+                page_count=page_count,
+                page_routes=routes,
+                pages=tuple(plans),
+            )
         except IngestionError:
             raise
-        except (PdfminerException, MalformedPDFException, PDFException, PdfiumError) as exc:
+        except (
+            PdfminerException,
+            MalformedPDFException,
+            PDFException,
+            PdfiumError,
+            Image.DecompressionBombError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            struct.error,
+            zlib.error,
+            OSError,
+            RecursionError,
+        ) as exc:
             message = (
                 "Encrypted or password-protected PDFs are not supported"
                 if _is_password_error(exc)
