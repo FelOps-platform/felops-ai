@@ -41,7 +41,7 @@ felops-ai/
 │   ├── project-context.md          # verified technical state on dev
 │   └── tree.txt                    # repository structure map (this file)
 │
-├── tests/                          # unit (adapters, api, app, domain, mocks, orchestrator, ports, services), integration, fakes
+├── tests/                          # unit (adapters, api, app, domain, mocks, orchestrator, ports/test_ingestion_ports.py, services), integration, fakes
 │
 └── src/felops/
     ├── domain/                     # shared language, pure logic (§4.1 inv.7). No I/O. Anyone may import.
@@ -74,7 +74,7 @@ felops-ai/
     ├── adapters/                   # vendor SDKs live here only. Swap = new subfolder + config line.
     │   ├── connector/              # P1·1.10, #148 — backend.py (BackendConnector REST /internal/.../tools/call)
     │   ├── embedding/              # P1·1.2 — tei.py (async TEI BGE-M3 client)
-    │   ├── ingestion/              # P1·1.3, #152 — fetcher.py (HttpSourceFetcher), pdf_parser.py, _pdf_layout.py, vision.py, image_store.py, chunker.py
+    │   ├── ingestion/              # P1·1.3, #152 — fetcher.py (HttpSourceFetcher), _pdf_config.py, pdf_parser.py, _pdf_layout.py, vision.py, image_store.py, chunker.py
     │   ├── llm/                    # P0·0.7 — litellm.py, _common.py · vllm P8
     │   ├── prompts/                # P0·0.7, #147 — file_store.py (ADR-0006)
     │   └── vector/                 # P1·1.1 — qdrant.py (QdrantVectorStore)

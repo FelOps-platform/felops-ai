@@ -35,7 +35,7 @@ from felops.ports.llm import ProviderCaps
 if TYPE_CHECKING:
     from felops.adapters.connector import BackendConnectorConfig
     from felops.adapters.embedding import TeiConfig
-    from felops.adapters.ingestion import PdfParserConfig
+    from felops.adapters.ingestion._pdf_config import PdfParserConfig
     from felops.adapters.vector import QdrantConfig
 
 
@@ -180,7 +180,7 @@ class IngestionPdfSettings(BaseModel):
 
     def to_pdf_parser_config(self) -> PdfParserConfig:
         """Build ``PdfParserConfig`` from merged YAML + env settings."""
-        from felops.adapters.ingestion import PdfParserConfig
+        from felops.adapters.ingestion._pdf_config import PdfParserConfig
 
         return PdfParserConfig(
             max_pages=self.max_pages,

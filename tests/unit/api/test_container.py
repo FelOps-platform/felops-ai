@@ -323,6 +323,8 @@ def test_init_container_wires_ingestion_with_configured_fetch_settings(
     assert isinstance(pdf_parser, LightweightPdfParser)
     assert pdf_parser._vision_client is None
     assert isinstance(pdf_parser._image_store, LocalFileImageStore)
+    assert container.ingestion._image_store is pdf_parser._image_store
+    assert container.ingestion.max_binary_bytes == 20_971_520
 
 
 def test_init_container_wires_pdf_parser_with_vision_when_configured(
@@ -349,6 +351,7 @@ def test_init_container_wires_pdf_parser_with_vision_when_configured(
     container = init_container(settings=settings)
     assert container.ingestion is not None
     assert container.ingestion.source_fetcher.max_pdf_bytes == 12_345_678
+    assert container.ingestion.max_binary_bytes == 12_345_678
     pdf_parser = container.ingestion.parsers[SourceType.PDF]
     assert isinstance(pdf_parser, LightweightPdfParser)
     assert isinstance(pdf_parser._vision_client, LiteLLMVisionClient)

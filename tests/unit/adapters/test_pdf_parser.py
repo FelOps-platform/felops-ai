@@ -222,7 +222,7 @@ async def test_digital_pdf_preserves_headings_table_bullets_and_inline_image(
     assert parsed.page_count == 1
     assert parsed.page_routes == (PageRoute.DIGITAL,)
     assert len(parsed.images) == 1
-    assert parsed.images[0].storage_key == "local://ws-1/src_pdf_1/p1_img1.png"
+    assert parsed.images[0].storage_key == "local:///ws-1/src_pdf_1/p1_img1.png"
     assert (tmp_path / "ws-1" / "src_pdf_1" / "p1_img1.png").is_file()
     assert "# Shipping Policy" in parsed.text
     assert "## Delivery Rates" in parsed.text

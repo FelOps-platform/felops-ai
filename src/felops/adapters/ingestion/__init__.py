@@ -9,7 +9,8 @@ from felops.adapters.ingestion.fetcher import HttpSourceFetcher, HttpTextFetcher
 from felops.adapters.ingestion.image_store import LocalFileImageStore
 
 if TYPE_CHECKING:
-    from felops.adapters.ingestion.pdf_parser import LightweightPdfParser, PdfParserConfig
+    from felops.adapters.ingestion._pdf_config import PdfParserConfig
+    from felops.adapters.ingestion.pdf_parser import LightweightPdfParser
 
 _LAZY_PDF_EXPORTS = frozenset({"LightweightPdfParser", "PdfParserConfig"})
 
@@ -25,6 +26,10 @@ __all__ = [
 
 def __getattr__(name: str) -> Any:
     """Lazily load heavy PDF dependencies only when PDF parser symbols are requested."""
+    if name == "PdfParserConfig":
+        from felops.adapters.ingestion._pdf_config import PdfParserConfig
+
+        return PdfParserConfig
     if name in _LAZY_PDF_EXPORTS:
         from felops.adapters.ingestion import pdf_parser
 

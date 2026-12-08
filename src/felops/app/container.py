@@ -236,8 +236,10 @@ def init_container(
             text_fetcher=fetcher,
             source_fetcher=fetcher,
             parsers={SourceType.PDF: pdf_parser},
+            image_store=resolved_image_store,
             chunker=FixedSizeChunker(),
             max_bytes=fetch_settings.max_bytes,
+            max_binary_bytes=fetch_settings.max_pdf_bytes,
             max_extracted_chars=resolved_settings.ingestion.pdf.max_extracted_chars,
         )
 

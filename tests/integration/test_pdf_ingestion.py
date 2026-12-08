@@ -136,9 +136,10 @@ def _build_test_client(
         max_pdf_bytes=max_pdf_bytes,
     )
     vector_store = FakeVectorStore()
+    image_store = LocalFileImageStore(tmp_path / "images")
     pdf_parser = LightweightPdfParser(
         vision_client=vision_client,
-        image_store=LocalFileImageStore(tmp_path / "images"),
+        image_store=image_store,
     )
     pipeline = IngestionPipeline(
         FakeEmbeddingModel(),
@@ -147,6 +148,8 @@ def _build_test_client(
         text_fetcher=fetcher,
         source_fetcher=fetcher,
         parsers={SourceType.PDF: pdf_parser},
+        image_store=image_store,
+        max_binary_bytes=max_pdf_bytes,
     )
     service = KnowledgeSourceService(store=InMemorySourceStore(), pipeline=pipeline)
     test_app = FastAPI()
