@@ -20,6 +20,10 @@ llm:
 prompts:
   root: prompts
 
+tools:
+  subagents_dir: config/subagents
+  catalog_path: fixtures/catalog/catalog.json
+
 backend:
   timeout: 10.0
   max_running_polls: 5

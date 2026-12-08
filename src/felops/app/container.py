@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -14,6 +15,7 @@ from felops.adapters.ingestion.fetcher import HttpTextFetcher
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
 from felops.app.settings import Settings
+from felops.domain.tools import CatalogSnapshot
 from felops.orchestrator.graph import build_graph
 from felops.ports.connector import Connector
 from felops.ports.embedding import EmbeddingModel
@@ -26,6 +28,9 @@ from felops.services.ingestion.pipeline import IngestionPipeline
 from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
 from felops.services.message_service import MessageService
 from felops.services.retrieval.dense import DenseRetriever
+from felops.services.tool_registry import ToolRegistry, load_subagent_specs
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -40,6 +45,7 @@ class Container:
     connector: Connector | None = None
     ingestion: IngestionPipeline | None = None
     knowledge_sources: KnowledgeSourceService | None = None
+    tool_registry: ToolRegistry | None = None
 
 
 def _resolve_connector(
@@ -54,6 +60,29 @@ def _resolve_connector(
     return BackendConnector(config)
 
 
+def _resolve_tool_registry(
+    settings: Settings,
+    tool_registry: ToolRegistry | None,
+) -> ToolRegistry | None:
+    if tool_registry is not None:
+        return tool_registry
+    subagents_dir = settings.tools.resolve_subagents_dir()
+    if not subagents_dir.is_dir():
+        logger.warning(
+            "Sub-agent manifest directory not found at %s; tool_registry disabled.",
+            subagents_dir,
+        )
+        return None
+    catalog_path = settings.tools.resolve_catalog_path()
+    if catalog_path.is_file():
+        return ToolRegistry.from_files(catalog_path, subagents_dir)
+    logger.warning(
+        "Catalog snapshot not found at %s; booting ToolRegistry with an empty catalog.",
+        catalog_path,
+    )
+    return ToolRegistry(CatalogSnapshot(tools=[]), load_subagent_specs(subagents_dir))
+
+
 def init_container(
     settings: Settings | None = None,
     *,
@@ -65,6 +94,7 @@ def init_container(
     prompt_store: PromptStore | None = None,
     retriever: RetrievalStrategy | None = None,
     event_bus: EventBus | None = None,
+    tool_registry: ToolRegistry | None = None,
 ) -> Container:
     """Build the process-level container once.
 
@@ -104,6 +134,7 @@ def init_container(
         resolved_vector_store = QdrantVectorStore(resolved_settings.vector.to_qdrant_config())
 
     resolved_connector = _resolve_connector(resolved_settings, connector)
+    resolved_tool_registry = _resolve_tool_registry(resolved_settings, tool_registry)
 
     resolved_retriever = retriever
     if (
@@ -148,11 +179,16 @@ def init_container(
         settings=resolved_settings,
         checkpointer=graph.checkpointer,
         graph=graph,
-        message_service=MessageService(graph, event_bus=resolved_event_bus),
+        message_service=MessageService(
+            graph,
+            event_bus=resolved_event_bus,
+            tool_registry=resolved_tool_registry,
+        ),
         event_bus=resolved_event_bus,
         embedding=resolved_embedding,
         vector_store=resolved_vector_store,
         connector=resolved_connector,
         ingestion=ingestion,
         knowledge_sources=knowledge_sources,
+        tool_registry=resolved_tool_registry,
     )

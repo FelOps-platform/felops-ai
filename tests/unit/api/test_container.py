@@ -503,3 +503,30 @@ def test_get_connector_uninitialized_raises():
     req = Request({"type": "http", "app": empty_app})
     with pytest.raises(RuntimeError, match="Connector has not been initialized"):
         get_connector(req)
+
+
+def test_init_container_wires_tool_registry_from_repo_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from felops.services.tool_registry import ToolRegistry
+
+    repo_root = Path(__file__).resolve().parents[3]
+    monkeypatch.chdir(repo_root)
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+    assert isinstance(container.tool_registry, ToolRegistry)
+    assert container.message_service._tool_registry is container.tool_registry
+    assert container.tool_registry.get("lookup_order") is not None
+
+
+def test_init_container_returns_none_tool_registry_when_subagents_dir_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    settings = Settings(
+        _env_file=None,
+        tools={
+            "subagents_dir": str(tmp_path / "missing"),
+            "catalog_path": str(tmp_path / "none.json"),
+        },
+    )
+    container = init_container(settings=settings)
+    assert container.tool_registry is None

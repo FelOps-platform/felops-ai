@@ -41,6 +41,7 @@ from felops.domain.job import Job, JobSender, JobStatus, JobType
 from felops.domain.state import AgentConfig, TraceEvent
 from felops.domain.workspace import WorkspaceContext, make_thread_id, workspace_ctx_var
 from felops.services.event_bus import EventBus
+from felops.services.tool_registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -115,9 +116,11 @@ class MessageService:
         self,
         graph: CompiledStateGraph,
         event_bus: EventBus | None = None,
+        tool_registry: ToolRegistry | None = None,
     ) -> None:
         self._graph = graph
         self._event_bus = event_bus if event_bus is not None else EventBus()
+        self._tool_registry = tool_registry
         self._idempotency_ledger: dict[tuple[str, str], Job] = {}
         self._active_jobs: dict[tuple[str, str], Job] = {}
         self._jobs: dict[tuple[str, str], Job] = {}
@@ -161,6 +164,16 @@ class MessageService:
         )
         # Only this turn's fields: a full AgentState would overwrite checkpointed
         # channels (plan, tool_calls, pending_approvals, ...) on turn 2+.
+        effective_tools = (
+            {
+                sub_agent_id: sorted(tool_ids)
+                for sub_agent_id, tool_ids in self._tool_registry.recompute(
+                    command.agent_config
+                ).items()
+            }
+            if self._tool_registry is not None
+            else {}
+        )
         turn_input = {
             "workspace_id": command.workspace.workspace_id,
             "agent_id": command.agent_id,
@@ -169,6 +182,7 @@ class MessageService:
             "channel": command.channel,
             "conversation_id": command.conversation_id,
             "agent_config": command.agent_config,
+            "effective_tools": effective_tools,
             "messages": [HumanMessage(content=command.content)],
         }
         thread_config: RunnableConfig = {

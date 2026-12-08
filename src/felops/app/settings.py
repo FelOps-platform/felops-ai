@@ -174,6 +174,13 @@ class LLMSettings(BaseModel):
         }
 
 
+def _resolve_relative_path(raw: str) -> Path:
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = resolve_project_root() / path
+    return path.resolve()
+
+
 class PromptSettings(BaseModel):
     """Prompt store configuration."""
 
@@ -181,10 +188,22 @@ class PromptSettings(BaseModel):
 
     def resolve_root(self) -> Path:
         """Resolve the prompt root relative to the project root when needed."""
-        root = Path(self.root).expanduser()
-        if not root.is_absolute():
-            root = resolve_project_root() / root
-        return root.resolve()
+        return _resolve_relative_path(self.root)
+
+
+class ToolSettings(BaseModel):
+    """Tool registry manifest and initial catalog snapshot paths."""
+
+    subagents_dir: str = "config/subagents"
+    catalog_path: str = "fixtures/catalog/catalog.json"
+
+    def resolve_subagents_dir(self) -> Path:
+        """Resolve the sub-agent manifest directory relative to the project root."""
+        return _resolve_relative_path(self.subagents_dir)
+
+    def resolve_catalog_path(self) -> Path:
+        """Resolve the initial catalog snapshot path relative to the project root."""
+        return _resolve_relative_path(self.catalog_path)
 
 
 class AuthSettings(BaseModel):
@@ -241,6 +260,7 @@ class Settings(BaseSettings):
     ingestion: IngestionSettings = Field(default_factory=IngestionSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     prompts: PromptSettings = Field(default_factory=PromptSettings)
+    tools: ToolSettings = Field(default_factory=ToolSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
     backend: BackendSettings = Field(default_factory=BackendSettings)
 
