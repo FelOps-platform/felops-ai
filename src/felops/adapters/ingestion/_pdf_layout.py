@@ -15,7 +15,7 @@ from felops.domain.ingestion import PageRoute
 logger = logging.getLogger(__name__)
 
 _CID_RE = re.compile(r"\(cid:\d+\)")
-_BULLET_RE = re.compile(r"^[•▪◦●‣⁃\-*]\s*(.+)$")
+_BULLET_RE = re.compile(r"^(?:[•▪◦●‣⁃]\s*|[\-*]\s+)(.+)$")
 _NUMBERED_RE = re.compile(r"^\d+[.)]\s+.+$")
 _SENTENCE_END_RE = re.compile(r"[.?!:;,]$")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
@@ -51,10 +51,29 @@ def is_arabic_char(char: str) -> bool:
     return (
         0x0600 <= cp <= 0x06FF
         or 0x0750 <= cp <= 0x077F
-        or 0x08A0 <= cp <= 0x08FF
+        or 0x0870 <= cp <= 0x08FF
         or 0xFB50 <= cp <= 0xFDFF
-        or 0xFE70 <= cp <= 0xFEFF
+        or 0xFE70 <= cp <= 0xFEFC
     )
+
+
+def _page_box(page: Any) -> BBox:
+    mb_raw = getattr(page, "mediabox", None) or getattr(page, "bbox", None)
+    cb_raw = getattr(page, "cropbox", None) or mb_raw
+    if mb_raw is not None and cb_raw is not None:
+        mb = (float(mb_raw[0]), float(mb_raw[1]), float(mb_raw[2]), float(mb_raw[3]))
+        cb = (float(cb_raw[0]), float(cb_raw[1]), float(cb_raw[2]), float(cb_raw[3]))
+        x0 = max(mb[0], cb[0])
+        top = max(mb[1], cb[1])
+        x1 = min(mb[2], cb[2])
+        bottom = min(mb[3], cb[3])
+        if x1 > x0 and bottom > top:
+            return (x0, top, x1, bottom)
+        if mb[2] > mb[0] and mb[3] > mb[1]:
+            return mb
+    pw = float(page.width) if getattr(page, "width", 0) > 0 else 1.0
+    ph = float(page.height) if getattr(page, "height", 0) > 0 else 1.0
+    return (0.0, 0.0, pw, ph)
 
 
 def classify_page(page: Any, thresholds: PdfClassifierThresholds) -> PageRoute:
@@ -62,35 +81,58 @@ def classify_page(page: Any, thresholds: PdfClassifierThresholds) -> PageRoute:
     raw_text = page.extract_text() or ""
     cid_count = len(_CID_RE.findall(raw_text))
     stripped = _CID_RE.sub("", raw_text)
-    clean_chars = [ch for ch in stripped if not ch.isspace()]
+    garbled_in_clean = 0
+    clean_chars: list[str] = []
+    for ch in stripped:
+        if ch.isspace():
+            continue
+        cp = ord(ch)
+        if ch == "\ufffd" or 0xE000 <= cp <= 0xF8FF or cp < 0x20 or 0x7F <= cp <= 0x9F:
+            garbled_in_clean += 1
+        else:
+            clean_chars.append(ch)
 
-    garbled_in_clean = sum(
-        1 for ch in clean_chars if ch == "\ufffd" or 0xE000 <= ord(ch) <= 0xF8FF
-    )
-    total_tokens = len(clean_chars) + cid_count
+    total_tokens = len(clean_chars) + garbled_in_clean + cid_count
     garbled_ratio = (cid_count + garbled_in_clean) / total_tokens if total_tokens > 0 else 0.0
 
     arabic_count = sum(1 for ch in clean_chars if is_arabic_char(ch))
+    arabic_alpha_count = sum(1 for ch in clean_chars if ch.isalpha() and is_arabic_char(ch))
     alpha_count = sum(1 for ch in clean_chars if ch.isalpha())
-    arabic_ratio = arabic_count / alpha_count if alpha_count > 0 else 0.0
+    arabic_ratio = arabic_alpha_count / alpha_count if alpha_count > 0 else 0.0
 
-    page_area = (
-        float(page.width) * float(page.height)
-        if page.width > 0 and page.height > 0
-        else 1.0
-    )
-    images = list(page.images or ())
-    max_image_area_ratio = max(
-        ((float(img["width"]) * float(img["height"])) / page_area for img in images),
-        default=0.0,
-    )
-    has_significant_image = any(
-        float(img["width"]) >= 20.0 and float(img["height"]) >= 20.0 for img in images
-    )
-    has_drawings = (len(page.curves) + len(page.lines) + len(page.rects)) > 5
+    bx0, btop, bx1, bbottom = _page_box(page)
+    page_area = max((bx1 - bx0) * (bbottom - btop), 1.0)
+    images = list(getattr(page, "images", None) or ())
+    ratios: list[float] = []
+    has_significant_image = False
+    for img in images:
+        if all(k in img for k in ("x0", "top", "x1", "bottom")):
+            ix0 = max(bx0, float(img["x0"]))
+            itop = max(btop, float(img["top"]))
+            ix1 = min(bx1, float(img["x1"]))
+            ibottom = min(bbottom, float(img["bottom"]))
+            cw = max(0.0, ix1 - ix0)
+            ch_h = max(0.0, ibottom - itop)
+        else:
+            cw = max(0.0, float(img["width"]))
+            ch_h = max(0.0, float(img["height"]))
+        ratio = (cw * ch_h) / page_area
+        ratios.append(ratio)
+        if (cw >= 64.0 and ch_h >= 64.0) or ratio >= 0.05:
+            has_significant_image = True
+
+    max_image_area_ratio = max(ratios, default=0.0)
+    total_image_area_ratio = min(1.0, sum(ratios))
+    has_drawings = (
+        len(getattr(page, "curves", None) or ())
+        + len(getattr(page, "lines", None) or ())
+        + len(getattr(page, "rects", None) or ())
+    ) > 20
 
     if arabic_count >= thresholds.arabic_min_chars or (
-        alpha_count > 0 and arabic_ratio >= thresholds.arabic_char_ratio
+        arabic_alpha_count >= 3
+        and alpha_count > 0
+        and arabic_ratio >= thresholds.arabic_char_ratio
     ):
         return PageRoute.OCR_ARABIC
     if total_tokens > 0 and garbled_ratio >= thresholds.garbled_char_ratio:
@@ -102,7 +144,7 @@ def classify_page(page: Any, thresholds: PdfClassifierThresholds) -> PageRoute:
             return PageRoute.EMPTY
         return PageRoute.DIGITAL
     if (
-        max_image_area_ratio >= thresholds.scan_image_area_ratio
+        max(max_image_area_ratio, total_image_area_ratio) >= thresholds.scan_image_area_ratio
         and len(clean_chars) < thresholds.scan_max_chars
     ):
         return PageRoute.OCR_SCANNED
@@ -130,7 +172,7 @@ def _clean_cell(value: str | None) -> str:
     if value is None:
         return ""
     collapsed = " ".join(str(value).split())
-    return collapsed.replace("|", r"\|")
+    return re.sub(r"(\\*)\|", lambda m: m.group(1) * 2 + r"\|", collapsed)
 
 
 def format_gfm_table(rows: Sequence[Sequence[str | None]]) -> str | None:
@@ -207,6 +249,13 @@ class _Line:
     is_bold: bool
 
 
+def _word_size(word: dict[str, Any], fallback: float) -> float:
+    size = word.get("size")
+    if isinstance(size, (int, float)) and float(size) > 0:
+        return float(size)
+    return fallback
+
+
 def _group_words_into_lines(words: Sequence[dict[str, Any]], body_size: float) -> list[_Line]:
     if not words:
         return []
@@ -214,10 +263,15 @@ def _group_words_into_lines(words: Sequence[dict[str, Any]], body_size: float) -
     grouped: list[list[dict[str, Any]]] = []
     for word in ordered:
         w_top = float(word["top"])
-        if grouped and abs(w_top - float(grouped[-1][0]["top"])) <= 3.0:
-            grouped[-1].append(word)
-        else:
-            grouped.append([word])
+        w_size = _word_size(word, body_size)
+        if grouped:
+            first_word = grouped[-1][0]
+            first_size = _word_size(first_word, body_size)
+            tol = max(2.0, min(first_size, w_size) * 0.4)
+            if abs(w_top - float(first_word["top"])) <= tol:
+                grouped[-1].append(word)
+                continue
+        grouped.append([word])
 
     lines: list[_Line] = []
     for line_words in grouped:
@@ -246,12 +300,13 @@ def _group_words_into_lines(words: Sequence[dict[str, Any]], body_size: float) -
 
 
 def _heading_prefix(line: _Line, body_size: float) -> str | None:
-    if line.size >= body_size * 1.6:
-        return "#"
-    if line.size >= body_size * 1.3:
-        return "##"
-    if line.size >= body_size * 1.15:
-        return "###"
+    if len(line.text) <= 160:
+        if line.size >= body_size * 1.6:
+            return "#"
+        if line.size >= body_size * 1.3:
+            return "##"
+        if line.size >= body_size * 1.15:
+            return "###"
     if (
         line.is_bold
         and len(line.text) <= 100
@@ -269,7 +324,13 @@ def _join_wrapped_lines(lines: Sequence[_Line]) -> str:
         part = line.text
         if not merged:
             merged = part
-        elif merged.endswith("-") and part and part[0].islower():
+        elif (
+            len(merged) >= 2
+            and merged.endswith("-")
+            and merged[-2].isalpha()
+            and part
+            and part[0].islower()
+        ):
             merged = merged[:-1] + part
         else:
             merged = f"{merged} {part}"
@@ -328,13 +389,39 @@ def extract_text_blocks(
                 cur = lines[idx]
                 b_match = _BULLET_RE.match(cur.text)
                 if b_match:
-                    list_lines.append(f"- {b_match.group(1).strip()}")
+                    item_lines = [
+                        _Line(
+                            top=cur.top,
+                            bottom=cur.bottom,
+                            x0=cur.x0,
+                            text=b_match.group(1).strip(),
+                            size=cur.size,
+                            is_bold=cur.is_bold,
+                        )
+                    ]
+                    item_prefix = "- "
                 elif _NUMBERED_RE.match(cur.text):
-                    list_lines.append(cur.text)
+                    item_lines = [cur]
+                    item_prefix = ""
                 else:
                     break
-                if idx + 1 < len(lines) and (lines[idx + 1].top - cur.bottom) > max(
-                    8.0, cur.size * 1.2
+
+                while idx + 1 < len(lines):
+                    nxt = lines[idx + 1]
+                    if (
+                        _heading_prefix(nxt, body_size) is not None
+                        or _BULLET_RE.match(nxt.text) is not None
+                        or _NUMBERED_RE.match(nxt.text) is not None
+                        or (nxt.top - item_lines[-1].bottom) > max(6.0, item_lines[-1].size * 0.9)
+                    ):
+                        break
+                    item_lines.append(nxt)
+                    idx += 1
+
+                list_lines.append(f"{item_prefix}{_join_wrapped_lines(item_lines)}")
+                last_line = item_lines[-1]
+                if idx + 1 < len(lines) and (lines[idx + 1].top - last_line.bottom) > max(
+                    8.0, last_line.size * 1.2
                 ):
                     idx += 1
                     break

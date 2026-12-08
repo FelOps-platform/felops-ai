@@ -13,7 +13,15 @@ import pdfplumber
 import pytest
 from PIL import Image
 
-from felops.adapters.ingestion._pdf_layout import extract_tables_and_bboxes
+from felops.adapters.ingestion._pdf_layout import (
+    PdfClassifierThresholds,
+    _join_wrapped_lines,
+    _Line,
+    classify_page,
+    extract_tables_and_bboxes,
+    format_gfm_table,
+    is_arabic_char,
+)
 from felops.adapters.ingestion.image_store import LocalFileImageStore
 from felops.adapters.ingestion.pdf_parser import LightweightPdfParser, PdfParserConfig
 from felops.domain.ingestion import (
@@ -834,3 +842,108 @@ async def test_multiline_image_description_stays_in_blockquote_and_uses_nearest_
     assert "\n# Fake Heading\n" not in parsed.text
     assert len(vision.describe_calls) == 1
     assert "Bottom chart caption" in str(vision.describe_calls[0]["context_hint"])
+
+
+def test_bom_is_not_arabic_and_short_english_page_stays_digital() -> None:
+    assert is_arabic_char("\ufeff") is False
+    assert is_arabic_char("\u0870") is True
+
+    class _BomPage:
+        width = 612.0
+        height = 792.0
+        mediabox = (0.0, 0.0, 612.0, 792.0)
+        cropbox = (0.0, 0.0, 612.0, 792.0)
+        images: list[dict[str, object]] = []
+        curves: list[object] = []
+        lines: list[object] = []
+        rects: list[object] = []
+
+        def extract_text(self) -> str:
+            return "\ufeffSummary"
+
+    route = classify_page(_BomPage(), PdfClassifierThresholds())
+    assert route is PageRoute.DIGITAL
+
+
+@pytest.mark.asyncio
+async def test_bullet_regex_and_wrapped_bullet_continuation() -> None:
+    content = (
+        b"BT /F1 11 Tf 1 0 0 1 72 720 Tm (-25% discount applies only to annual plans.) Tj ET\n"
+        b"BT /F1 11 Tf 1 0 0 1 72 695 Tm (*Note: terms apply in all regions.) Tj ET\n"
+        b"BT /F1 11 Tf 1 0 0 1 72 660 Tm (- First policy bullet starts here) Tj ET\n"
+        b"BT /F1 11 Tf 1 0 0 1 82 646 Tm (and continues smoothly on the next line.) Tj ET\n"
+        b"BT /F1 11 Tf 1 0 0 1 72 630 Tm (- Second policy bullet.) Tj ET\n"
+    )
+    raw = _build_pdf([{"content": content}])
+    parsed = await LightweightPdfParser().parse(raw, source=_source("src_bullets"))
+
+    assert "-25% discount applies only to annual plans." in parsed.text
+    assert "*Note: terms apply in all regions." in parsed.text
+    assert (
+        "- First policy bullet starts here and continues smoothly on the next line." in parsed.text
+    )
+    assert "- Second policy bullet." in parsed.text
+
+
+def test_multi_strip_scanned_page_routes_to_ocr_scanned() -> None:
+    class _StripScannedPage:
+        width = 612.0
+        height = 792.0
+        mediabox = (0.0, 0.0, 612.0, 792.0)
+        cropbox = (0.0, 0.0, 612.0, 792.0)
+        curves: list[object] = []
+        lines: list[object] = []
+        rects: list[object] = []
+        images = [
+            {"x0": 0.0, "x1": 612.0, "top": 40.0 + i * 175.0, "bottom": 40.0 + (i + 1) * 175.0}
+            for i in range(4)
+        ]
+
+        def extract_text(self) -> str:
+            # 50 non-whitespace chars: above min_digital_chars (40), below scan_max_chars (80).
+            return "HeaderTitle1234567890RunningFooter1234567890Page01"
+
+    route = classify_page(_StripScannedPage(), PdfClassifierThresholds())
+    assert route is PageRoute.OCR_SCANNED
+
+
+@pytest.mark.asyncio
+async def test_full_page_background_image_on_digital_page_is_skipped(tmp_path: Path) -> None:
+    bg_rgb = bytes([245, 245, 245] * (580 * 760))
+    content = (
+        b"BT /F1 11 Tf 1 0 0 1 72 720 Tm "
+        b"(This digital PDF page has well over one hundred characters of searchable body text "
+        b"overlaying a decorative full-page background template image.) Tj ET\n"
+        b"q 580 0 0 760 16 16 cm /Im1 Do Q\n"
+    )
+    raw = _build_pdf([{"content": content, "image": (580, 760, bg_rgb)}])
+    vision = _FakeVision()
+    store = LocalFileImageStore(tmp_path)
+    parsed = await LightweightPdfParser(vision_client=vision, image_store=store).parse(
+        raw, source=_source("src_bg_skip")
+    )
+
+    assert parsed.page_routes == (PageRoute.DIGITAL,)
+    assert parsed.images == ()
+    assert vision.describe_calls == []
+
+
+def test_gfm_cell_escaping_and_dehyphenation_guards() -> None:
+    table = format_gfm_table([["Key", "Expr"], ["k1", r"a\|b"]])
+    assert table == "| Key | Expr |\n| --- | --- |\n| k1 | a\\\\\\|b |"
+
+    kept_hyphen = _join_wrapped_lines(
+        [
+            _Line(top=10.0, bottom=20.0, x0=72.0, text="10 -", size=11.0, is_bold=False),
+            _Line(top=24.0, bottom=34.0, x0=72.0, text="x", size=11.0, is_bold=False),
+        ]
+    )
+    assert kept_hyphen == "10 - x"
+
+    dehyphenated = _join_wrapped_lines(
+        [
+            _Line(top=10.0, bottom=20.0, x0=72.0, text="inter-", size=11.0, is_bold=False),
+            _Line(top=24.0, bottom=34.0, x0=72.0, text="national", size=11.0, is_bold=False),
+        ]
+    )
+    assert dehyphenated == "international"

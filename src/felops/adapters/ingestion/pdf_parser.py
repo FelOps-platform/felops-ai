@@ -275,14 +275,19 @@ class LightweightPdfParser:
         self,
         page: Any,
         *,
+        render_box: BBox,
         remaining_doc_budget: int,
     ) -> list[BBox]:
         if self._config.max_images_per_page <= 0 or remaining_doc_budget <= 0:
             return []
-        page_area = (
-            float(page.width) * float(page.height) if page.width > 0 and page.height > 0 else 1.0
+        bx0, btop, bx1, bbottom = render_box
+        bw = max(bx1 - bx0, 1.0)
+        bh = max(bbottom - btop, 1.0)
+        page_area = max(bw * bh, 1.0)
+        dpi_scale = min(
+            self._config.render_dpi / 72.0,
+            _MAX_OCR_RENDER_PX / max(bw, bh, 1.0),
         )
-        dpi_scale = self._config.render_dpi / 72.0
         kept: list[BBox] = []
         ordered_images = sorted(
             page.images or (),
@@ -291,25 +296,26 @@ class LightweightPdfParser:
         for img in ordered_images:
             if len(kept) >= self._config.max_images_per_page or len(kept) >= remaining_doc_budget:
                 break
-            width_pt = float(img["width"])
-            height_pt = float(img["height"])
+            ix0 = max(bx0, float(img["x0"]))
+            itop = max(btop, float(img["top"]))
+            ix1 = min(bx1, float(img["x1"]))
+            ibottom = min(bbottom, float(img["bottom"]))
+            width_pt = ix1 - ix0
+            height_pt = ibottom - itop
             if width_pt <= 0 or height_pt <= 0:
                 continue
             width_px = width_pt * dpi_scale
             height_px = height_pt * dpi_scale
-            area_ratio = (width_pt * height_pt) / page_area
+            clipped_area_ratio = (width_pt * height_pt) / page_area
+            if clipped_area_ratio >= self._config.scan_image_area_ratio:
+                continue
             if (
                 width_px < self._config.min_image_px
                 or height_px < self._config.min_image_px
-                or area_ratio < self._config.min_image_area_ratio
+                or clipped_area_ratio < self._config.min_image_area_ratio
             ):
                 continue
-            candidate = (
-                float(img["x0"]),
-                float(img["top"]),
-                float(img["x1"]),
-                float(img["bottom"]),
-            )
+            candidate = (ix0, itop, ix1, ibottom)
             # Skip duplicate overlay/alpha-mask XObjects covering the exact same figure.
             if any(_bbox_iou(candidate, existing) >= 0.9 for existing in kept):
                 continue
@@ -409,7 +415,6 @@ class LightweightPdfParser:
                     )
 
                 body_size = compute_body_font_size(pdf.pages, routes)
-                remaining_doc_images = self._config.max_images_per_doc
                 cumulative_digital_chars = 0
                 for page_index, (page, route, render_box) in enumerate(
                     zip(pdf.pages, routes, render_boxes, strict=True)
@@ -440,9 +445,10 @@ class LightweightPdfParser:
                             retryable=False,
                         )
                     kept_bboxes = self._select_kept_images(
-                        page, remaining_doc_budget=remaining_doc_images
+                        page,
+                        render_box=render_box,
+                        remaining_doc_budget=self._config.max_images_per_doc,
                     )
-                    remaining_doc_images -= len(kept_bboxes)
                     page.flush_cache()
                     page_extractions.append(
                         (
@@ -457,6 +463,7 @@ class LightweightPdfParser:
 
             plans: list[_ExtractedPagePlan] = []
             buffered_png_bytes = 0
+            remaining_doc_images = self._config.max_images_per_doc
             for (
                 page_index,
                 route,
@@ -489,18 +496,22 @@ class LightweightPdfParser:
                     )
                 else:
                     pending_images: list[_PendingImage] = []
-                    if kept_bboxes:
+                    page_bboxes = (
+                        kept_bboxes[:remaining_doc_images] if remaining_doc_images > 0 else []
+                    )
+                    if page_bboxes:
                         rendered = _render_single_page_pil(raw, page_index, self._config.render_dpi)
                         try:
                             pending_images = self._crop_digital_images(
                                 rendered=rendered,
                                 render_box=render_box,
                                 page_index=page_index,
-                                image_bboxes=kept_bboxes,
+                                image_bboxes=page_bboxes,
                                 text_elements=text_elements,
                             )
                         finally:
                             rendered.close()
+                        remaining_doc_images -= len(pending_images)
                         buffered_png_bytes += sum(len(img.png_bytes) for img in pending_images)
                         if buffered_png_bytes > _MAX_BUFFERED_PNG_BYTES:
                             raise IngestionError(
