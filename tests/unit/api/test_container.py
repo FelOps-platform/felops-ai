@@ -1,5 +1,7 @@
 """Unit tests for app/container.py and api/deps.py dependencies."""
 
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -560,3 +562,25 @@ def test_get_connector_uninitialized_raises():
     req = Request({"type": "http", "app": empty_app})
     with pytest.raises(RuntimeError, match="Connector has not been initialized"):
         get_connector(req)
+
+
+def test_importing_container_does_not_load_pdf_vendor_libraries() -> None:
+    script = (
+        "import sys\n"
+        "import felops.app.settings\n"
+        "import felops.app.container\n"
+        "import felops.adapters.ingestion\n"
+        "loaded = [m for m in ('pdfplumber', 'pypdfium2', 'pdfminer') if m in sys.modules]\n"
+        "assert not loaded, f'unexpected pdf imports: {loaded}'\n"
+        "from felops.adapters.ingestion import LightweightPdfParser, PdfParserConfig\n"
+        "assert LightweightPdfParser.__name__ == 'LightweightPdfParser'\n"
+        "assert PdfParserConfig.__name__ == 'PdfParserConfig'\n"
+        "assert 'LightweightPdfParser' in dir(felops.adapters.ingestion)\n"
+        "try:\n"
+        "    getattr(felops.adapters.ingestion, 'NoSuchExport')\n"
+        "except AttributeError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('expected AttributeError for unknown attribute')\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
