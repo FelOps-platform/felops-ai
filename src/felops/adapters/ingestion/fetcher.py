@@ -74,7 +74,7 @@ def _has_pdf_disposition(content_disposition: str) -> bool:
     return False
 
 
-class HttpTextFetcher:
+class HttpSourceFetcher:
     """Fetch bounded text or binary documents over HTTP while rejecting unsafe destinations."""
 
     def __init__(
@@ -436,4 +436,12 @@ class HttpTextFetcher:
         raise failure from None
 
 
-HttpSourceFetcher = HttpTextFetcher
+HttpTextFetcher = HttpSourceFetcher
+
+__all__ = [
+    "DEFAULT_MAX_INGESTION_BYTES",
+    "DEFAULT_MAX_PDF_BYTES",
+    "HttpSourceFetcher",
+    "HttpTextFetcher",
+    "Resolver",
+]

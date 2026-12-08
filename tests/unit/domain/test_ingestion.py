@@ -357,6 +357,11 @@ def test_parsed_document_and_image_ref_validation() -> None:
     assert doc.page_routes == (PageRoute.DIGITAL,)
     assert doc.images[0].description == "Sales chart"
 
+    unpaginated = ParsedDocument(text="# Unpaginated DOCX or URL")
+    assert unpaginated.page_count is None
+    assert unpaginated.page_routes == ()
+    assert unpaginated.images == ()
+
     with pytest.raises(ValidationError):
         ExtractedImageRef(
             image_id="  ",
@@ -368,3 +373,24 @@ def test_parsed_document_and_image_ref_validation() -> None:
         ParsedDocument(text="   ", page_count=1)
     with pytest.raises(ValidationError):
         ParsedDocument(text="ok", page_count=0)
+    with pytest.raises(ValidationError):
+        ParsedDocument(text="ok", page_count=-1)
+    with pytest.raises(ValidationError):
+        ParsedDocument(
+            text="ok",
+            page_count=2,
+            page_routes=(PageRoute.DIGITAL,),
+        )
+    with pytest.raises(ValidationError):
+        ParsedDocument(
+            text="ok",
+            page_count=1,
+            images=(
+                ExtractedImageRef(
+                    image_id="p2_img1",
+                    page_number=2,
+                    storage_key="local:///w/s/p2_img1.png",
+                    sha256="abc",
+                ),
+            ),
+        )

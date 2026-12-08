@@ -1142,3 +1142,180 @@ async def test_http_source_fetcher_punycode_sni_and_multi_ip_fallback(monkeypatc
         ("93.184.216.34", "xn--bcher-kva.example"),
         ("93.184.216.35", "xn--bcher-kva.example"),
     ]
+
+
+async def test_http_source_fetcher_primary_class_and_legacy_alias():
+    assert HttpSourceFetcher.__name__ == "HttpSourceFetcher"
+    assert HttpTextFetcher is HttpSourceFetcher
+
+
+@pytest.mark.parametrize("bad_size", [0, -1])
+async def test_pipeline_validates_positive_byte_limits(bad_size):
+    with pytest.raises(ValueError, match="max_bytes"):
+        pipeline(max_bytes=bad_size)
+    with pytest.raises(ValueError, match="max_binary_bytes"):
+        pipeline(max_binary_bytes=bad_size)
+
+
+async def test_pipeline_rejects_positional_only_source_type_and_passes_txt_source_type():
+    from felops.services.ingestion.pipeline import _supports_source_type
+
+    class PositionalOnlyFetcher:
+        async def fetch(self, ref: str, source_type: SourceType = SourceType.TXT, /) -> bytes:
+            return ref.encode()
+
+    pos_only = PositionalOnlyFetcher()
+    assert _supports_source_type(pos_only) is False
+
+    class FailingParser:
+        async def parse(self, raw: bytes, *, source: IngestionSource) -> ParsedDocument:
+            raise AssertionError("should not parse")
+
+    pos_result = await pipeline(
+        text_fetcher=pos_only,
+        parsers={SourceType.PDF: FailingParser()},
+    ).ingest(source(SourceType.PDF, "https://example.com/doc.pdf"))
+    assert pos_result.status is IngestionStatus.FAILED
+    assert pos_result.error is IngestionErrorCode.FETCH_FAILED
+
+    seen_calls: list[tuple[str, SourceType]] = []
+
+    class RecordingSourceFetcher:
+        async def fetch(self, ref: str, *, source_type: SourceType = SourceType.TXT) -> bytes:
+            seen_calls.append((ref, source_type))
+            return b"hello from source fetcher"
+
+    txt_result = await pipeline(source_fetcher=RecordingSourceFetcher()).ingest(
+        source(SourceType.TXT, "https://example.com/notes.txt")
+    )
+    assert txt_result.status is IngestionStatus.READY
+    assert seen_calls == [("https://example.com/notes.txt", SourceType.TXT)]
+
+
+async def test_pipeline_cleans_up_parsed_images_on_post_parse_failures():
+    from felops.domain.ingestion import ExtractedImageRef
+
+    image_ref = ExtractedImageRef(
+        image_id="p1_img1",
+        page_number=1,
+        storage_key="local:///w/s/p1_img1.png",
+        sha256="deadbeef",
+    )
+
+    class StubSourceFetcher:
+        async def fetch(self, ref: str, *, source_type: SourceType = SourceType.TXT) -> bytes:
+            return b"%PDF-1.4"
+
+    class ImageProducingParser:
+        def __init__(self, text: str = "parsed body") -> None:
+            self._text = text
+
+        async def parse(self, raw: bytes, *, source: IngestionSource) -> ParsedDocument:
+            return ParsedDocument(
+                text=self._text,
+                page_count=1,
+                page_routes=(PageRoute.DIGITAL,),
+                images=(image_ref,),
+            )
+
+    class RecordingImageStore:
+        def __init__(self, *, fail_delete: bool = False) -> None:
+            self.deleted: list[tuple[str, str]] = []
+            self._fail_delete = fail_delete
+
+        async def save(
+            self,
+            *,
+            workspace_id: str,
+            source_id: str,
+            image_id: str,
+            data: bytes,
+            mime_type: str = "image/png",
+        ) -> str:
+            return f"local:///{workspace_id}/{source_id}/{image_id}.png"
+
+        async def delete_source(self, *, workspace_id: str, source_id: str) -> int:
+            self.deleted.append((workspace_id, source_id))
+            if self._fail_delete:
+                raise RuntimeError("cleanup disk failure")
+            return 1
+
+    # 1. max_extracted_chars failure cleans up images.
+    img_store_chars = RecordingImageStore()
+    chars_result = await pipeline(
+        source_fetcher=StubSourceFetcher(),
+        parsers={SourceType.PDF: ImageProducingParser(text="x" * 20)},
+        image_store=img_store_chars,
+        max_extracted_chars=10,
+    ).ingest(source(SourceType.PDF, "https://example.com/doc.pdf"))
+    assert chars_result.status is IngestionStatus.FAILED
+    assert chars_result.error is IngestionErrorCode.VALIDATION_ERROR
+    assert img_store_chars.deleted == [("w", "s")]
+
+    # 2. EMBED_FAILED cleans up images and suppresses cleanup errors.
+    img_store_embed = RecordingImageStore(fail_delete=True)
+    embed_result = await pipeline(
+        model=FakeEmbeddingModel(forced_exception=EmbeddingError("embed down", retryable=True)),
+        source_fetcher=StubSourceFetcher(),
+        parsers={SourceType.PDF: ImageProducingParser()},
+        image_store=img_store_embed,
+    ).ingest(source(SourceType.PDF, "https://example.com/doc.pdf"))
+    assert embed_result.status is IngestionStatus.FAILED
+    assert embed_result.error is IngestionErrorCode.EMBED_FAILED
+    assert embed_result.retryable is True
+    assert img_store_embed.deleted == [("w", "s")]
+
+    # 3. UPSERT_FAILED cleans up images.
+    img_store_upsert = RecordingImageStore()
+    upsert_result = await pipeline(
+        store=FakeVectorStore(forced_exception=VectorStoreError("qdrant down", retryable=True)),
+        source_fetcher=StubSourceFetcher(),
+        parsers={SourceType.PDF: ImageProducingParser()},
+        image_store=img_store_upsert,
+    ).ingest(source(SourceType.PDF, "https://example.com/doc.pdf"))
+    assert upsert_result.status is IngestionStatus.FAILED
+    assert upsert_result.error is IngestionErrorCode.UPSERT_FAILED
+    assert img_store_upsert.deleted == [("w", "s")]
+
+    # 4. Unexpected non-IngestionError cleans up images and re-raises original exception.
+    img_store_unexpected = RecordingImageStore(fail_delete=True)
+    with pytest.raises(RuntimeError, match="boom"):
+        await pipeline(
+            model=FakeEmbeddingModel(forced_exception=RuntimeError("boom")),
+            source_fetcher=StubSourceFetcher(),
+            parsers={SourceType.PDF: ImageProducingParser()},
+            image_store=img_store_unexpected,
+        ).ingest(source(SourceType.PDF, "https://example.com/doc.pdf"))
+    assert img_store_unexpected.deleted == [("w", "s")]
+
+
+async def test_pipeline_docx_unsupported_type_and_large_text_offload_and_control_chars():
+    from felops.services.ingestion.text import normalize_and_validate_text
+
+    docx_result = await pipeline(
+        source_fetcher=HttpSourceFetcher(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=b"")),
+            resolver=_public_resolver,
+        )
+    ).ingest(source(SourceType.DOCX, "https://example.com/file.docx"))
+    assert docx_result.status is IngestionStatus.FAILED
+    assert docx_result.error is IngestionErrorCode.UNSUPPORTED_TYPE
+
+    for bad_char, expected_hex in [("\x00", "U+0000"), ("\x7f", "U+007F"), ("\x85", "U+0085")]:
+        with pytest.raises(IngestionError) as err:
+            normalize_and_validate_text(f"ok{bad_char}bad")
+        assert err.value.code is IngestionErrorCode.PARSE_FAILED
+        assert expected_hex in str(err.value)
+
+    large_text = "word " * 25_000  # 125,000 chars > 100,000 offload threshold
+    store = FakeVectorStore()
+    p = IngestionPipeline(
+        FakeEmbeddingModel(),
+        store,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=10_000, chunk_overlap=0)),
+        max_bytes=200_000,
+    )
+    result = await p.ingest(source(SourceType.TEXT, large_text))
+    assert result.status is IngestionStatus.READY
+    assert result.chunks == 13
+    assert store.upsert_calls == 1

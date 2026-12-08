@@ -97,14 +97,20 @@ class ParsedDocument(BaseModel, frozen=True):
     """Structured Markdown and metadata produced by a document parser."""
 
     text: str = Field(min_length=1)
-    page_count: int = Field(ge=1)
+    page_count: int | None = Field(default=None, ge=1)
     page_routes: tuple[PageRoute, ...] = ()
     images: tuple[ExtractedImageRef, ...] = ()
 
     @model_validator(mode="after")
-    def validate_nonblank_text(self) -> ParsedDocument:
+    def validate_document_metadata(self) -> ParsedDocument:
         if not self.text.strip():
             raise ValueError("text must not be blank")
+        if self.page_count is not None:
+            if self.page_routes and len(self.page_routes) != self.page_count:
+                raise ValueError("page_routes length must match page_count")
+            for image in self.images:
+                if image.page_number > self.page_count:
+                    raise ValueError("image page_number must not exceed page_count")
         return self
 
 
