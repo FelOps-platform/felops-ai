@@ -87,7 +87,8 @@ flowchart LR
 |---|---|
 | `workspace_id` propagation | Set once at ingress by the `get_workspace_context()` dependency (`/workspaces/{workspace_id}/` path parameter) into a `WorkspaceContext` contextvar. Copied into graph state, the background-task context, Backend tool calls, log and trace baggage. Resume runs read it from their own request, and startup recovery rebuilds it from the job row. Repositories require it as a non-optional argument. |
 | Knowledge namespaces | `NameSpace(workspace_id, agent_id, source_id)`. The Backend assigns each source's integer ID; the AI Service normalizes it to a string internally. Knowledge is agent-level and shared by all of the agent's sub-agents. A source belongs to exactly one agent. Default: shared collection per embedding model with indexed `workspace_id` payload. Workspace scoping is derived exclusively from `NameSpace.workspace_id`; `workspace_id` is not a filter key and is never duplicated into `Filter`. Enterprise tier: dedicated collection. |
-| Model config | `ModelPolicy` per workspace: allowed providers, tier-to-model map, local-only flag for sensitive data, monthly budget cap. The UI's "Model: Automatic (by plan)" is the default tier map. |
+| Extracted document images | `ImageStore` scopes persisted document images by `(workspace_id, source_id)` with logical `local:///{workspace_id}/{source_id}/{image_id}.{ext}` keys and non-symlink path containment. V1 ships an interim local-disk adapter (`LocalFileImageStore`) expected to swap to object storage (cloud S3 / self-hosted MinIO) or Postgres behind the same port ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)). |
+| Model config | `ModelPolicy` per workspace: allowed providers, tier-to-model map, local-only flag for sensitive data, monthly budget cap. The UI's "Model: Automatic (by plan)" is the default tier map. Ingestion Vision OCR/caption egress (`ingestion.vision` via `LiteLLMVisionClient`) is separate from chat `ModelGateway` and does not yet enforce workspace `ModelPolicy`; `local-only` workspaces require a self-hosted `api_base` (or a future ingestion `ModelPolicy` check) before enabling Vision ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)). |
 | Prompts | File-backed templates in the repo (`prompts/`), versioned in Git with content-hash versions. Resolution order: sub-agent template (`prompts/<sub_agent_id>/<name>.md`) > platform default (`prompts/platform/<name>.md`). Prompts are never workspace-scoped; per-agent customization comes exclusively from `agent_config.instructions` injected at run time via the wizard block. |
 | Agent scope | `AgentRef(agent_id, sub_agent_id, audience)` is resolved at ingress and pinned in graph state, checkpoint, events and usage records. V1: `sub_agent_id` is always `customer_support`, audience `external`. |
 | State | Checkpoint `thread_id = {workspace_id}:{conversation_id}`. Cache keys are prefixed by workspace. |
@@ -107,7 +108,7 @@ flowchart LR
 | Lexical (BM25) | Qdrant sparse vectors, IDF modifier | Keyword leg of hybrid | Avoids a separate search cluster |
 | Embedding | BGE-M3 served by external Hugging Face Text Embeddings Inference (TEI) over async HTTP; OpenAI-compatible adapter as alternate | Multilingual dense vectors | Strong Arabic and English, 8k context. Inference runs in a separate TEI service; the application calls it asynchronously over HTTP, keeping the API event loop unblocked. |
 | Reranker | bge-reranker-v2-m3; Cohere Rerank adapter | Cross-encoder rerank | Same multilingual coverage, local option. Runs in the same thread pool. |
-| Parsing | Docling or Unstructured (PDF/DOCX/TXT), trafilatura (web) | Ingestion extraction | Layout-aware, Arabic-safe |
+| Parsing | `pdfplumber` + `pypdfium2` + external Vision LLM (`LiteLLMVisionClient`) for PDF (V1 lightweight CPU + OCR); DOCX deferred (Task 2.7 Part 2), `trafilatura` planned for web (Task 2.8); pluggable behind `DocumentParser` | Ingestion extraction | Permissive CPU-only V1 with Arabic/scanned Vision OCR; Docling and heavier parsers remain swappable via config ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)) |
 | Job runner | asyncio background tasks, Postgres `jobs` table | Async plans and ingestion | No broker needed at dev scale. Job state survives restarts. |
 | Events | Postgres `events` table + in-process bus | Ordered per-conversation events, SSE and replay | One less service. `seq` gives ordering and `Last-Event-ID` replay. |
 | State store | PostgreSQL | Checkpoints, traces, events, jobs, idempotency ledger, catalog copy | One transactional store for graph state and ledger |
@@ -254,6 +255,20 @@ class SubAgentRegistry(Protocol):     # file manifests (V1) | db-backed (later)
 
 class SubAgentResolver(Protocol):     # static (V1) | channel_audience (later)
     def resolve(self, req: ResolveRequest, ctx: WorkspaceContext) -> AgentRef: ...  # agent_id, channel, thread -> AgentRef
+
+class SourceFetcher(Protocol):        # SSRF-safe HTTP/S3 binary & text fetcher (HttpSourceFetcher)
+    async def fetch(self, ref: str, *, source_type: SourceType = SourceType.TXT) -> bytes: ...
+
+class DocumentParser(Protocol):       # lightweight PDF (V1) | DOCX (Part 2) | URL (2.8) | Docling (later)
+    async def parse(self, raw: bytes, *, source: IngestionSource) -> ParsedDocument: ...
+
+class VisionClient(Protocol):         # external or self-hosted multimodal VLM (LiteLLMVisionClient)
+    async def describe_image(self, image_bytes: bytes, *, mime_type: str = "image/png", context_hint: str | None = None) -> str: ...
+    async def ocr_page_to_markdown(self, page_image_bytes: bytes, *, mime_type: str = "image/png", language_hint: str | None = None) -> str: ...
+
+class ImageStore(Protocol):           # local disk (V1 interim) | S3 / MinIO / Postgres (production)
+    async def save(self, *, workspace_id: str, source_id: str, image_id: str, data: bytes, mime_type: str = "image/png") -> str: ...
+    async def delete_source(self, *, workspace_id: str, source_id: str) -> int: ...
 ```
 
 ### 5.2 Selection by config
@@ -278,6 +293,9 @@ sub_agents: {enabled: [customer_support], resolver: static}
 | Tools | Backend REST (`BackendConnector`) | per-tool `connector_id` |
 | Memory | postgres, redis | `memory.backend` |
 | Sub-agents and resolver | file manifests, static (V1); db manifests, channel_audience (later) | `sub_agents.enabled`, `sub_agents.resolver` |
+| Ingestion parser | Lightweight CPU PDF (`pdfplumber` + `pypdfium2`, V1); DOCX (Part 2), web `trafilatura` (2.8), Docling (later) | `ingestion.pdf` |
+| Vision OCR | LiteLLM multimodal (`LiteLLMVisionClient`, external or self-hosted `api_base`) | `ingestion.vision` |
+| Image store | Local filesystem (`LocalFileImageStore`, V1 interim); S3 / MinIO / Postgres (later) | `ingestion.image_store` |
 
 ### 5.3 Design patterns
 
@@ -546,10 +564,11 @@ flowchart LR
 ```
 
 - **Fetch:** files come from the presigned S3 URL in `ref`, and the AI repo has no S3 credentials. File hosts are allowlisted, and website fetches block private address ranges.
+- **PDF parsing & extracted images:** `LightweightPdfParser` classifies each page into `EMPTY`, `DIGITAL`, `OCR_SCANNED`, or `OCR_ARABIC`. Digital pages extract headings, paragraphs, GFM tables, and significant embedded images persisted via `ImageStore` under `(workspace_id, source_id)` and captioned via `VisionClient` (or marked `[Image omitted: vision model not configured]` when Vision is unconfigured); scanned and Arabic/garbled pages render to PNG via `pypdfium2` for `VisionClient.ocr_page_to_markdown` (failing with `parse_failed` if Vision is unconfigured). Deferred `ImageStore` writes and cancellation/post-parse cleanup prevent orphaned files ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)).
 - **Chunking:** structure-aware, with section headings carried in chunk metadata. Arabic text is normalized (diacritics, alef/yā variants) before the BM25 leg. The source's content hash makes ingestion idempotent.
 - **Status:** `ingestion.status` webhooks carry the integer `source_id`, `agent_id`, `processing`, `ready`, `failed`, `chunks` and an error code (`fetch_failed` for an expired or failed URL).
-- **Retry:** `POST /workspaces/{workspace_id}/knowledge-sources/{id}/retry` is the "Retry available" action on a failed DOCX like `onboarding-guide.docx`. After `fetch_failed` the backend retries with a fresh `ref`.
-- **Delete:** purges vectors by `source_id` (`DELETE /workspaces/{workspace_id}/knowledge-sources/{id}`). `DELETE /workspaces/{workspace_id}/agents/{id}/knowledge-sources` purges all sources of a deleted agent.
+- **Retry:** `POST /workspaces/{workspace_id}/knowledge-sources/{id}/retry` is the "Retry available" action on a failed DOCX like `onboarding-guide.docx`. After `fetch_failed` the backend retries with a fresh `ref`; re-ingestion replaces prior vectors and purges stale extracted images via `ImageStore.delete_source`.
+- **Delete:** purges vectors and extracted images (`ImageStore.delete_source`) by `source_id` (`DELETE /workspaces/{workspace_id}/knowledge-sources/{id}`). `DELETE /workspaces/{workspace_id}/agents/{id}/knowledge-sources` purges all sources and extracted images of a deleted agent (wired in Task `3.11`).
 
 ---
 
