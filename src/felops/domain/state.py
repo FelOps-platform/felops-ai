@@ -101,6 +101,13 @@ class StrictAgentToolConfig(BaseModel):
     tool_id: str = Field(min_length=1)
     requires_approval: bool
 
+    @field_validator("tool_id")
+    @classmethod
+    def _reject_blank_tool_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("tool_id must not be blank")
+        return value
+
 
 class StrictAgentConfig(BaseModel):
     """Ingress schema; P1/P2 endpoints validate before setting run state."""
@@ -118,6 +125,18 @@ class StrictAgentConfig(BaseModel):
     def _reject_blank_name(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("agent_config.name must not be blank")
+        return value
+
+    @field_validator("tools")
+    @classmethod
+    def _reject_duplicate_tools(
+        cls, value: list[StrictAgentToolConfig]
+    ) -> list[StrictAgentToolConfig]:
+        seen: set[str] = set()
+        for entry in value:
+            if entry.tool_id in seen:
+                raise ValueError(f"duplicate tool_id in agent_config.tools: {entry.tool_id}")
+            seen.add(entry.tool_id)
         return value
 
     @field_validator("sub_agents")
@@ -224,6 +243,10 @@ class AgentState(BaseModel):
     conversation_id: str = ""
     preview: bool = False
     agent_config: AgentConfig | None = None
+    # Derived turn-ingress cache overwritten on every entry point; not authoritative.
+    # Consumers must still call ToolRegistry.effective_for(agent_ref, state.agent_config)
+    # (§4.1 inv. 6), and approval resume (task 3.4) must overwrite both fields.
+    effective_tools: dict[str, list[str]] = Field(default_factory=dict)
 
     # Conversation  LangGraph's add_messages deduplicates by message .id
     messages: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)
