@@ -10,19 +10,39 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import os
 import re
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 from urllib.parse import quote
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MAX_SEGMENT_BYTES = 200
+_TRUNCATED_PREFIX_BYTES = 180
 _MIME_EXTENSIONS: dict[str, str] = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
     "image/webp": ".webp",
 }
+
+
+def _harden_segment(encoded: str, raw: str) -> str:
+    """Bound segment length to NAME_MAX and avoid case-insensitive FS collisions."""
+    if len(encoded) > _MAX_SEGMENT_BYTES:
+        prefix = encoded[:_TRUNCATED_PREFIX_BYTES]
+        if prefix.endswith("%"):
+            prefix = prefix[:-1]
+        elif len(prefix) >= 2 and prefix[-2] == "%":
+            prefix = prefix[:-2]
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        return f"{prefix}~{digest}"
+    if raw != raw.lower():
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        return f"{encoded}~{digest}"
+    return encoded
 
 
 def _validate_domain_id(value: str, field_name: str) -> str:
@@ -37,14 +57,44 @@ def _validate_domain_id(value: str, field_name: str) -> str:
         or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned)
     ):
         raise ValueError(f"{field_name} contains unsafe path characters")
-    return quote(cleaned, safe="-._")
+    return _harden_segment(quote(cleaned, safe="-._"), cleaned)
 
 
 def _validate_image_id(value: str) -> str:
     cleaned = value.strip()
-    if not cleaned or cleaned in {".", ".."} or not _SAFE_SEGMENT_RE.fullmatch(cleaned):
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or cleaned.startswith(".")
+        or not _SAFE_SEGMENT_RE.fullmatch(cleaned)
+    ):
         raise ValueError("image_id contains unsafe path characters")
-    return cleaned
+    return _harden_segment(cleaned, cleaned)
+
+
+def _ensure_expected_paths(
+    root: Path,
+    ws: str,
+    src: str,
+    filename: str | None = None,
+) -> tuple[Path, Path, Path | None]:
+    expected_ws = root / ws
+    expected_src = expected_ws / src
+    expected_target = expected_src / filename if filename is not None else None
+    if expected_ws.is_symlink():
+        raise ValueError("Workspace directory must not be a symlink")
+    if expected_ws.resolve(strict=False) != expected_ws:
+        raise ValueError("Resolved workspace path escapes expected location")
+    if expected_src.is_symlink():
+        raise ValueError("Source directory must not be a symlink")
+    if expected_src.resolve(strict=False) != expected_src:
+        raise ValueError("Resolved source path escapes expected location")
+    if expected_target is not None:
+        if expected_target.is_symlink():
+            raise ValueError("Image path must not be a symlink")
+        if expected_target.resolve(strict=False) != expected_target:
+            raise ValueError("Resolved image path escapes expected location")
+    return expected_ws, expected_src, expected_target
 
 
 class LocalFileImageStore:
@@ -62,14 +112,6 @@ class LocalFileImageStore:
     def root(self) -> Path:
         return self._root
 
-    def _source_dir(self, workspace_id: str, source_id: str) -> tuple[str, str, Path]:
-        ws = _validate_domain_id(workspace_id, "workspace_id")
-        src = _validate_domain_id(source_id, "source_id")
-        candidate = (self._root / ws / src).resolve()
-        if not candidate.is_relative_to(self._root):
-            raise ValueError("Resolved source path escapes image store root")
-        return ws, src, candidate
-
     async def save(
         self,
         *,
@@ -85,37 +127,77 @@ class LocalFileImageStore:
         ext = _MIME_EXTENSIONS.get(normalized_mime)
         if ext is None:
             raise ValueError(f"Unsupported image mime_type: {mime_type}")
-        ws, src, source_dir = self._source_dir(workspace_id, source_id)
+        ws = _validate_domain_id(workspace_id, "workspace_id")
+        src = _validate_domain_id(source_id, "source_id")
         img = _validate_image_id(image_id)
-        target = (source_dir / f"{img}{ext}").resolve()
-        if not target.is_relative_to(source_dir):
-            raise ValueError("Resolved image path escapes source directory")
+        filename = f"{img}{ext}"
 
         def _write() -> None:
-            source_dir.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{img}.", suffix=ext, dir=source_dir)
+            expected_ws, expected_src, expected_target = _ensure_expected_paths(
+                self._root, ws, src, filename
+            )
+            assert expected_target is not None
+            self._root.mkdir(parents=True, exist_ok=True)
+            expected_ws.mkdir(exist_ok=True)
+            expected_src.mkdir(exist_ok=True)
+            _ensure_expected_paths(self._root, ws, src, filename)
+
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{img}.", suffix=ext, dir=expected_src)
+            dir_fd: int | None = None
             try:
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(data)
-                os.replace(tmp_name, target)
+                if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
+                    dir_fd = os.open(expected_src, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    if expected_target.is_symlink():
+                        raise ValueError("Image path must not be a symlink")
+                    os.replace(
+                        os.path.basename(tmp_name),
+                        filename,
+                        src_dir_fd=dir_fd,
+                        dst_dir_fd=dir_fd,
+                    )
+                else:
+                    if expected_target.is_symlink():
+                        raise ValueError("Image path must not be a symlink")
+                    os.replace(tmp_name, expected_target)
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_name)
                 raise
+            finally:
+                if dir_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(dir_fd)
 
         await asyncio.to_thread(_write)
-        return f"local://{ws}/{src}/{img}{ext}"
+        return f"local:///{ws}/{src}/{filename}"
 
     async def delete_source(self, *, workspace_id: str, source_id: str) -> int:
-        _, _, source_dir = self._source_dir(workspace_id, source_id)
+        ws = _validate_domain_id(workspace_id, "workspace_id")
+        src = _validate_domain_id(source_id, "source_id")
 
         def _delete() -> int:
-            if not source_dir.exists():
+            expected_ws, expected_src, _ = _ensure_expected_paths(self._root, ws, src)
+            staging = expected_ws / f".deleting.{src}.{uuid.uuid4().hex}"
+            try:
+                os.rename(expected_src, staging)
+            except FileNotFoundError:
                 return 0
-            count = sum(1 for item in source_dir.iterdir() if item.is_file())
-            shutil.rmtree(source_dir, ignore_errors=False)
-            with contextlib.suppress(OSError):
-                source_dir.parent.rmdir()
+            try:
+                count = sum(
+                    1
+                    for item in staging.iterdir()
+                    if not item.is_symlink() and item.is_file()
+                )
+            except FileNotFoundError:
+                return 0
+
+            def _ignore_missing(_func: object, _path: str, exc: BaseException) -> None:
+                if not isinstance(exc, FileNotFoundError):
+                    raise exc
+
+            shutil.rmtree(staging, onexc=_ignore_missing)
             return count
 
         return await asyncio.to_thread(_delete)
