@@ -250,6 +250,61 @@ def test_get_file_serves_en_and_ar_pdf_fixtures_as_application_pdf(client: TestC
         assert resp.content.startswith(b"%PDF-")
 
 
+def test_get_file_serves_docx_and_binary_files_without_utf8_decoding(tmp_path: Path) -> None:
+    kb_dir = tmp_path / "kb"
+    (kb_dir / "en").mkdir(parents=True)
+    docx_bytes = b"PK\x03\x04\xff\xfe\x00\x01binary-docx"
+    raw_bytes = b"\x80\x81\x82\xff\x00"
+    (kb_dir / "en" / "guide.docx").write_bytes(docx_bytes)
+    (kb_dir / "en" / "blob.bin").write_bytes(raw_bytes)
+
+    app = create_app(MockBackendConfig(kb_dir=kb_dir))
+    with TestClient(app) as local_client:
+        docx_resp = local_client.get("/files/en/guide.docx")
+        assert docx_resp.status_code == 200
+        assert (
+            docx_resp.headers["content-type"]
+            == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+        assert docx_resp.content == docx_bytes
+
+        bin_resp = local_client.get("/files/en/blob.bin")
+        assert bin_resp.status_code == 200
+        assert bin_resp.headers["content-type"] == "application/octet-stream"
+        assert bin_resp.content == raw_bytes
+
+
+def test_list_files_derives_type_from_filename_suffix(tmp_path: Path) -> None:
+    kb_dir = tmp_path / "kb"
+    kb_dir.mkdir(parents=True)
+    (kb_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "documents": [
+                    {
+                        "doc_id": "mixed",
+                        "title_en": "Mixed EN",
+                        "title_ar": "Mixed AR",
+                        "en_path": "kb/en/manual.pdf",
+                        "ar_path": "kb/ar/manual.ar.docx",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    app = create_app(MockBackendConfig(kb_dir=kb_dir))
+    with TestClient(app) as local_client:
+        resp = local_client.get("/files")
+        assert resp.status_code == 200
+        files = resp.json()["files"]
+        assert [(entry["locale"], entry["type"]) for entry in files] == [
+            ("en", "pdf"),
+            ("ar", "docx"),
+        ]
+
+
 def test_get_file_rejects_unknown_locale_missing_file_and_traversal(client: TestClient) -> None:
     assert client.get("/files/fr/shipping-delivery.txt").status_code == 404
     assert client.get("/files/en/does-not-exist.txt").status_code == 404

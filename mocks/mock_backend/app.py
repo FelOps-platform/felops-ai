@@ -7,6 +7,7 @@ import hmac
 import http.client
 import itertools
 import json
+import mimetypes
 import os
 import threading
 import urllib.error
@@ -28,6 +29,11 @@ _LOCAL_FIXTURES = Path(__file__).parent / "fixtures"
 _DEFAULT_CATALOG_PATH = _REPO_ROOT / "fixtures" / "catalog" / "catalog.json"
 _DEFAULT_KB_DIR = _REPO_ROOT / "fixtures" / "kb"
 _ALLOWED_LOCALES = frozenset({"en", "ar"})
+_TEXT_FILE_SUFFIXES = frozenset({".txt", ".md", ".csv"})
+_BINARY_MEDIA_TYPES = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
 _SUMMARY_FIELDS = ("tool_id", "connector_id", "version", "deprecated")
 _CONTRACT_EVENT_TYPES = frozenset(
     {"job.completed", "approval.required", "ingestion.status", "usage.recorded"}
@@ -209,7 +215,7 @@ def _build_file_entry(doc: dict[str, Any], locale: str, base_url: str) -> dict[s
         "locale": locale,
         "title": doc[f"title_{locale}"],
         "name": filename,
-        "type": "txt",
+        "type": rel_path.suffix.lstrip(".").lower() or "txt",
         "ref": f"{base_url}/files/{locale}/{filename}",
     }
 
@@ -298,11 +304,17 @@ class _MockBackendState:
 
     def read_kb_file(self, locale: str, filename: str) -> Response:
         path = self._resolve_kb_path(locale, filename)
-        if path.suffix.lower() == ".pdf":
-            return Response(content=path.read_bytes(), media_type="application/pdf")
-        return PlainTextResponse(
-            path.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8"
+        suffix = path.suffix.lower()
+        if suffix in _TEXT_FILE_SUFFIXES:
+            return PlainTextResponse(
+                path.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8"
+            )
+        media_type = (
+            _BINARY_MEDIA_TYPES.get(suffix)
+            or mimetypes.guess_type(path.name)[0]
+            or "application/octet-stream"
         )
+        return Response(content=path.read_bytes(), media_type=media_type)
 
     def receive_webhook(self, event: WebhookEvent) -> dict[str, bool]:
         if event.type not in _CONTRACT_EVENT_TYPES:
