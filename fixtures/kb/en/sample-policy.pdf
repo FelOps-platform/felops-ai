@@ -6,37 +6,9 @@ endobj
 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
 endobj
 3 0 obj
-<< /Length 300 >>
-stream
-/CIDInit /ProcSet findresource begin
-12 dict begin
-begincmap
-/CMapName /Test-Arabic def
-/CMapType 2 def
-1 begincodespacerange
-<20> <7E>
-endcodespacerange
-5 beginbfchar
-<61> <0627>
-<62> <0628>
-<63> <062A>
-<64> <0645>
-<65> <0631>
-endbfchar
-endcmap
-CMapName currentdict /CMap defineresource pop
-end
-end
-
-endstream
+<< /Type /Pages /Kids [5 0 R] /Count 1 >>
 endobj
 4 0 obj
-<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 3 0 R >>
-endobj
-5 0 obj
-<< /Type /Pages /Kids [7 0 R] /Count 1 >>
-endobj
-6 0 obj
 << /Length 435 >>
 stream
 BT /F1 22 Tf 1 0 0 1 72 720 Tm (Dar Nour Shipping Policy) Tj ET
@@ -48,25 +20,23 @@ BT /F1 11 Tf 1 0 0 1 80 550 Tm (Express) Tj 1 0 0 1 230 550 Tm (25 SAR) Tj ET
 
 endstream
 endobj
-7 0 obj
-<< /Type /Page /Parent 5 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 4 0 R >> >> /Contents 6 0 R >>
+5 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 4 0 R >>
 endobj
-8 0 obj
-<< /Type /Catalog /Pages 5 0 R >>
+6 0 obj
+<< /Type /Catalog /Pages 3 0 R >>
 endobj
 xref
-0 9
+0 7
 0000000000 65535 f 
 0000000009 00000 n 
 0000000079 00000 n 
 0000000154 00000 n 
-0000000505 00000 n 
-0000000592 00000 n 
-0000000649 00000 n 
-0000001135 00000 n 
-0000001281 00000 n 
+0000000211 00000 n 
+0000000697 00000 n 
+0000000833 00000 n 
 trailer
-<< /Size 9 /Root 8 0 R >>
+<< /Size 7 /Root 6 0 R >>
 startxref
-1330
+882
 %%EOF

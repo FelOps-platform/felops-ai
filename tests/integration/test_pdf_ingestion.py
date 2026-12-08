@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import os
 import time
+import zlib
 from pathlib import Path
 
 import httpx
@@ -19,7 +19,12 @@ from felops.adapters.ingestion import (
     LocalFileImageStore,
 )
 from felops.api.knowledge_sources import router
-from felops.domain.ingestion import ChunkingConfig, SourceType
+from felops.domain.ingestion import (
+    ChunkingConfig,
+    IngestionError,
+    IngestionErrorCode,
+    SourceType,
+)
 from felops.ports.ingestion import VisionClient
 from felops.services.ingestion import IngestionPipeline
 from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
@@ -51,18 +56,84 @@ class _FakeVision:
         return "# Scanned Policy\n\nOCR text."
 
 
+class _FailingVision(_FakeVision):
+    def __init__(self) -> None:
+        self.describe_called = False
+
+    async def describe_image(
+        self,
+        image_bytes: bytes,
+        *,
+        mime_type: str = "image/png",
+        context_hint: str | None = None,
+    ) -> str:
+        self.describe_called = True
+        raise IngestionError(
+            IngestionErrorCode.PARSE_FAILED,
+            "Transient vision rate limit",
+            retryable=True,
+        )
+
+
+def _build_digital_pdf_with_image() -> bytes:
+    width, height = 120, 120
+    rgb = bytes([20, 120, 210]) * (width * height)
+    comp = zlib.compress(rgb)
+    content = (
+        b"BT /F1 18 Tf 1 0 0 1 72 720 Tm (Dar Nour Shipping Chart) Tj ET\n"
+        b"BT /F1 11 Tf 1 0 0 1 72 690 Tm "
+        b"(Orders ship within two business days across all regions.) Tj ET\n"
+        b"q 140 0 0 120 72 420 cm /Im1 Do Q\n"
+    )
+    objs = [
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        (
+            f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} "
+            f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
+            f"/Length {len(comp)} >>\nstream\n".encode("ascii")
+            + comp
+            + b"\nendstream"
+        ),
+        b"<< /Type /Pages /Kids [5 0 R] /Count 1 >>",
+        f"<< /Length {len(content)} >>\nstream\n".encode("ascii") + content + b"\nendstream",
+        (
+            b"<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 1 0 R >> /XObject << /Im1 2 0 R >> >> /Contents 4 0 R >>"
+        ),
+        b"<< /Type /Catalog /Pages 3 0 R >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for idx, body in enumerate(objs, start=1):
+        offsets.append(len(out))
+        out.extend(f"{idx} 0 obj\n".encode("ascii") + body + b"\nendobj\n")
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer\n<< /Size {len(objs) + 1} /Root 6 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "ascii"
+        )
+    )
+    return bytes(out)
+
+
 def _build_test_client(
     tmp_path: Path,
     *,
     vision_client: VisionClient | None,
+    kb_dir: Path | None = None,
+    max_pdf_bytes: int = 20 * 1024 * 1024,
 ) -> tuple[TestClient, FakeVectorStore]:
-    mock_app = create_app(MockBackendConfig())
+    mock_app = create_app(MockBackendConfig(kb_dir=kb_dir))
     fetcher = HttpSourceFetcher(
         transport=httpx.ASGITransport(app=mock_app),
         resolver=lambda *a, **k: [(None, None, None, None, ("127.0.0.1", 80))],
         require_https=False,
         allowed_hosts=frozenset({"mock-backend"}),
         allow_private_hosts=frozenset({"mock-backend"}),
+        max_pdf_bytes=max_pdf_bytes,
     )
     vector_store = FakeVectorStore()
     pdf_parser = LightweightPdfParser(
@@ -186,6 +257,118 @@ def test_api_routes_arabic_pdf_fixture_through_vision_ocr(
         assert final == {"status": "failed", "chunks": 0, "error": "parse_failed"}
 
 
+def test_api_ingests_digital_pdf_with_embedded_image_and_persists_image(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", _TOKEN)
+    kb_dir = tmp_path / "kb"
+    (kb_dir / "en").mkdir(parents=True)
+    (kb_dir / "en" / "chart-policy.pdf").write_bytes(_build_digital_pdf_with_image())
+
+    client, vector_store = _build_test_client(tmp_path, vision_client=_FakeVision(), kb_dir=kb_dir)
+    with client:
+        post_resp = client.post(
+            "/workspaces/ws-1/knowledge-sources",
+            json={
+                "source_id": 104,
+                "agent_id": "12",
+                "type": "pdf",
+                "ref": "http://mock-backend/files/en/chart-policy.pdf",
+                "name": "chart-policy.pdf",
+            },
+            headers=_HEADERS,
+        )
+        assert post_resp.status_code == 202
+        final = _wait_final(client, "ws-1", "104")
+        assert final == {"status": "ready", "chunks": 1, "error": None}
+
+    bucket = vector_store._data[("ws-1", "12", "104")]
+    text = next(iter(bucket.values())).payload["text"]
+    assert "Sample chart description." in text
+    saved_images = list((tmp_path / "images" / "ws-1" / "104").glob("*.png"))
+    assert len(saved_images) == 1
+
+
+def test_api_rejects_oversized_pdf_with_validation_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", _TOKEN)
+    client, _ = _build_test_client(tmp_path, vision_client=None, max_pdf_bytes=256)
+
+    with client:
+        post_resp = client.post(
+            "/workspaces/ws-1/knowledge-sources",
+            json={
+                "source_id": 105,
+                "agent_id": "12",
+                "type": "pdf",
+                "ref": "http://mock-backend/files/en/sample-policy.pdf",
+                "name": "sample-policy.pdf",
+            },
+            headers=_HEADERS,
+        )
+        assert post_resp.status_code == 202
+        final = _wait_final(client, "ws-1", "105")
+        assert final == {"status": "failed", "chunks": 0, "error": "validation_error"}
+
+
+def test_api_fails_corrupt_pdf_payload_with_parse_failed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", _TOKEN)
+    kb_dir = tmp_path / "kb"
+    (kb_dir / "en").mkdir(parents=True)
+    (kb_dir / "en" / "corrupt.pdf").write_bytes(b"not-a-valid-pdf-header")
+
+    client, _ = _build_test_client(tmp_path, vision_client=None, kb_dir=kb_dir)
+    with client:
+        post_resp = client.post(
+            "/workspaces/ws-1/knowledge-sources",
+            json={
+                "source_id": 106,
+                "agent_id": "12",
+                "type": "pdf",
+                "ref": "http://mock-backend/files/en/corrupt.pdf",
+                "name": "corrupt.pdf",
+            },
+            headers=_HEADERS,
+        )
+        assert post_resp.status_code == 202
+        final = _wait_final(client, "ws-1", "106")
+        assert final == {"status": "failed", "chunks": 0, "error": "parse_failed"}
+
+
+def test_api_cleans_up_saved_images_when_vision_fails_transiently(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", _TOKEN)
+    kb_dir = tmp_path / "kb"
+    (kb_dir / "en").mkdir(parents=True)
+    (kb_dir / "en" / "chart-policy.pdf").write_bytes(_build_digital_pdf_with_image())
+    vision = _FailingVision()
+
+    client, vector_store = _build_test_client(tmp_path, vision_client=vision, kb_dir=kb_dir)
+    with client:
+        post_resp = client.post(
+            "/workspaces/ws-1/knowledge-sources",
+            json={
+                "source_id": 107,
+                "agent_id": "12",
+                "type": "pdf",
+                "ref": "http://mock-backend/files/en/chart-policy.pdf",
+                "name": "chart-policy.pdf",
+            },
+            headers=_HEADERS,
+        )
+        assert post_resp.status_code == 202
+        final = _wait_final(client, "ws-1", "107")
+        assert final == {"status": "failed", "chunks": 0, "error": "parse_failed"}
+
+    assert vision.describe_called is True
+    assert not (tmp_path / "images" / "ws-1" / "107").exists()
+    assert ("ws-1", "12", "107") not in vector_store._data
+
+
 @pytest.mark.live
 @pytest.mark.asyncio
 async def test_live_vision_ocr_on_arabic_pdf_fixture(tmp_path: Path) -> None:
@@ -196,8 +379,6 @@ async def test_live_vision_ocr_on_arabic_pdf_fixture(tmp_path: Path) -> None:
         vision_cfg = settings.ingestion.vision.to_vision_config()
     except ValueError:
         pytest.skip("INGESTION__VISION__* credentials are not configured")
-    if not os.getenv("INGESTION__VISION__API_KEY") and not settings.ingestion.vision.api_key:
-        pytest.skip("INGESTION__VISION__API_KEY is unset")
 
     from felops.adapters.ingestion.vision import LiteLLMVisionClient
     from felops.domain.ingestion import IngestionSource
@@ -221,3 +402,4 @@ async def test_live_vision_ocr_on_arabic_pdf_fixture(tmp_path: Path) -> None:
         ),
     )
     assert parsed.text.strip()
+    assert any("\u0600" <= ch <= "\u06ff" for ch in parsed.text)
