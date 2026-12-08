@@ -206,7 +206,7 @@ async def test_live_vision_ocr_on_arabic_pdf_fixture(tmp_path: Path) -> None:
         Path(__file__).resolve().parents[2] / "fixtures" / "kb" / "ar" / "sample-policy.ar.pdf"
     )
     parser = LightweightPdfParser(
-        vision_client=LiteLLMVisionClient(**vision_cfg),
+        vision_client=LiteLLMVisionClient(**vision_cfg.to_client_kwargs()),
         image_store=LocalFileImageStore(tmp_path),
     )
     parsed = await parser.parse(

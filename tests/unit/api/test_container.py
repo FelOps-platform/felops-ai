@@ -1,5 +1,6 @@
 """Unit tests for app/container.py and api/deps.py dependencies."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -27,10 +28,11 @@ from felops.api.deps import (
     get_vector_store,
 )
 from felops.api.main import app
-from felops.app.container import Container, init_container
+from felops.app.container import Container, _resolve_vision_client, init_container
 from felops.app.settings import (
     IngestionFetchSettings,
     IngestionImageStoreSettings,
+    IngestionPdfSettings,
     IngestionSettings,
     IngestionVisionSettings,
     Settings,
@@ -43,56 +45,24 @@ from felops.services.ingestion import IngestionPipeline
 from felops.services.message_service import MessageService
 from felops.services.retrieval.dense import DenseRetriever
 
+_ENV_PREFIXES = (
+    "EMBEDDING__",
+    "VECTOR__",
+    "INGESTION__",
+    "LLM__",
+    "PROMPTS__",
+    "AUTH__",
+    "BACKEND__",
+)
+
 
 @pytest.fixture(autouse=True)
 def _isolate_developer_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
-    for key in (
-        "FELOPS_CONFIG_PATH",
-        "EMBEDDING__URL",
-        "EMBEDDING__MODEL_ID",
-        "EMBEDDING__DIM",
-        "EMBEDDING__BATCH_SIZE",
-        "EMBEDDING__TIMEOUT",
-        "EMBEDDING__TRUNCATE",
-        "VECTOR__URL",
-        "VECTOR__API_KEY",
-        "VECTOR__COLLECTION_NAME",
-        "VECTOR__TIMEOUT",
-        "INGESTION__FETCH__TIMEOUT_SECONDS",
-        "INGESTION__FETCH__MAX_BYTES",
-        "INGESTION__FETCH__MAX_PDF_BYTES",
-        "INGESTION__FETCH__REQUIRE_HTTPS",
-        "INGESTION__FETCH__ALLOWED_HOSTS",
-        "INGESTION__FETCH__ALLOW_PRIVATE_HOSTS",
-        "INGESTION__FETCH__ALLOWED_CONTENT_TYPES",
-        "INGESTION__PDF__MAX_PAGES",
-        "INGESTION__PDF__MAX_EXTRACTED_CHARS",
-        "INGESTION__PDF__RENDER_DPI",
-        "INGESTION__VISION__PROVIDER",
-        "INGESTION__VISION__MODEL",
-        "INGESTION__VISION__API_KEY",
-        "INGESTION__VISION__API_BASE",
-        "INGESTION__VISION__TIMEOUT",
-        "INGESTION__VISION__MAX_TOKENS",
-        "INGESTION__VISION__MAX_CONCURRENCY",
-        "INGESTION__IMAGE_STORE__ROOT",
-        "LLM__API_KEY",
-        "LLM__PROVIDER",
-        "LLM__MODEL",
-        "LLM__TIMEOUT",
-        "LLM__TOOLS",
-        "LLM__JSON_MODE",
-        "LLM__MAX_CTX",
-        "PROMPTS__ROOT",
-        "AUTH__BACKEND_IDENTITY_TOKEN",
-        "AUTH__AI_IDENTITY_TOKEN",
-        "BACKEND__URL",
-        "BACKEND__TIMEOUT",
-        "BACKEND__MAX_RUNNING_POLLS",
-        "BACKEND__RUNNING_POLL_INTERVAL",
-    ):
-        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("FELOPS_CONFIG_PATH", raising=False)
+    for key in list(os.environ):
+        if key.startswith(_ENV_PREFIXES):
+            monkeypatch.delenv(key, raising=False)
 
 
 def _capture_graph_build(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
@@ -562,6 +532,113 @@ def test_get_connector_uninitialized_raises():
     req = Request({"type": "http", "app": empty_app})
     with pytest.raises(RuntimeError, match="Connector has not been initialized"):
         get_connector(req)
+
+
+def test_resolve_vision_client_returns_none_when_unset_and_fails_fast_on_placeholder() -> None:
+    unset = Settings(_env_file=None)
+    assert _resolve_vision_client(unset, None) is None
+
+    placeholder = Settings(
+        _env_file=None,
+        ingestion=IngestionSettings(
+            vision=IngestionVisionSettings(
+                provider="gemini",
+                model="gemini-2.5-flash-lite",
+                api_key="changeme",
+            )
+        ),
+    )
+    with pytest.raises(ValueError, match="INGESTION__VISION__API_KEY"):
+        _resolve_vision_client(placeholder, None)
+    with pytest.raises(ValueError, match="INGESTION__VISION__API_KEY"):
+        init_container(settings=placeholder)
+
+
+def test_init_container_forwards_vision_image_store_and_max_extracted_chars(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    explicit_vision = object()
+    explicit_image_store = LocalFileImageStore(tmp_path / "explicit-imgs")
+    settings = Settings(
+        _env_file=None,
+        ingestion=IngestionSettings(
+            pdf=IngestionPdfSettings(max_extracted_chars=123_456),
+        ),
+    )
+
+    container = init_container(
+        settings=settings,
+        vision_client=explicit_vision,  # type: ignore[arg-type]
+        image_store=explicit_image_store,
+    )
+    assert container.ingestion is not None
+    assert container.ingestion.max_extracted_chars == 123_456
+    pdf_parser = container.ingestion.parsers[SourceType.PDF]
+    assert isinstance(pdf_parser, LightweightPdfParser)
+    assert pdf_parser._vision_client is explicit_vision
+    assert pdf_parser._image_store is explicit_image_store
+
+
+@pytest.mark.parametrize(
+    ("setup_fn", "error_pattern"),
+    [
+        (
+            lambda: Settings(_env_file=None, backend={"url": "http://mock-backend:8080"}),
+            "AUTH__AI_IDENTITY_TOKEN",
+        ),
+        (
+            lambda: Settings(
+                _env_file=None,
+                ingestion=IngestionSettings(
+                    vision=IngestionVisionSettings(
+                        provider="gemini",
+                        model="gemini-2.5-flash-lite",
+                        api_key="changeme",
+                    )
+                ),
+            ),
+            "INGESTION__VISION__API_KEY",
+        ),
+        (
+            lambda: Settings(
+                _env_file=None,
+                ingestion=IngestionSettings(
+                    fetch=IngestionFetchSettings(
+                        allowed_hosts=["docs.example"],
+                        allow_private_hosts=["evil.internal"],
+                    )
+                ),
+            ),
+            "allow_private_hosts",
+        ),
+    ],
+)
+def test_init_container_validates_all_configs_before_instantiating_clients(
+    monkeypatch: pytest.MonkeyPatch,
+    setup_fn: object,
+    error_pattern: str,
+) -> None:
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    instantiated: list[str] = []
+
+    def _fail_tei(*args: object, **kwargs: object) -> object:
+        instantiated.append("tei")
+        raise AssertionError("TeiEmbeddingModel should not be instantiated")
+
+    def _fail_qdrant(*args: object, **kwargs: object) -> object:
+        instantiated.append("qdrant")
+        raise AssertionError("QdrantVectorStore should not be instantiated")
+
+    monkeypatch.setattr(container_module, "TeiEmbeddingModel", _fail_tei)
+    monkeypatch.setattr(container_module, "QdrantVectorStore", _fail_qdrant)
+
+    settings = setup_fn()  # type: ignore[operator]
+    with pytest.raises(ValueError, match=error_pattern):
+        init_container(settings=settings)
+    assert instantiated == []
 
 
 def test_importing_container_does_not_load_pdf_vendor_libraries() -> None:

@@ -10,10 +10,19 @@ Merges configuration from:
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, BeforeValidator, Field, StringConstraints
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    SecretStr,
+    StringConstraints,
+    model_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -47,6 +56,9 @@ def resolve_config_path() -> Path:
 
 
 def _blank_to_none(value: Any) -> Any:
+    if isinstance(value, SecretStr):
+        stripped = value.get_secret_value().strip()
+        return SecretStr(stripped) if stripped else None
     if isinstance(value, str):
         stripped = value.strip()
         return stripped or None
@@ -77,6 +89,7 @@ def _is_placeholder(value: str | None) -> bool:
 
 
 OptionalStr = Annotated[str | None, BeforeValidator(_blank_to_none)]
+OptionalSecretStr = Annotated[SecretStr | None, BeforeValidator(_blank_to_none)]
 NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
@@ -87,7 +100,7 @@ class EmbeddingSettings(BaseModel):
     model_id: NonBlankStr
     dim: int = Field(gt=0)
     batch_size: int = Field(gt=0)
-    timeout: float = Field(gt=0)
+    timeout: float = Field(gt=0, allow_inf_nan=False)
     truncate: bool = True
 
     def to_tei_config(self) -> TeiConfig:
@@ -131,7 +144,7 @@ class VectorSettings(BaseModel):
 class IngestionFetchSettings(BaseModel):
     """Safety and resource limits for fetching ingestion URLs."""
 
-    timeout_seconds: float = Field(default=15.0, gt=0)
+    timeout_seconds: float = Field(default=15.0, gt=0, allow_inf_nan=False)
     max_bytes: int = Field(default=1_048_576, gt=0)
     max_pdf_bytes: int = Field(default=20_971_520, gt=0)
     require_https: bool = True
@@ -147,15 +160,23 @@ class IngestionPdfSettings(BaseModel):
     max_extracted_chars: int = Field(default=2_000_000, gt=0)
     render_dpi: int = Field(default=150, ge=72, le=300)
     min_digital_chars: int = Field(default=40, ge=0)
-    arabic_char_ratio: float = Field(default=0.10, gt=0.0, le=1.0)
+    arabic_char_ratio: float = Field(default=0.10, gt=0.0, le=1.0, allow_inf_nan=False)
     arabic_min_chars: int = Field(default=15, ge=1)
-    garbled_char_ratio: float = Field(default=0.15, gt=0.0, le=1.0)
-    scan_image_area_ratio: float = Field(default=0.85, gt=0.0, le=1.0)
+    garbled_char_ratio: float = Field(default=0.15, gt=0.0, le=1.0, allow_inf_nan=False)
+    scan_image_area_ratio: float = Field(default=0.85, gt=0.0, le=1.0, allow_inf_nan=False)
     scan_max_chars: int = Field(default=80, ge=0)
     min_image_px: int = Field(default=64, ge=1)
-    min_image_area_ratio: float = Field(default=0.01, ge=0.0, le=1.0)
+    min_image_area_ratio: float = Field(default=0.01, ge=0.0, le=1.0, allow_inf_nan=False)
     max_images_per_page: int = Field(default=5, ge=0)
     max_images_per_doc: int = Field(default=20, ge=0)
+
+    @model_validator(mode="after")
+    def _validate_scan_thresholds(self) -> IngestionPdfSettings:
+        if self.scan_max_chars < self.min_digital_chars:
+            raise ValueError(
+                "ingestion.pdf.scan_max_chars must be >= ingestion.pdf.min_digital_chars"
+            )
+        return self
 
     def to_pdf_parser_config(self) -> PdfParserConfig:
         """Build ``PdfParserConfig`` from merged YAML + env settings."""
@@ -178,25 +199,20 @@ class IngestionPdfSettings(BaseModel):
         )
 
 
-class IngestionVisionSettings(BaseModel):
-    """External multimodal vision LLM settings for OCR and image description."""
+@dataclass(frozen=True, slots=True)
+class VisionConfig:
+    """Resolved configuration for ``LiteLLMVisionClient``."""
 
-    provider: OptionalStr = None
-    model: OptionalStr = None
-    api_key: OptionalStr = Field(default=None, repr=False)
-    api_base: OptionalStr = None
-    timeout: float = Field(default=45.0, gt=0)
-    max_tokens: int = Field(default=2048, gt=0)
-    max_concurrency: int = Field(default=3, gt=0)
+    provider: str
+    model: str
+    api_key: str = field(repr=False)
+    api_base: str | None = None
+    timeout: float = 45.0
+    max_tokens: int = 2048
+    max_concurrency: int = 3
 
-    def to_vision_config(self) -> dict[str, Any]:
-        """Build keyword arguments for the configured LiteLLM vision client."""
-        if _is_placeholder(self.api_key):
-            raise ValueError("INGESTION__VISION__API_KEY is missing or contains a placeholder")
-        if _is_placeholder(self.provider):
-            raise ValueError("ingestion.vision.provider is missing or contains a placeholder")
-        if _is_placeholder(self.model):
-            raise ValueError("ingestion.vision.model is missing or contains a placeholder")
+    def to_client_kwargs(self) -> dict[str, Any]:
+        """Return keyword arguments suitable for ``LiteLLMVisionClient(**kwargs)``."""
         return {
             "provider": self.provider,
             "model": self.model,
@@ -206,6 +222,72 @@ class IngestionVisionSettings(BaseModel):
             "max_tokens": self.max_tokens,
             "max_concurrency": self.max_concurrency,
         }
+
+
+class IngestionVisionSettings(BaseModel):
+    """External multimodal vision LLM settings for OCR and image description."""
+
+    provider: OptionalStr = None
+    model: OptionalStr = None
+    api_key: OptionalSecretStr = None
+    api_base: OptionalStr = None
+    timeout: float = Field(default=45.0, gt=0, allow_inf_nan=False)
+    max_tokens: int = Field(default=2048, gt=0)
+    max_concurrency: int = Field(default=3, gt=0)
+
+    @property
+    def is_configured(self) -> bool:
+        """Return True when any vision credential or endpoint field is set."""
+        return any(
+            value is not None
+            for value in (self.provider, self.model, self.api_key, self.api_base)
+        )
+
+    @model_validator(mode="after")
+    def _validate_vision_settings(self) -> IngestionVisionSettings:
+        if self.api_base is not None:
+            parsed = urlsplit(self.api_base)
+            if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+                raise ValueError(
+                    "ingestion.vision.api_base must be an http:// or https:// URL"
+                )
+        if not self.is_configured:
+            return self
+        missing: list[str] = []
+        if self.provider is None:
+            missing.append("provider")
+        if self.model is None:
+            missing.append("model")
+        if self.api_key is None:
+            missing.append("api_key")
+        if missing:
+            raise ValueError(
+                "Partial ingestion.vision configuration is invalid; missing: "
+                + ", ".join(missing)
+            )
+        return self
+
+    def to_vision_config(self) -> VisionConfig:
+        """Build ``VisionConfig`` for the configured LiteLLM vision client."""
+        raw_api_key = self.api_key.get_secret_value() if self.api_key is not None else None
+        if _is_placeholder(raw_api_key):
+            raise ValueError("INGESTION__VISION__API_KEY is missing or contains a placeholder")
+        if _is_placeholder(self.provider):
+            raise ValueError("ingestion.vision.provider is missing or contains a placeholder")
+        if _is_placeholder(self.model):
+            raise ValueError("ingestion.vision.model is missing or contains a placeholder")
+        assert raw_api_key is not None
+        assert self.provider is not None
+        assert self.model is not None
+        return VisionConfig(
+            provider=self.provider,
+            model=self.model,
+            api_key=raw_api_key,
+            api_base=self.api_base,
+            timeout=self.timeout,
+            max_tokens=self.max_tokens,
+            max_concurrency=self.max_concurrency,
+        )
 
 
 class IngestionImageStoreSettings(BaseModel):
@@ -238,7 +320,7 @@ class LLMSettings(BaseModel):
     api_key: OptionalStr = None
     provider: OptionalStr = None
     model: OptionalStr = None
-    timeout: float = Field(default=30.0, gt=0)
+    timeout: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     tools: bool = True
     json_mode: bool = True
     max_ctx: int = Field(default=131_072, gt=0)
@@ -286,9 +368,9 @@ class BackendSettings(BaseModel):
     """Outbound Backend API configuration and tool-call settings."""
 
     url: OptionalStr = None
-    timeout: float = Field(default=10.0, gt=0)
+    timeout: float = Field(default=10.0, gt=0, allow_inf_nan=False)
     max_running_polls: int = Field(default=5, ge=0)
-    running_poll_interval: float = Field(default=0.5, gt=0)
+    running_poll_interval: float = Field(default=0.5, gt=0, allow_inf_nan=False)
 
     def to_backend_connector_config(
         self, *, ai_identity_token: str | None
