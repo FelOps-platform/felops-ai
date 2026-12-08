@@ -56,18 +56,27 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `persona` and `wizard_block` ([`reasoner.py`](../src/felops/orchestrator/nodes/reasoner.py)); no
   node loads `router.md` or `responder.md`.
 - **Tool domain, defined but not yet wired into graph nodes** ([`domain/tools.py`](../src/felops/domain/tools.py)):
-  `SideEffectClass`, `ToolSpec`, `ExecutionScope`, `ToolCallRequest`, `ToolResult`, `ToolError`,
-  `mock_preview_write`, the pure `effective_tools(P, S)` (task 1.11) and the `CatalogSnapshot` loader
-  schema (task 1.12).
+  `SideEffectClass`, `ToolSpec`, `ToolOutcome`, `ExecutionScope`, `ToolCallRequest`,
+  `ToolResult`, `ToolError`, `mock_preview_write`, the pure `effective_tools(P, S)` (task 1.11),
+  and the `CatalogSnapshot` loader schema (task 1.12).
+- **Tool registry** ([`tool_registry.py`](../src/felops/services/tool_registry.py), [`agent.py`](../src/felops/domain/agent.py), [`customer_support.json`](../config/subagents/customer_support.json)):
+  `ToolRegistry` (task 2.1) loads the sub-agent manifests (`SubAgentSpec`), derives the effective
+  tool set `E_s = P_s ∩ S` for usable tools, and validates call arguments against each tool's
+  JSON Schema. Not wired into [`container.py`](../src/felops/app/container.py) yet.
+- **Executor** ([`executor.py`](../src/felops/services/executor.py)):
+  `Executor` v0 (task 2.2) validates arguments against the catalog, requires an explicit
+  `ExecutionScope` (no fake default ids), builds catalog-verified `ToolCallRequest` payloads
+  through `Connector.call`, mocks side-effecting preview writes, and emits best-effort
+  `tool.started` / `tool.completed` events. It retries only non-terminal Backend failures
+  (`backend_timeout`, `backend_unavailable`, `execution_in_progress`) with the same `idem_key`;
+  terminal provider errors are the Backend's retry responsibility, and a duplicate key replays the
+  stored result/error. Authorization (the effective-set allowlist) remains upstream in
+  `policy_check`; no graph node calls the executor yet.
 - **Backend connector** ([`connector/backend.py`](../src/felops/adapters/connector/backend.py)):
   `BackendConnector` implements the `Connector` port over `POST /internal/workspaces/{workspace_id}/tools/call`
   with `AUTH__AI_IDENTITY_TOKEN`, omits `conversationId` for preview reads, and polls bounded `202 running`
   responses with the same `idempotencyKey` ([#148](https://github.com/FelOps-platform/felops-ai/issues/148)).
   The direct `McpConnector` and `MOCK_MCP_URL` path have been removed.
-- **Tool registry** ([`tool_registry.py`](../src/felops/services/tool_registry.py), [`agent.py`](../src/felops/domain/agent.py), [`customer_support.json`](../config/subagents/customer_support.json)):
-  `ToolRegistry` (task 2.1) loads the sub-agent manifests (`SubAgentSpec`), derives the effective
-  tool set `E_s = P_s ∩ S` for usable tools, and validates call arguments against each tool's
-  JSON Schema. Not wired into [`container.py`](../src/felops/app/container.py) yet.
 - **Policy engine** ([`policy.py`](../src/felops/services/policy.py), [`domain/policy.py`](../src/felops/domain/policy.py), [`ports/policy.py`](../src/felops/ports/policy.py)):
   `PolicyEngine` v1 (tasks 2.3 and 3.3) implements the `PolicyEvaluator` port, evaluates proposed
   tool calls against `ToolRegistry.effective_for` (`DENY` outside `E_s` or on missing
