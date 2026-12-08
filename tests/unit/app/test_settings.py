@@ -81,8 +81,8 @@ def test_loads_defaults_from_default_yaml() -> None:
     assert settings.auth.ai_identity_token is None
     assert settings.backend.url is None
     assert settings.backend.timeout == 10.0
-    assert settings.backend.max_running_polls == 3
-    assert settings.backend.running_poll_interval == 0.25
+    assert settings.backend.max_running_polls == 5
+    assert settings.backend.running_poll_interval == 0.5
 
 
 def test_dotenv_and_env_override_yaml_defaults(
@@ -205,8 +205,8 @@ def test_empty_env_preserves_yaml_defaults_and_whitespace_normalizes_to_none(
     assert settings.auth.ai_identity_token is None
     assert settings.backend.url is None
     assert settings.backend.timeout == 10.0
-    assert settings.backend.max_running_polls == 3
-    assert settings.backend.running_poll_interval == 0.25
+    assert settings.backend.max_running_polls == 5
+    assert settings.backend.running_poll_interval == 0.5
 
 
 def test_prompts_resolve_root_supports_absolute_and_repo_relative_paths(
@@ -268,8 +268,8 @@ def test_legacy_flat_env_names_are_ignored(monkeypatch: pytest.MonkeyPatch) -> N
     assert settings.auth.ai_identity_token is None
     assert settings.backend.url is None
     assert settings.backend.timeout == 10.0
-    assert settings.backend.max_running_polls == 3
-    assert settings.backend.running_poll_interval == 0.25
+    assert settings.backend.max_running_polls == 5
+    assert settings.backend.running_poll_interval == 0.5
 
 
 def test_ingestion_fetch_nested_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -334,5 +334,8 @@ def test_backend_connector_config_rejects_missing_or_placeholder_ai_token(
 def test_backend_connector_config_rejects_missing_url() -> None:
     settings = Settings(_env_file=None)
 
+    assert settings.backend.timeout == 10.0
+    assert settings.backend.max_running_polls == 5
+    assert settings.backend.running_poll_interval == 0.5
     with pytest.raises(ValueError, match="BACKEND__URL"):
         settings.backend.to_backend_connector_config(ai_identity_token="dev_ai_token")

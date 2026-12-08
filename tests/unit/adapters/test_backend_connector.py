@@ -294,14 +294,23 @@ async def test_inbound_backend_token_is_rejected_and_secret_not_leaked_in_repr()
 async def test_call_does_not_log_bearer_token_or_arguments(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    app = _backend_app()
+    app = _backend_app(
+        failures={
+            "lookup_order": {
+                "code": "provider_error",
+                "message": "Shopify 503",
+                "retryable": True,
+            }
+        }
+    )
     adapter, client = await _open_connector(app)
-    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.INFO)
     try:
         await adapter.call(
             _make_request(
                 "send_invoice",
                 "quickbooks",
+                call_id="call_log_ok",
                 arguments={
                     "invoice_number": "INV-2210",
                     "amount": 349.0,
@@ -311,11 +320,27 @@ async def test_call_does_not_log_bearer_token_or_arguments(
             ),
             _WS1,
         )
+        await adapter.call(
+            _make_request(
+                "lookup_order",
+                "shopify",
+                call_id="call_log_fail",
+                arguments={"order_number": "#1042"},
+                idem_key="idem-log-fail",
+            ),
+            _WS1,
+        )
     finally:
         await client.aclose()
 
     assert _AI_TOKEN not in caplog.text
     assert "sara.ali@example.com" not in caplog.text
+    assert "workspace_id=ws-1" in caplog.text
+    assert "call_id=call_log_ok" in caplog.text
+    assert "tool_id=send_invoice" in caplog.text
+    assert "status=succeeded" in caplog.text
+    assert "call_id=call_log_fail" in caplog.text
+    assert "error_code=provider_error" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -365,45 +390,8 @@ async def test_202_running_exhausting_polls_returns_retryable_failure_never_succ
 
 
 # ---------------------------------------------------------------------------
-# Approval resume and preview flows (AC #4, #5)
+# Preview flows (AC #5)
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_approval_gate_defers_backend_call_until_approved_resume() -> None:
-    app = _backend_app()
-    adapter, client = await _open_connector(app)
-    try:
-        # While approval is pending, no Backend execution call occurs.
-        assert app.state.mock_backend.tool_calls == []
-
-        # After approval resumes from checkpoint, the exact call hits the Backend route.
-        resumed = _make_request(
-            "refund_order",
-            "shopify",
-            agent_id="12",
-            conversation_id="456",
-            call_id="call_refund_1",
-            arguments={
-                "order_number": "#1042",
-                "amount": 120.0,
-                "reason": "damaged_on_arrival",
-            },
-            idem_key="idem-approved-refund-1",
-            side_effect_class=SideEffectClass.SIDE_EFFECTING,
-        )
-        result = await adapter.call(resumed, _WS1)
-    finally:
-        await client.aclose()
-
-    assert result.status == "succeeded"
-    assert result.data is not None
-    assert result.data["refund_id"] == "RFD-3081"
-    recorded = app.state.mock_backend.tool_calls
-    assert len(recorded) == 1
-    assert recorded[0]["callId"] == "call_refund_1"
-    assert recorded[0]["conversationId"] == 456
-    assert recorded[0]["idempotencyKey"] == "idem-approved-refund-1"
 
 
 @pytest.mark.asyncio

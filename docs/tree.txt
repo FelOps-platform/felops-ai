@@ -39,8 +39,9 @@ felops-ai/
     │   ├── workspace.py      # P0·0.3 — WorkspaceContext, NameSpace (§2.3)
     │   ├── agent.py          # P0·0.3 — AgentRef, constant customer_support
     │   ├── state.py          # P0·0.3 — AgentState (§6.1)
-    │   └── events.py         # P0·0.3 — event envelope (§7.2)
-    │   # grows: policy P2 · jobs P3 · model_policy P9 (tools.py covers P1 + #148 ToolCallRequest)
+    │   ├── events.py         # P0·0.3 — event envelope (§7.2)
+    │   └── policy.py         # P2·2.3 — PolicyDecision, Decision (§4 Policy)
+    │   # grows: jobs P3 · model_policy P9 (tools.py covers P1 + #148 ToolCallRequest)
     │
     ├── ports/                # Protocols only (§5.1). The swap points. Import-linter anchor.
     │   ├── llm.py            # P0·0.4 — LLMProvider
@@ -48,9 +49,10 @@ felops-ai/
     │   ├── vector.py         # P0·0.5 — VectorStore
     │   ├── embedding.py      # P0·0.5 — EmbeddingModel
     │   ├── connector.py      # P0·0.6, #148 — Connector (Backend REST call, idem_key required for all calls)
-    │   └── memory.py         # P0·0.6 — MemoryStore
+    │   ├── memory.py         # P0·0.6 — MemoryStore
+    │   └── policy.py         # P2·2.3 — PolicyEvaluator (§4 Policy, §5.1)
     │   # grows: retrieval, parsing P1 · repos P2 · guardrails P4 · rerank P8 · subagents P9 ·
-    │   # service Protocols (tool_registry, policy, executor, planner, verifier, conversation) as each service lands
+    │   # service Protocols (tool_registry, executor, planner, verifier, conversation) as each service lands
     │
     ├── adapters/             # vendor SDKs live here only. Swap = new subfolder + config line.
     │   ├── connector/        # P1·1.10, #148 — BackendConnector (REST /internal/.../tools/call)
@@ -61,8 +63,9 @@ felops-ai/
     │
     ├── services/             # the §4 modules. One file each. Import ports + domain only.
     │   │                     # services reach each other only through port Protocols, wired in the container.
-    │   └── model_gateway.py  # P0 — one provider, direct (plan §5 map) · v1 P5 · tiers P8
-    │   # grows: ingestion P1 · tool_registry, policy, executor P2 · planner, verifier P3 ·
+    │   ├── model_gateway.py  # P0 — one provider, direct (plan §5 map) · v1 P5 · tiers P8
+    │   └── policy.py         # P2·2.3 / P3·3.3 — PolicyEngine v1 (allowlist + requires_approval, §4 Policy)
+    │   # grows: ingestion P1 · tool_registry, executor P2 · planner, verifier P3 ·
     │   # memory, conversation, guardrails, prompt_registry P4 · subagents P9
     │
     ├── orchestrator/         # LangGraph (§6). Imports ports + domain ONLY — enforced.

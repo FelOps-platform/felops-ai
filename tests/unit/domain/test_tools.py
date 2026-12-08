@@ -257,3 +257,16 @@ def test_mock_preview_write_mocks_writes_and_rejects_reads_or_deprecated() -> No
         mock_preview_write(read_spec, {})
     with pytest.raises(ValueError, match="deprecated"):
         mock_preview_write(deprecated_write, {})
+
+
+def test_tool_call_request_requires_side_effect_class() -> None:
+    with pytest.raises(ValidationError):
+        ToolCallRequest(  # type: ignore[call-arg]
+            agent_id="12",
+            conversation_id="456",
+            call_id="call_1",
+            connector_id="shopify",
+            tool_id="refund_order",
+            arguments={"order_number": "#1042"},
+            idem_key="idem-missing-class",
+        )

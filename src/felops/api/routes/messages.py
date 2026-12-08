@@ -10,12 +10,17 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 
-from felops.api.deps import get_message_service, get_workspace_context
+from felops.api.deps import (
+    ConversationIdPath,
+    clean_path_id,
+    get_message_service,
+    get_workspace_context,
+)
 from felops.api.schemas.messages import SubmitMessageRequest, SubmitMessageResponse
 from felops.domain.job import JobSender
-from felops.domain.workspace import WorkspaceContext, coerce_domain_id
+from felops.domain.workspace import WorkspaceContext
 from felops.services.message_service import (
     ConversationBusy,
     DuplicateIdempotencyKey,
@@ -26,23 +31,10 @@ from felops.services.message_service import (
 router = APIRouter()
 
 
-def _clean_id(value: str, name: str) -> str:
-    """Strip an id-like path/header value; blank → 400."""
-    try:
-        return coerce_domain_id(value)
-    except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"{name} must not be blank.",
-        ) from None
-
-
 async def _build_submit_command(
     body: SubmitMessageRequest,
     workspace: Annotated[WorkspaceContext, Depends(get_workspace_context)],
-    conversation_id: Annotated[
-        str, Path(description="Conversation identifier", min_length=1, max_length=255)
-    ],
+    conversation_id: ConversationIdPath,
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", max_length=255)] = None,
 ) -> SubmitMessageCommand:
     if idempotency_key is None:
@@ -52,8 +44,8 @@ async def _build_submit_command(
         )
     return SubmitMessageCommand(
         workspace=workspace,
-        conversation_id=_clean_id(conversation_id, "conversation_id"),
-        idempotency_key=_clean_id(idempotency_key, "Idempotency-Key"),
+        conversation_id=clean_path_id(conversation_id, "conversation_id"),
+        idempotency_key=clean_path_id(idempotency_key, "Idempotency-Key"),
         agent_id=body.agent_id,
         channel=body.channel,
         content=body.content,

@@ -31,13 +31,13 @@ Backend ADR-0004 records the options. A: the AI Service calls the MCP server dir
 
 ### Trade-offs and risks
 
-- **Implemented in #148:** `BackendConnector` (`src/felops/adapters/connector/backend.py`) calls `POST /internal/workspaces/{workspace_id}/tools/call` with `AUTH__AI_IDENTITY_TOKEN`, `mocks/mock_backend/app.py` serves that same endpoint in dev, and the direct `McpConnector` / `mocks/mock_mcp/` path has been removed.
+- **Partially implemented in #148 (in progress):** `BackendConnector` (`src/felops/adapters/connector/backend.py`) calls `POST /internal/workspaces/{workspace_id}/tools/call` with `AUTH__AI_IDENTITY_TOKEN`, `mocks/mock_backend/app.py` serves that same endpoint in dev, `container.connector` wires it, and the direct `McpConnector` / `mocks/mock_mcp/` path has been removed. However, **nothing in `orchestrator/` or `api/` calls `container.connector` yet**; end-to-end tool execution and approval resume remain open until `ToolRegistry`, `PolicyEngine`, and `Executor` land (#131–#136, task 2.4).
 - The Backend carries provider latency and failures (Backend ADR-0004).
 - If `202 running` persists beyond `backend.max_running_polls` same-key polls, `BackendConnector` returns `execution_in_progress` (`retryable=True`) rather than treating a running duplicate as terminal success.
 
 ## Follow-ups
 
-- [#148](https://github.com/FelOps-platform/felops-ai/issues/148) (implemented): added `BackendConnector`, the Mock Backend's tool-call route, `BACKEND__URL` / `AUTH__AI_IDENTITY_TOKEN` settings, retired `McpConnector` and `mocks/mock_mcp/`, and updated the design doc and plan.
+- [#148](https://github.com/FelOps-platform/felops-ai/issues/148) (in progress): `BackendConnector`, the Mock Backend's tool-call route, `BACKEND__URL` / `AUTH__AI_IDENTITY_TOKEN` settings, `container.connector`, and the design/plan doc updates have landed, and `McpConnector` / `mocks/mock_mcp/` have been retired; wiring a runtime caller into `orchestrator/` (`ToolRegistry`, `PolicyEngine`, `Executor`, `approval_gate` in #131–#136 / task 2.4) remains open.
 - Align with the Backend team if a dedicated execution-status polling route or `202 running` expectation changes beyond same-key `tools/call` polling.
 
 ## References

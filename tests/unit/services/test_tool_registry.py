@@ -164,9 +164,7 @@ def test_deprecated_tool_is_dropped_from_the_effective_set() -> None:
 
 def test_tool_missing_from_the_catalog_is_dropped() -> None:
     payload = _catalog_payload()
-    payload["tools"] = [
-        tool for tool in payload["tools"] if tool["tool_id"] != "send_invoice"
-    ]
+    payload["tools"] = [tool for tool in payload["tools"] if tool["tool_id"] != "send_invoice"]
     registry = ToolRegistry(CatalogSnapshot.model_validate(payload), _manifest())
 
     effective = registry.effective_for(AgentRef(agent_id="agent-1"), _config(*_TOOL_IDS))
@@ -178,21 +176,20 @@ def test_tool_missing_from_the_catalog_is_dropped() -> None:
 def test_apply_catalog_replaces_the_snapshot_atomically() -> None:
     registry = _registry()
     payload = _catalog_payload()
-    payload["tools"] = [
-        tool for tool in payload["tools"] if tool["tool_id"] != "refund_order"
-    ]
+    payload["tools"] = [tool for tool in payload["tools"] if tool["tool_id"] != "refund_order"]
 
     registry.apply_catalog(payload)
 
     assert registry.get("refund_order") is None
     agent_ref = AgentRef(agent_id="agent-1")
-    assert registry.effective_for(agent_ref, _config(*_TOOL_IDS)) == _TOOL_IDS - {
-        "refund_order"
-    }
+    assert registry.effective_for(agent_ref, _config(*_TOOL_IDS)) == _TOOL_IDS - {"refund_order"}
 
-    with pytest.raises(ValidationError):
-        registry.apply_catalog({})
+    invalid = _catalog_payload()
+    invalid["tools"][0]["parameters"] = {"type": "not-a-json-schema-type"}
+    with pytest.raises(ValueError, match="invalid JSON Schema"):
+        registry.apply_catalog(invalid)
     assert registry.get("lookup_order") is not None
+    assert registry.get("refund_order") is None
 
 
 def test_invalid_json_schema_is_rejected_at_load() -> None:
@@ -200,6 +197,18 @@ def test_invalid_json_schema_is_rejected_at_load() -> None:
     payload["tools"][0]["parameters"] = {"type": "not-a-json-schema-type"}
 
     with pytest.raises(ValueError, match="invalid JSON Schema"):
+        ToolRegistry(CatalogSnapshot.model_validate(payload), _manifest())
+
+
+@pytest.mark.parametrize(
+    ("ref", "reason"),
+    [("#/$defs/missing", "unresolvable"), ("https://example.invalid/s.json", "non-local")],
+)
+def test_broken_schema_ref_is_rejected_at_load(ref: str, reason: str) -> None:
+    payload = _catalog_payload()
+    payload["tools"][0]["parameters"] = {"$ref": ref}
+
+    with pytest.raises(ValueError, match=f"{reason} \\$ref"):
         ToolRegistry(CatalogSnapshot.model_validate(payload), _manifest())
 
 
@@ -224,9 +233,7 @@ def test_validate_args_reports_missing_required_field() -> None:
 
 
 def test_validate_args_rejects_additional_properties() -> None:
-    errors = _registry().validate_args(
-        _call("lookup_order", order_number="#1042", surprise="nope")
-    )
+    errors = _registry().validate_args(_call("lookup_order", order_number="#1042", surprise="nope"))
 
     assert any("surprise" in error for error in errors)
 

@@ -18,6 +18,7 @@ from felops.adapters.vector import QdrantVectorStore
 from felops.api.deps import (
     get_connector,
     get_embedding_model,
+    get_event_bus,
     get_graph,
     get_message_service,
     get_vector_store,
@@ -27,15 +28,14 @@ from felops.app.container import Container, init_container
 from felops.app.settings import IngestionFetchSettings, IngestionSettings, Settings
 from felops.orchestrator.graph import make_thread_config
 from felops.ports.prompts import PromptScope
+from felops.services.event_bus import EventBus
 from felops.services.ingestion import IngestionPipeline
 from felops.services.message_service import MessageService
 from felops.services.retrieval.dense import DenseRetriever
 
 
 @pytest.fixture(autouse=True)
-def _isolate_developer_dotenv(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def _isolate_developer_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     for key in (
         "FELOPS_CONFIG_PATH",
@@ -103,9 +103,22 @@ def test_init_container(monkeypatch: pytest.MonkeyPatch):
     assert isinstance(container.graph, CompiledStateGraph)
     assert container.graph.checkpointer is container.checkpointer
     assert isinstance(container.message_service, MessageService)
+    assert isinstance(container.event_bus, EventBus)
+    assert container.message_service.event_bus is container.event_bus
     assert container.embedding is None
     assert container.vector_store is None
     assert container.ingestion is None
+
+
+def test_init_container_uses_injected_event_bus(monkeypatch: pytest.MonkeyPatch) -> None:
+    event_bus = EventBus()
+    container = init_container(
+        settings=_unconfigured_settings(monkeypatch),
+        event_bus=event_bus,
+    )
+
+    assert container.event_bus is event_bus
+    assert container.message_service.event_bus is event_bus
 
 
 def test_init_container_without_api_key_keeps_llm_none_and_wires_file_prompts(
@@ -428,6 +441,24 @@ def test_get_message_service_missing_service_raises():
     req = Request({"type": "http", "app": partial_app})
     with pytest.raises(RuntimeError, match="MessageService has not been initialized"):
         get_message_service(req)
+
+
+def test_get_event_bus_dependency():
+    event_bus = EventBus()
+    partial_app = FastAPI()
+    partial_app.state.container = SimpleNamespace(event_bus=event_bus)
+    req = Request({"type": "http", "app": partial_app})
+
+    assert get_event_bus(req) is event_bus
+
+
+def test_get_event_bus_missing_from_container_raises():
+    partial_app = FastAPI()
+    partial_app.state.container = SimpleNamespace(event_bus=None)
+    req = Request({"type": "http", "app": partial_app})
+
+    with pytest.raises(RuntimeError, match="EventBus has not been initialized"):
+        get_event_bus(req)
 
 
 def test_init_container_wires_backend_connector_and_closes_on_shutdown(

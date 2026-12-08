@@ -199,8 +199,8 @@ class BackendSettings(BaseModel):
 
     url: OptionalStr = None
     timeout: float = Field(default=10.0, gt=0)
-    max_running_polls: int = Field(default=3, ge=0)
-    running_poll_interval: float = Field(default=0.25, gt=0)
+    max_running_polls: int = Field(default=5, ge=0)
+    running_poll_interval: float = Field(default=0.5, gt=0)
 
     def to_backend_connector_config(
         self, *, ai_identity_token: str | None

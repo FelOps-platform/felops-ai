@@ -202,7 +202,7 @@ A duplicate still running returns `202`:
 6. A built-in `401` Auth error marks the connection `invalid`, sets `failed`, sets `finishedAt`, and returns the error code `connector_not_connected`. A call to a connector that is not connected returns the same code.
 7. The Backend handles transient errors and retries with backoff against external providers. If retries are exhausted or non-retryable, it sets `failed`, sets `finishedAt`, and returns the error with `status = failed`.
 
-Execution create, credential fetch, provider call, internal MCP/connector transport, retry handling, verification, and status update are internal Backend steps. No service endpoint exposes credentials or the custom request configuration. The Backend verifies the execution against the provider and returns the verified outcome (`succeeded` with result or `failed` with error); the AI Service consumes this outcome directly, then emits the assistant message (§3.4).
+Execution create, credential fetch, provider call, retry handling, verification, and status update are internal Backend steps. No service endpoint exposes credentials or the custom request configuration. The Backend verifies the execution against the provider and returns the verified outcome (`succeeded` with result or `failed` with error); the AI Service consumes this outcome directly, then emits the assistant message (§3.4).
 
 ### 4.3 Idempotency
 
@@ -288,6 +288,7 @@ Authorization: Bearer <BACKEND_IDENTITY_TOKEN>
 
 ```jsonc
 {
+  "source_id": 101,
   "agent_id": 12,
   "type": "url | text | txt | pdf | docx",
   "ref": "string",
@@ -298,11 +299,11 @@ Authorization: Bearer <BACKEND_IDENTITY_TOKEN>
 **Response `202`:**
 
 ```jsonc
-{ "source_id": "src_101", "status": "processing" }
+{ "source_id": 101, "status": "processing" }
 ```
 
 - `ref` is the website URL for `url`, the text itself for `text`, and a short-lived presigned S3 URL for files. The AI Service has no S3 credentials.
-- The Backend does not send a source id. The AI Service creates `source_id` and the Backend stores it.
+- `source_id` is a required positive integer assigned by the Backend. The AI Service does not create source IDs; it echoes the supplied ID in the response and uses its normalized string form internally.
 - A source belongs to exactly one agent. To attach the same content to several agents, the Backend sends one request per agent.
 - The AI Service parses, chunks, embeds, and writes vectors to Qdrant under `workspace_id`, `agent_id` and `source_id`.
 
@@ -312,8 +313,8 @@ sequenceDiagram
   participant AI as AI Service
   participant Qdrant
 
-  API->>AI: POST /workspaces/{workspace_id}/knowledge-sources (ref)
-  AI-->>API: 202 source_id, processing
+  API->>AI: POST /workspaces/{workspace_id}/knowledge-sources (source_id, ref)
+  AI-->>API: 202 same source_id, processing
   AI->>AI: fetch, parse, chunk, embed
   AI->>Qdrant: write vectors
   AI->>API: webhook ingestion.status
@@ -327,7 +328,7 @@ The AI Service reports status with the `ingestion.status` webhook (§9). `GET /w
 { "status": "processing | ready | failed", "chunks": 42, "error": "string | null" }
 ```
 
-The webhook `data` carries `source_id`, `agent_id`, `status`, `chunks`, and an error code. `fetch_failed` means the URL failed or expired.
+The webhook `data` carries the integer `source_id`, `agent_id`, `status`, `chunks`, and an error code. `fetch_failed` means the URL failed or expired.
 
 ```http
 POST /workspaces/{workspace_id}/knowledge-sources/{source_id}/retry
