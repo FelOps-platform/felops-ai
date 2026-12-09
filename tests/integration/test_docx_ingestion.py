@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import os
+import io
 import time
 from pathlib import Path
 
 import httpx
 import pytest
+from docx import Document
+from docx.shared import Inches
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from mocks.mock_backend.app import MockBackendConfig, create_app
@@ -30,6 +32,11 @@ from felops.ports.ingestion import VisionClient
 from felops.services.ingestion import IngestionPipeline
 from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
 from tests.fakes.retrieval import FakeEmbeddingModel, FakeVectorStore
+from tests.support.docx_builder import (
+    build_en_sample_policy_docx,
+    doc_to_bytes,
+    make_png_bytes,
+)
 
 _TOKEN = "test-backend-token"
 _HEADERS = {"Authorization": f"Bearer {_TOKEN}"}
@@ -108,6 +115,7 @@ def _build_test_client(
         parsers={SourceType.DOCX: docx_parser},
         image_store=image_store,
         max_binary_bytes=max_docx_bytes,
+        max_binary_bytes_by_type={SourceType.DOCX: max_docx_bytes},
     )
     service = KnowledgeSourceService(store=InMemorySourceStore(), pipeline=pipeline)
     test_app = FastAPI()
@@ -235,23 +243,194 @@ def test_api_docx_mid_parse_vision_failure_cleans_up_images(
     assert not (tmp_path / "images" / "ws-1" / "203").exists()
 
 
+def test_api_docx_oversized_returns_validation_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", _TOKEN)
+    client, _ = _build_test_client(tmp_path, vision_client=None, max_docx_bytes=128)
+
+    with client:
+        post_resp = client.post(
+            "/workspaces/ws-1/knowledge-sources",
+            json={
+                "source_id": 204,
+                "agent_id": 12,
+                "type": "docx",
+                "ref": "http://mock-backend/files/en/sample-policy.docx",
+                "name": "sample-policy.docx",
+            },
+            headers=_HEADERS,
+        )
+        assert post_resp.status_code == 202
+        final = _wait_final(client, "ws-1", "204")
+        assert final == {"status": "failed", "chunks": 0, "error": "validation_error"}
+
+
+def test_api_docx_corrupt_non_zip_payload_returns_parse_failed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", _TOKEN)
+    kb_dir = tmp_path / "kb"
+    (kb_dir / "en").mkdir(parents=True)
+    (kb_dir / "en" / "corrupt.docx").write_bytes(b"not a valid zip archive")
+    client, _ = _build_test_client(tmp_path, vision_client=None, kb_dir=kb_dir)
+
+    with client:
+        post_resp = client.post(
+            "/workspaces/ws-1/knowledge-sources",
+            json={
+                "source_id": 205,
+                "agent_id": 12,
+                "type": "docx",
+                "ref": "http://mock-backend/files/en/corrupt.docx",
+                "name": "corrupt.docx",
+            },
+            headers=_HEADERS,
+        )
+        assert post_resp.status_code == 202
+        final = _wait_final(client, "ws-1", "205")
+        assert final == {"status": "failed", "chunks": 0, "error": "parse_failed"}
+
+
+def test_api_docx_image_only_without_vision_fails_and_with_vision_indexes_ocr(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", _TOKEN)
+    kb_dir = tmp_path / "kb"
+    (kb_dir / "en").mkdir(parents=True)
+    doc = Document()
+    doc.add_picture(io.BytesIO(make_png_bytes(160, 96, label="Scan")), width=Inches(2.0))
+    (kb_dir / "en" / "image-only.docx").write_bytes(doc_to_bytes(doc))
+
+    no_vision_client, _ = _build_test_client(
+        tmp_path / "no-vision", vision_client=None, kb_dir=kb_dir
+    )
+    with no_vision_client:
+        post_resp = no_vision_client.post(
+            "/workspaces/ws-1/knowledge-sources",
+            json={
+                "source_id": 206,
+                "agent_id": 12,
+                "type": "docx",
+                "ref": "http://mock-backend/files/en/image-only.docx",
+                "name": "image-only.docx",
+            },
+            headers=_HEADERS,
+        )
+        assert post_resp.status_code == 202
+        final = _wait_final(no_vision_client, "ws-1", "206")
+        assert final == {"status": "failed", "chunks": 0, "error": "parse_failed"}
+
+    vision = _FakeVision()
+    vision_client, vector_store = _build_test_client(
+        tmp_path / "with-vision", vision_client=vision, kb_dir=kb_dir
+    )
+    with vision_client:
+        post_resp = vision_client.post(
+            "/workspaces/ws-1/knowledge-sources",
+            json={
+                "source_id": 207,
+                "agent_id": 12,
+                "type": "docx",
+                "ref": "http://mock-backend/files/en/image-only.docx",
+                "name": "image-only.docx",
+            },
+            headers=_HEADERS,
+        )
+        assert post_resp.status_code == 202
+        final = _wait_final(vision_client, "ws-1", "207")
+        assert final["status"] == "ready"
+        assert final["chunks"] >= 1
+        assert final["error"] is None
+
+    assert vision.ocr_calls == 1
+    assert vision.describe_calls == 0
+    bucket = vector_store._data[("ws-1", "12", "207")]
+    combined_text = "\n".join(item.payload["text"] for item in bucket.values())
+    assert "# Scanned Policy" in combined_text
+    assert "OCR text." in combined_text
+
+
+def test_api_docx_empty_document_returns_empty_content(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", _TOKEN)
+    kb_dir = tmp_path / "kb"
+    (kb_dir / "en").mkdir(parents=True)
+    (kb_dir / "en" / "empty.docx").write_bytes(doc_to_bytes(Document()))
+    client, _ = _build_test_client(tmp_path, vision_client=None, kb_dir=kb_dir)
+
+    with client:
+        post_resp = client.post(
+            "/workspaces/ws-1/knowledge-sources",
+            json={
+                "source_id": 208,
+                "agent_id": 12,
+                "type": "docx",
+                "ref": "http://mock-backend/files/en/empty.docx",
+                "name": "empty.docx",
+            },
+            headers=_HEADERS,
+        )
+        assert post_resp.status_code == 202
+        final = _wait_final(client, "ws-1", "208")
+        assert final == {"status": "failed", "chunks": 0, "error": "empty_content"}
+
+
+def test_api_docx_opaque_octet_stream_url_succeeds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", _TOKEN)
+    kb_dir = tmp_path / "kb"
+    (kb_dir / "en").mkdir(parents=True)
+    (kb_dir / "en" / "opaque-docx-blob").write_bytes(build_en_sample_policy_docx())
+    vision = _FakeVision()
+    client, vector_store = _build_test_client(tmp_path, vision_client=vision, kb_dir=kb_dir)
+
+    with client:
+        post_resp = client.post(
+            "/workspaces/ws-1/knowledge-sources",
+            json={
+                "source_id": 209,
+                "agent_id": 12,
+                "type": "docx",
+                "ref": "http://mock-backend/files/en/opaque-docx-blob",
+                "name": "opaque-docx-blob",
+            },
+            headers=_HEADERS,
+        )
+        assert post_resp.status_code == 202
+        final = _wait_final(client, "ws-1", "209")
+        assert final["status"] == "ready"
+        assert final["chunks"] >= 1
+        assert final["error"] is None
+
+    assert vision.describe_calls == 1
+    bucket = vector_store._data[("ws-1", "12", "209")]
+    combined_text = "\n".join(item.payload["text"] for item in bucket.values())
+    assert "# Returns and Refunds Policy" in combined_text
+
+
 @pytest.mark.live
 @pytest.mark.asyncio
 async def test_live_vision_describes_en_docx_fixture_image(tmp_path: Path) -> None:
     from felops.adapters.ingestion.vision import LiteLLMVisionClient
+    from felops.app.settings import Settings
 
-    provider = os.getenv("INGESTION__VISION__PROVIDER", "")
-    model = os.getenv("INGESTION__VISION__MODEL", "")
-    api_key = os.getenv("INGESTION__VISION__API_KEY", "")
-    if not (provider and model and api_key):
-        pytest.skip("INGESTION__VISION__* env vars not configured")
+    settings = Settings()
+    try:
+        vision_cfg = settings.ingestion.vision.to_vision_config()
+    except ValueError:
+        pytest.skip("INGESTION__VISION__* credentials are not configured")
 
-    vision = LiteLLMVisionClient(provider=provider, model=model, api_key=api_key)
+    vision = LiteLLMVisionClient(**vision_cfg.to_client_kwargs())
     store = LocalFileImageStore(tmp_path)
     parser = LightweightDocxParser(vision_client=vision, image_store=store)
-    fixture_bytes = Path("fixtures/kb/en/sample-policy.docx").read_bytes()
+    fixture_path = (
+        Path(__file__).resolve().parents[2] / "fixtures" / "kb" / "en" / "sample-policy.docx"
+    )
     parsed = await parser.parse(
-        fixture_bytes,
+        fixture_path.read_bytes(),
         source=IngestionSource(
             workspace_id="ws-live",
             agent_id="agent-live",

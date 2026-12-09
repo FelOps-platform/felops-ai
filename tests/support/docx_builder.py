@@ -105,7 +105,6 @@ def build_en_sample_policy_docx() -> bytes:
     for r_idx, row in enumerate(rows, start=1):
         for c_idx, val in enumerate(row):
             table.cell(r_idx, c_idx).text = val
-    # Merge Region vertically across row 1 and 2? No, keep distinct, or add a merged note row:
     doc.add_paragraph("See the workflow diagram below for escalation paths:")
     img_bytes = make_png_bytes(180, 100, label="Refund Flow")
     doc.add_picture(io.BytesIO(img_bytes), width=Inches(2.0))
