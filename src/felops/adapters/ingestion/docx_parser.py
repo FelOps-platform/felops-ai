@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from docx import Document as open_docx_document
 from docx.opc.exceptions import PackageNotFoundError
 from lxml import etree
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from felops.adapters.ingestion._docx_config import DocxParserConfig
 from felops.adapters.ingestion._docx_layout import (
@@ -47,6 +47,8 @@ _VECTOR_CONTENT_TYPES = frozenset(
     {"image/x-emf", "image/x-wmf", "application/x-msmetafile"}
 )
 _VECTOR_SUFFIXES = (".emf", ".wmf")
+_UNREADABLE_IMAGE_PLACEHOLDER = "[Image omitted: unreadable image]"
+_IMAGE_LIMIT_PLACEHOLDER = "[Image omitted: image limit reached]"
 _RASTER_MIME_BY_FORMAT = {
     "JPEG": "image/jpeg",
     "PNG": "image/png",
@@ -108,12 +110,24 @@ def _validate_zip_container(raw: bytes, config: DocxParserConfig) -> None:
                     )
                 names.add(info.filename)
                 entry_actual = 0
+                is_xml = info.filename.lower().endswith((".xml", ".rels"))
+                xml_overlap = b""
                 with zf.open(info) as entry:
                     # ZipExtFile normally stops at the header's file_size, which would hide
                     # trailing decompressed bytes when that header is spoofed downward.
                     if hasattr(entry, "_left"):
                         entry._left = max(entry._left, config.max_uncompressed_bytes + 1)
                     while chunk := entry.read(64 * 1024):
+                        if is_xml:
+                            xml_window = xml_overlap + chunk
+                            lower_window = xml_window.lower()
+                            if b"<!doctype" in lower_window or b"<!entity" in lower_window:
+                                raise IngestionError(
+                                    IngestionErrorCode.PARSE_FAILED,
+                                    "DOCX XML contains disallowed DTD or entity declarations",
+                                    retryable=False,
+                                )
+                            xml_overlap = xml_window[-31:]
                         entry_actual += len(chunk)
                         total_uncompressed += len(chunk)
                         if total_uncompressed > config.max_uncompressed_bytes:
@@ -190,39 +204,49 @@ def _normalize_image_blob(
         Image.MAX_IMAGE_PIXELS = config.max_image_pixels
         try:
             with Image.open(io.BytesIO(blob)) as img:
-                width, height = img.size
-                if width * height > config.max_image_pixels:
-                    raise IngestionError(
-                        IngestionErrorCode.VALIDATION_ERROR,
-                        "DOCX embedded image exceeds pixel limit",
-                        retryable=False,
-                    )
-                if width < config.min_image_px or height < config.min_image_px:
-                    return None
-
-                fmt = (img.format or "PNG").upper()
-                target_mime = _RASTER_MIME_BY_FORMAT.get(fmt, "image/png")
-                needs_resize = max(width, height) > config.max_image_px
-                if fmt == "JPEG" and not needs_resize and img.mode in ("RGB", "L"):
-                    return blob, "image/jpeg"
-
-                working = img.copy()
+                oriented = ImageOps.exif_transpose(img)
                 try:
-                    if needs_resize:
-                        working.thumbnail((config.max_image_px, config.max_image_px))
-                    if target_mime == "image/jpeg":
-                        if working.mode not in ("RGB", "L"):
-                            working = working.convert("RGB")
+                    width, height = oriented.size
+                    if width * height > config.max_image_pixels:
+                        raise IngestionError(
+                            IngestionErrorCode.VALIDATION_ERROR,
+                            "DOCX embedded image exceeds pixel limit",
+                            retryable=False,
+                        )
+                    if width < config.min_image_px or height < config.min_image_px:
+                        return None
+
+                    fmt = (img.format or "PNG").upper()
+                    target_mime = _RASTER_MIME_BY_FORMAT.get(fmt, "image/png")
+                    needs_resize = max(width, height) > config.max_image_px
+                    if (
+                        fmt == "JPEG"
+                        and not needs_resize
+                        and oriented is img
+                        and img.mode in ("RGB", "L")
+                    ):
+                        return blob, "image/jpeg"
+
+                    working = oriented.copy()
+                    try:
+                        if needs_resize:
+                            working.thumbnail((config.max_image_px, config.max_image_px))
+                        if target_mime == "image/jpeg":
+                            if working.mode not in ("RGB", "L"):
+                                working = working.convert("RGB")
+                            buf = io.BytesIO()
+                            working.save(buf, format="JPEG", quality=85)
+                            return buf.getvalue(), "image/jpeg"
+                        if working.mode not in ("RGB", "RGBA", "L"):
+                            working = working.convert("RGBA" if "A" in working.mode else "RGB")
                         buf = io.BytesIO()
-                        working.save(buf, format="JPEG", quality=85)
-                        return buf.getvalue(), "image/jpeg"
-                    if working.mode not in ("RGB", "RGBA", "L"):
-                        working = working.convert("RGBA" if "A" in working.mode else "RGB")
-                    buf = io.BytesIO()
-                    working.save(buf, format="PNG")
-                    return buf.getvalue(), "image/png"
+                        working.save(buf, format="PNG")
+                        return buf.getvalue(), "image/png"
+                    finally:
+                        working.close()
                 finally:
-                    working.close()
+                    if oriented is not img:
+                        oriented.close()
         except IngestionError:
             raise
         except Image.DecompressionBombError as exc:
@@ -232,7 +256,7 @@ def _normalize_image_blob(
                 retryable=False,
             ) from exc
         except (UnidentifiedImageError, OSError, ValueError):
-            return UNSUPPORTED_IMAGE_PLACEHOLDER
+            return _UNREADABLE_IMAGE_PLACEHOLDER
         finally:
             Image.MAX_IMAGE_PIXELS = old_limit
 
@@ -283,7 +307,7 @@ class LightweightDocxParser:
 
         for raw_ref in walk.images:
             if len(pending_images) >= self._config.max_images_per_doc:
-                token_replacements[raw_ref.token] = ""
+                token_replacements[raw_ref.token] = _IMAGE_LIMIT_PLACEHOLDER
                 skipped_over_cap += 1
                 continue
 
