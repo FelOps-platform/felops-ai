@@ -6,11 +6,11 @@ or approval-gated call.  The Backend verifies every execution (ADR-0004), so a
 ``failed`` outcome hands off with ``tool_failed`` (or
 ``connector_not_connected``) and the agent never claims success.
 
-``tool.started`` / ``tool.completed`` events are collected per run through the
-executor's per-call sink and returned in ``execution_trace`` so the message
-service publishes them on the conversation's SSE stream.
+``tool.started`` / ``tool.completed`` events are streamed live per call through
+``emit_to_stream`` onto LangGraph's ``custom`` stream so the message service
+publishes them on the conversation's SSE stream as execution progresses.
 
-Import rule: only felops.domain and felops.ports are imported here.
+Import rule: only felops.domain, felops.ports, and orchestrator helpers are imported here.
 """
 
 from __future__ import annotations
@@ -22,9 +22,10 @@ from typing import Any
 from felops.domain.agent import HandoffReason
 from felops.domain.events import EventType
 from felops.domain.policy import PolicyDecision
-from felops.domain.state import AgentState, TraceEvent
+from felops.domain.state import AgentState
 from felops.domain.tools import ExecutionScope
 from felops.domain.workspace import WorkspaceContext
+from felops.orchestrator.stream_events import emit_to_stream
 from felops.ports.tools import ToolExecutor
 
 logger = logging.getLogger(__name__)
@@ -32,19 +33,14 @@ logger = logging.getLogger(__name__)
 _CONNECTOR_NOT_CONNECTED = "connector_not_connected"
 
 
-def _failure(
-    handoff: HandoffReason, trace: list[TraceEvent] | None = None
-) -> dict[str, Any]:
-    update: dict[str, Any] = {
+def _failure(handoff: HandoffReason) -> dict[str, Any]:
+    return {
         "selected_tool_call": None,
         "policy_decision": None,
         "handoff": handoff,
         "draft_answer": None,
         "citations": [],
     }
-    if trace:
-        update["execution_trace"] = trace
-    return update
 
 
 def make_executor_node(
@@ -65,10 +61,17 @@ def make_executor_node(
         if not state.preview and not state.conversation_id.strip():
             return _failure(HandoffReason.TOOL_FAILED)
 
-        captured: list[TraceEvent] = []
+        has_started = False
+        has_completed = False
+        initiated_by = "auto"
 
-        def collect(event_type: EventType, data: dict[str, Any]) -> None:
-            captured.append(TraceEvent(event_type=event_type.value, data=dict(data)))
+        def emit_live(event_type: EventType, data: dict[str, Any]) -> None:
+            nonlocal has_started, has_completed
+            if event_type is EventType.TOOL_STARTED:
+                has_started = True
+            elif event_type is EventType.TOOL_COMPLETED:
+                has_completed = True
+            emit_to_stream(event_type, dict(data))
 
         try:
             ctx = WorkspaceContext(workspace_id=state.workspace_id)
@@ -76,28 +79,24 @@ def make_executor_node(
                 agent_id=state.agent_id,
                 conversation_id=None if state.preview else state.conversation_id,
                 preview=state.preview,
-                initiated_by="auto",
+                initiated_by=initiated_by,
             )
             run_call = call.model_copy(deep=True)
-            outcome = await tool_executor.execute(run_call, ctx, scope, emit=collect)
+            outcome = await tool_executor.execute(run_call, ctx, scope, emit=emit_live)
         except Exception as exc:  # the node must never crash the job on a tool fault
             # Type only: exception text can embed arguments or secrets.
             logger.warning("tool execution raised: %s", type(exc).__name__)
-            has_started = any(ev.event_type == EventType.TOOL_STARTED.value for ev in captured)
-            has_completed = any(ev.event_type == EventType.TOOL_COMPLETED.value for ev in captured)
             if has_started and not has_completed:
-                captured.append(
-                    TraceEvent(
-                        event_type=EventType.TOOL_COMPLETED.value,
-                        data={
-                            "call_id": call.call_id,
-                            "status": "failed",
-                            "result_summary": "Tool execution failed.",
-                            "initiated_by": scope.initiated_by,
-                        },
-                    )
+                emit_to_stream(
+                    EventType.TOOL_COMPLETED,
+                    {
+                        "call_id": call.call_id,
+                        "status": "failed",
+                        "result_summary": "Tool execution failed.",
+                        "initiated_by": initiated_by,
+                    },
                 )
-            return _failure(HandoffReason.TOOL_FAILED, captured)
+            return _failure(HandoffReason.TOOL_FAILED)
 
         executed = call.model_copy(
             update={"outcome": outcome.result.model_dump(mode="json")}, deep=True
@@ -107,7 +106,6 @@ def make_executor_node(
             "policy_decision": None,
             "tool_calls": [*state.tool_calls, executed],
             "turn_tool_calls": [*state.turn_tool_calls, executed],
-            "execution_trace": captured,
         }
         if outcome.result.status == "failed":
             error = outcome.result.error

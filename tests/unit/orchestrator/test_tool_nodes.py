@@ -7,11 +7,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from langgraph.graph import END, START, StateGraph
 
 from felops.domain.agent import AgentConfig, AgentToolConfig, HandoffReason
 from felops.domain.events import EventType
 from felops.domain.policy import Decision, PolicyDecision
-from felops.domain.state import AgentState
+from felops.domain.state import AgentState, TraceEvent
 from felops.domain.tools import (
     CatalogSnapshot,
     ProposedToolCall,
@@ -285,10 +286,28 @@ def _ok(data: dict[str, Any]) -> ToolResult:
     return ToolResult(status="succeeded", data=data)
 
 
+async def _run_executor_graph(
+    tool_executor: Any, state: AgentState
+) -> tuple[dict[str, Any], list[TraceEvent]]:
+    builder = StateGraph(AgentState)
+    builder.add_node("executor", make_executor_node(tool_executor))
+    builder.add_edge(START, "executor")
+    builder.add_edge("executor", END)
+    graph = builder.compile()
+    update: dict[str, Any] = {}
+    custom: list[TraceEvent] = []
+    async for mode, payload in graph.astream(state, stream_mode=["updates", "custom"]):
+        if mode == "custom" and isinstance(payload, TraceEvent):
+            custom.append(payload)
+        elif mode == "updates" and isinstance(payload, dict) and "executor" in payload:
+            update = payload["executor"]
+    return update, custom
+
+
 @pytest.mark.asyncio
 async def test_executor_runs_the_call_and_records_history_and_events() -> None:
     fake = FakeExecutor(_ok({"status": "shipped"}))
-    update = await make_executor_node(fake)(_allowed_state())
+    update, custom = await _run_executor_graph(fake, _allowed_state())
 
     call, ctx, scope = fake.calls[0]
     assert ctx.workspace_id == "ws-1"
@@ -299,7 +318,17 @@ async def test_executor_runs_the_call_and_records_history_and_events() -> None:
     assert update["policy_decision"] is None
     assert update["turn_tool_calls"][0].outcome["status"] == "succeeded"
     assert update["tool_calls"][0].outcome["data"] == {"status": "shipped"}
-    assert [e.event_type for e in update["execution_trace"]] == ["tool.started", "tool.completed"]
+    assert "execution_trace" not in update
+    assert [e.event_type for e in custom] == ["tool.started", "tool.completed"]
+
+
+@pytest.mark.asyncio
+async def test_executor_direct_call_outside_graph_noops_stream_without_raising() -> None:
+    fake = FakeExecutor(_ok({"status": "shipped"}))
+    update = await make_executor_node(fake)(_allowed_state())
+    assert update["handoff"] is None
+    assert update["turn_tool_calls"][0].outcome["status"] == "succeeded"
+    assert "execution_trace" not in update
 
 
 @pytest.mark.asyncio
@@ -348,12 +377,13 @@ async def test_executor_exception_after_started_emits_synthetic_completed() -> N
                 emit(EventType.TOOL_STARTED, {"call_id": call.call_id})
             raise RuntimeError("boom")
 
-    update = await make_executor_node(CrashAfterStartExecutor())(_allowed_state())  # type: ignore[arg-type]
+    update, custom = await _run_executor_graph(CrashAfterStartExecutor(), _allowed_state())
     assert update["handoff"] is HandoffReason.TOOL_FAILED
-    types = [e.event_type for e in update["execution_trace"]]
+    assert "execution_trace" not in update
+    types = [e.event_type for e in custom]
     assert types == ["tool.started", "tool.completed"]
-    assert update["execution_trace"][1].data["status"] == "failed"
-    assert update["execution_trace"][1].data["call_id"] == "call-1"
+    assert custom[1].data["status"] == "failed"
+    assert custom[1].data["call_id"] == "call-1"
 
 
 @pytest.mark.asyncio
