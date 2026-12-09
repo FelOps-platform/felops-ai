@@ -37,6 +37,9 @@ CANNED_REPLY = "I received your message. (stub reply — LLM not wired yet)"
 
 _ARABIC_SCRIPT_RE = re.compile(r"[\u0600-\u06FF]")
 _LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+# Match bare alphanumeric reference IDs (e.g., TRK8812, INV-2210, CASE-5512) so a
+# script-neutral ID follow-up does not flip an Arabic thread into English replies.
+_REFERENCE_ID_RE = re.compile(r"(?<!\w)#?[A-Za-z]{1,6}[-_#]?\d[\w-]*\b")
 
 _MESSAGES: dict[str, dict[str, str]] = {
     "blocked": {
@@ -144,7 +147,8 @@ def _is_arabic_conversation(state: AgentState) -> bool:
         text = content_to_text(message.content, separator="\n")
         if _ARABIC_SCRIPT_RE.search(text):
             return True
-        if _LATIN_LETTER_RE.search(text):
+        stripped_ids = _REFERENCE_ID_RE.sub("", text)
+        if _LATIN_LETTER_RE.search(stripped_ids):
             return False
     return False
 

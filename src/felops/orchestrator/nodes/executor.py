@@ -83,6 +83,20 @@ def make_executor_node(
         except Exception as exc:  # the node must never crash the job on a tool fault
             # Type only: exception text can embed arguments or secrets.
             logger.warning("tool execution raised: %s", type(exc).__name__)
+            has_started = any(ev.event_type == EventType.TOOL_STARTED.value for ev in captured)
+            has_completed = any(ev.event_type == EventType.TOOL_COMPLETED.value for ev in captured)
+            if has_started and not has_completed:
+                captured.append(
+                    TraceEvent(
+                        event_type=EventType.TOOL_COMPLETED.value,
+                        data={
+                            "call_id": call.call_id,
+                            "status": "failed",
+                            "result_summary": "Tool execution failed.",
+                            "initiated_by": scope.initiated_by,
+                        },
+                    )
+                )
             return _failure(HandoffReason.TOOL_FAILED, captured)
 
         executed = call.model_copy(

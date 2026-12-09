@@ -33,7 +33,12 @@ logger = logging.getLogger(__name__)
 def compute_params_hash(arguments: Mapping[str, Any]) -> str:
     """Return ``sha256:<hex>`` over the canonical JSON form of *arguments* (§6.5)."""
     canonical = json.dumps(
-        dict(arguments), sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+        dict(arguments),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+        default=str,
     )
     return f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
 
@@ -96,7 +101,15 @@ def make_tool_selector_node(
             return _rejection("out_of_effective_set")
 
         arguments = dict(proposed.arguments)
-        params_hash = compute_params_hash(arguments)
+        try:
+            params_hash = compute_params_hash(arguments)
+        except ValueError:
+            # Never log raw arguments: reject non-finite numbers fail-closed.
+            logger.info(
+                "tool selection rejected: tool_id=%s reason=invalid_arguments",
+                spec.tool_id,
+            )
+            return _rejection("invalid_arguments")
         candidate = ToolCall(
             call_id=proposed.call_id,
             tool_id=spec.tool_id,
@@ -121,6 +134,18 @@ def make_tool_selector_node(
                 len(violations),
             )
             return _rejection("invalid_arguments")
+
+        if any(
+            prior.tool_id == spec.tool_id
+            and prior.params_hash == params_hash
+            and (prior.outcome or {}).get("status") == "succeeded"
+            for prior in state.turn_tool_calls
+        ):
+            logger.info(
+                "tool selection rejected: tool_id=%s reason=duplicate_tool_call",
+                spec.tool_id,
+            )
+            return _rejection("duplicate_tool_call")
 
         return {
             "proposed_tool_call": None,

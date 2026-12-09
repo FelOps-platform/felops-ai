@@ -703,7 +703,7 @@ def test_tool_use_failed_sets_error_code_without_leaking_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bad_req = mod.litellm.exceptions.BadRequestError(
-        message="attempted to call tool 'json' tool_use_failed",
+        message='{"error": {"message": "attempted to call tool json", "code": "tool_use_failed"}}',
         llm_provider="groq",
         model="openai/gpt-oss-20b",
     )
@@ -732,7 +732,7 @@ def test_json_validate_failed_sets_error_code_without_leaking_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bad_req = mod.litellm.exceptions.BadRequestError(
-        message="secret prompt leak json_validate_failed Failed to validate JSON",
+        message='secret prompt leak {"error": {"code": "json_validate_failed"}}',
         llm_provider="groq",
         model="openai/gpt-oss-20b",
     )
@@ -746,3 +746,60 @@ def test_json_validate_failed_sets_error_code_without_leaking_payload(
     assert exc_info.value.retryable is False
     assert exc_info.value.code == "json_validate_failed"
     assert "secret prompt leak" not in str(exc_info.value)
+
+
+def test_error_code_respects_explicit_code_and_ignores_unanchored_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    explicit = mod.litellm.exceptions.BadRequestError(
+        message='{"error": {"code": "tool_use_failed"}}',
+        llm_provider="groq",
+        model="openai/gpt-oss-20b",
+    )
+    explicit.code = "context_length_exceeded"  # type: ignore[attr-defined]
+    _patch(monkeypatch, explicit)
+    with pytest.raises(LLMError) as exc_info:
+        _complete(_provider(), _req())
+    assert exc_info.value.code is None
+
+    unanchored = mod.litellm.exceptions.BadRequestError(
+        message="user echoed tool_use_failed in plain text",
+        llm_provider="groq",
+        model="openai/gpt-oss-20b",
+    )
+    _patch(monkeypatch, unanchored)
+    with pytest.raises(LLMError) as exc_info2:
+        _complete(_provider(), _req())
+    assert exc_info2.value.code is None
+
+
+@pytest.mark.parametrize(
+    "raw_args",
+    [
+        '{"amount": NaN}',
+        '{"amount": Infinity}',
+        '{"amount": 1e999}',
+        {"nested": [1.0, float("nan")]},
+    ],
+)
+def test_non_finite_tool_arguments_are_rejected(
+    monkeypatch: pytest.MonkeyPatch, raw_args: Any
+) -> None:
+    _patch(
+        monkeypatch,
+        _resp(None, finish="tool_calls", tool_calls=[_tc(args=raw_args)]),
+    )
+    with pytest.raises(LLMError) as exc_info:
+        _complete(_provider(), _req())
+    assert exc_info.value.retryable is True
+    assert "malformed tool arguments" in str(exc_info.value)
+
+
+def test_tool_schema_parameters_are_deep_copied_before_provider_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schema = {"type": "object", "properties": {"order": {"type": "string"}}}
+    seen = _patch(monkeypatch, _resp("ok"))
+    _complete(_provider(), _req(tools=(LLMToolSpec("lookup_order", "desc", schema),)))
+    seen["tools"][0]["function"]["parameters"]["properties"]["order"]["type"] = "integer"
+    assert schema["properties"]["order"]["type"] == "string"

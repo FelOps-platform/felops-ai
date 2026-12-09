@@ -48,9 +48,10 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   a dense retriever over embeddings/vector store, and an ingestion pipeline (`HttpSourceFetcher`,
   `LightweightPdfParser` over `pdfplumber` + `pypdfium2` with `LocalFileImageStore` and optional
   `LiteLLMVisionClient`, plus fixed-size chunker; DOCX and web URL parsers remain unbuilt), and
-  `ToolRegistry` + `PolicyEngine` + `Executor` into `build_graph()` when `BACKEND__URL` and the seed
-  catalog (`tools.catalog_path` copied in [`Dockerfile`](../docker/Dockerfile)) are present. Without
-  `BACKEND__URL`, the graph runs RAG-only without proposing unexecutable tools.
+  `ToolRegistry` + `PolicyEngine` + `Executor` into `build_graph()` when `BACKEND__URL`
+  (which requires a valid `AUTH__AI_IDENTITY_TOKEN` at startup) and the seed catalog
+  (`tools.catalog_path` copied in [`Dockerfile`](../docker/Dockerfile)) are present. When
+  `BACKEND__URL` is omitted, the graph runs RAG-only without proposing unexecutable tools.
 - **Settings** ([`settings.py`](../src/felops/app/settings.py)): priority is constructor arguments,
   environment (nested with `__`), the root `.env`, then [`config/default.yaml`](../config/default.yaml)
   ([#145](https://github.com/FelOps-platform/felops-ai/pull/145)). Groups: `embedding`, `vector`,
@@ -143,14 +144,14 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 1.11 | `effective_tools(P, S)` | Done | [#21](https://github.com/FelOps-platform/felops-ai/issues/21) | [#126](https://github.com/FelOps-platform/felops-ai/pull/126) |
 | 1.12 | Catalog entries | Done | [#22](https://github.com/FelOps-platform/felops-ai/issues/22) | [#128](https://github.com/FelOps-platform/felops-ai/pull/128) |
 
-**P2, Tool slice:** three done, one in progress, six not started.
+**P2, Tool slice:** three done, one in review, one in progress, five not started.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
 | 2.1 | Tool Registry v0 | Done | [#23](https://github.com/FelOps-platform/felops-ai/issues/23) | [#131](https://github.com/FelOps-platform/felops-ai/pull/131) |
 | 2.2 | Executor v0 | Done | [#24](https://github.com/FelOps-platform/felops-ai/issues/24) | [#134](https://github.com/FelOps-platform/felops-ai/pull/134) |
 | 2.3 | Policy Engine v0 | Done | [#25](https://github.com/FelOps-platform/felops-ai/issues/25) | [#132](https://github.com/FelOps-platform/felops-ai/pull/132) |
-| 2.4 | Graph v2 | In Progress ([brief](work/2.4-graph-v2/brief.md)) | [#26](https://github.com/FelOps-platform/felops-ai/issues/26) | – |
+| 2.4 | Graph v2 | In review ([brief](work/2.4-graph-v2/brief.md)) | [#26](https://github.com/FelOps-platform/felops-ai/issues/26) | [#155](https://github.com/FelOps-platform/felops-ai/pull/155) |
 | 2.5 | Per-request `agent_config`, minimal `config:validate` | Not started | [#27](https://github.com/FelOps-platform/felops-ai/issues/27) | – |
 | 2.6 | `retrieval.completed` and `tool.*` events | Not started | [#28](https://github.com/FelOps-platform/felops-ai/issues/28) | – |
 | 2.7 | PDF and DOCX parsers | In progress (Part 1: PDF; DOCX deferred) | [#29](https://github.com/FelOps-platform/felops-ai/issues/29) | [#152](https://github.com/FelOps-platform/felops-ai/pull/152) |

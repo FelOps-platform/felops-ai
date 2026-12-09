@@ -106,6 +106,20 @@ _TOOL_ONLY_INSTRUCTION = (
     "Never claim an action succeeded without a verified tool result."
 )
 
+_CLARIFICATION_NO_TOOLS_INSTRUCTION = (
+    "Answer the customer using ONLY the conversation.\n"
+    "LIVE TOOLS UNAVAILABLE: No live tools can be invoked on this retry. "
+    "Do NOT attempt to call any tool, NEVER call a tool named 'json', and NEVER claim an "
+    "action succeeded without a verified tool result.\n"
+    "If a required parameter is missing (for example an order number or email), ask ONE "
+    "concise clarifying question by outputting ONLY one valid JSON object with no prose or "
+    "code fences: "
+    '{"confidence": 0.9, "citations": [], "needs_clarification": true, '
+    '"answer": "<your concise question>"}.\n'
+    "Otherwise, output ONLY: "
+    '{"confidence": 0.0, "citations": [], "needs_clarification": false, "answer": ""}.'
+)
+
 _TOOL_GROUNDING_INSTRUCTION = (
     "Answer the customer using ONLY the conversation, the verified tool execution results "
     "and any numbered reference chunks below.\n"
@@ -170,6 +184,18 @@ def _format_tool_results(calls: Sequence[ToolCall]) -> str:
             f"status={outcome.get('status', 'unknown')}\n{payload}"
         )
     return "\n\n".join(lines)
+
+
+def _select_first_tool_call(tool_calls: Sequence[LLMToolCall]) -> LLMToolCall:
+    """Keep the single supported tool call per step and log dropped parallel names."""
+    if len(tool_calls) > 1:
+        dropped = ", ".join(tc.name for tc in tool_calls[1:])
+        logger.warning(
+            "reasoner ignored %d parallel tool call(s): %s",
+            len(tool_calls) - 1,
+            dropped,
+        )
+    return tool_calls[0]
 
 
 def _proposed_tool_call_update(
@@ -471,6 +497,24 @@ def _unwrap_fenced_json(raw_text: str) -> tuple[str, bool]:
     return fenced.group(1).strip(), True
 
 
+def _reject_duplicate_object_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key}")
+        obj[key] = value
+    return obj
+
+
+def _loads_unique_keys(raw_text: str) -> Any:
+    try:
+        return json.loads(raw_text, object_pairs_hook=_reject_duplicate_object_keys)
+    except ValueError as exc:
+        if isinstance(exc, json.JSONDecodeError):
+            raise
+        raise json.JSONDecodeError(str(exc), raw_text, 0) from None
+
+
 def _parse_llm_output(
     raw_text: str,
     chunks: Sequence[RetrievedChunk],
@@ -485,7 +529,7 @@ def _parse_llm_output(
         stripped = unwrapped
 
     try:
-        parsed = json.loads(stripped)
+        parsed = _loads_unique_keys(stripped)
     except json.JSONDecodeError:
         logger.warning("reasoner failed to parse JSON output")
         return None, 0.0, []
@@ -592,7 +636,7 @@ class _AnswerStreamParser:
                 if not isinstance(key, str):
                     self._invalid = True
                     break
-                if key in {"confidence", "citations", "answer"}:
+                if key in {"confidence", "citations", "needs_clarification", "answer"}:
                     if key in self._seen_metadata_keys:
                         self._invalid = True
                         break
@@ -822,7 +866,7 @@ async def _stream_reasoner_output(
                         return _no_answer(
                             task_decline=task_decline, clear_proposal=clear_proposal
                         )
-                    if confidence < confidence_threshold:
+                    if not clarification_only and confidence < confidence_threshold:
                         return _no_answer(
                             task_decline=False,
                             confidence=confidence,
@@ -838,7 +882,9 @@ async def _stream_reasoner_output(
                     for fragment in fragments:
                         streamed_text += fragment
                         pending_delta += fragment
-                        if len(pending_delta) >= 24:
+                        # While tools are offered, hold deltas until finish_reason == "stop"
+                        # so valid gated JSON preceding a tool call never leaks before tool_calls.
+                        if not allow_tool_calls and len(pending_delta) >= 24:
                             writer({"text": pending_delta})
                             pending_delta = ""
                             sent_delta = True
@@ -869,7 +915,7 @@ async def _stream_reasoner_output(
         if sent_delta:
             raise ValueError("LLM stream emitted text deltas before requesting a tool call")
         return _proposed_tool_call_update(
-            terminal_tool_calls[0], clear_proposal=clear_proposal
+            _select_first_tool_call(terminal_tool_calls), clear_proposal=clear_proposal
         )
 
     if terminal_reason != "stop":
@@ -884,7 +930,7 @@ async def _stream_reasoner_output(
 
     complete_json, is_fenced = _unwrap_fenced_json(parser.raw_text)
     try:
-        parsed_json = json.loads(complete_json)
+        parsed_json = _loads_unique_keys(complete_json)
     except json.JSONDecodeError:
         logger.warning("reasoner failed to parse JSON output (chars=%d)", len(complete_json))
         if sent_delta:
@@ -975,7 +1021,7 @@ def make_reasoner_node(
     confidence_threshold: float = 0.55,
     max_chunks: int = 5,
     max_history_messages: int = 8,
-    max_tool_steps: int = 2,
+    max_tool_steps: int = 1,
 ) -> Callable[[AgentState], Awaitable[dict[str, Any]]]:
     """Create the async reasoner node with injected LLM, prompt store and tool registry.
 
@@ -1043,7 +1089,11 @@ def make_reasoner_node(
             if wizard_block:
                 prompt_sections.append(wizard_block)
             if clarification_only:
-                prompt_sections.append(_TOOL_ONLY_INSTRUCTION)
+                prompt_sections.append(
+                    _TOOL_ONLY_INSTRUCTION
+                    if include_tools
+                    else _CLARIFICATION_NO_TOOLS_INSTRUCTION
+                )
             else:
                 if include_tools:
                     prompt_sections.append(_format_tool_use_instruction(effective_specs))
@@ -1093,10 +1143,7 @@ def make_reasoner_node(
             require_citations = not has_succeeded_tool and not clarification_only
             fallback_score = 0.9 if (has_succeeded_tool or clarification_only) else 0.0
             top_chunk_score = _clamp_unit(
-                max(
-                    (c.score for c in selected_chunks),
-                    default=fallback_score,
-                )
+                max([fallback_score, *(c.score for c in selected_chunks)])
             )
             if state.channel != "whatsapp":
                 # TODO: Output guardrails (P4/P5) need a design review: answer text is
@@ -1133,7 +1180,7 @@ def make_reasoner_node(
 
             if response.finish_reason == "tool_calls" and llm_tools and response.tool_calls:
                 return _proposed_tool_call_update(
-                    response.tool_calls[0], clear_proposal=clear_proposal
+                    _select_first_tool_call(response.tool_calls), clear_proposal=clear_proposal
                 )
 
             if response.finish_reason != "stop":
@@ -1148,7 +1195,7 @@ def make_reasoner_node(
             if clarification_only:
                 raw_json, _ = _unwrap_fenced_json(response.text)
                 try:
-                    parsed_json = json.loads(raw_json)
+                    parsed_json = _loads_unique_keys(raw_json)
                 except json.JSONDecodeError:
                     parsed_json = None
                 return _finalize_clarification(

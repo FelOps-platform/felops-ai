@@ -1095,3 +1095,313 @@ async def test_inline_fenced_json_is_unwrapped_and_accepted() -> None:
 
     assert res["handoff"] is None
     assert res["messages"][-1].content == "AED 25."
+
+
+@pytest.mark.asyncio
+async def test_clarification_decline_matches_whatsapp_without_handoff() -> None:
+    decline_json = json.dumps(
+        {
+            "confidence": 0.0,
+            "citations": [],
+            "needs_clarification": False,
+            "answer": "",
+        }
+    )
+    async with _open_backend() as (mock_app, registry, policy, executor):
+        for idx, channel in enumerate(("widget", "whatsapp")):
+            llm = ScriptedLLM([raw_step(decline_json)])
+            graph = _build_v2_graph(llm, registry, policy, executor)
+            state, cfg = _state(
+                "Create a shipping label",
+                agent_config=_agent_config(("lookup_order", False)),
+                conversation_id=f"conv-decline-{idx}",
+                channel=channel,
+            )
+            res = await graph.ainvoke(state, config=cfg)
+
+            assert res["handoff"] is None
+            assert not any(e.event_type == "handoff.requested" for e in res["execution_trace"])
+            assert "can't perform" in res["messages"][-1].content.lower()
+        assert mock_app.state.mock_backend.tool_calls == []
+
+
+@pytest.mark.asyncio
+async def test_valid_gated_json_over_24_chars_before_tool_call_does_not_leak_or_crash() -> None:
+    async with _open_backend() as (mock_app, registry, policy, executor):
+        gated_json = (
+            '{"confidence": 0.95, "citations": [], '
+            '"answer": "Checking your live order status right now in Shopify."}'
+        )
+        llm = ScriptedLLM(
+            [
+                raw_step(gated_json, tool=tool_step("lookup_order", {"order_number": "#1042"})),
+                answer_step("Order #1042 has shipped with TRK8812."),
+            ]
+        )
+        graph = _build_v2_graph(llm, registry, policy, executor)
+        state, cfg = _state("Look up order #1042", conversation_id="conv-gated-pretool")
+
+        deltas: list[str] = []
+        final_state = None
+        async for mode, payload in graph.astream(
+            state, config=cfg, stream_mode=["custom", "values"]
+        ):
+            if mode == "custom" and isinstance(payload, dict) and "text" in payload:
+                deltas.append(payload["text"])
+            elif mode == "values":
+                final_state = payload
+
+    assert len(mock_app.state.mock_backend.tool_calls) == 1
+    assert final_state is not None
+    assert final_state["handoff"] is None
+    assert "".join(deltas) == "Order #1042 has shipped with TRK8812."
+    assert "Checking your live order status" not in "".join(deltas)
+
+
+@pytest.mark.asyncio
+async def test_default_max_tool_steps_is_one_and_duplicate_same_turn_call_is_blocked() -> None:
+    async with _open_backend() as (mock_app, registry, policy, executor):
+        llm_default = ScriptedLLM(
+            [
+                tool_step("lookup_order", {"order_number": "#1042"}, call_id="c1"),
+                answer_step("Order #1042 has shipped."),
+            ]
+        )
+        default_graph = build_graph(
+            llm=llm_default,
+            prompt_store=FilePromptStore(_PROMPTS),
+            tool_registry=registry,
+            policy_evaluator=policy,
+            tool_executor=executor,
+        )
+        await default_graph.ainvoke(
+            *_state("Look up order #1042", conversation_id="conv-default-cap")
+        )
+        assert llm_default.requests[1].tools == ()
+
+        llm_dup = ScriptedLLM(
+            [
+                tool_step("lookup_order", {"order_number": "#1042"}, call_id="d1"),
+                tool_step("lookup_order", {"order_number": "#1042"}, call_id="d2"),
+            ]
+        )
+        dup_graph = _build_v2_graph(llm_dup, registry, policy, executor, max_tool_steps=2)
+        dup_res = await dup_graph.ainvoke(
+            *_state("Look up order #1042", conversation_id="conv-dup-tool")
+        )
+
+    assert [call["callId"] for call in mock_app.state.mock_backend.tool_calls] == ["c1", "d1"]
+    assert dup_res["policy_decision"].decision is PolicyDecision.DENY
+    assert dup_res["policy_decision"].reason == "duplicate_tool_call"
+
+
+@pytest.mark.asyncio
+async def test_duplicate_key_json_rejected_on_whatsapp_and_streaming_clarification() -> None:
+    dup_wa = '{"confidence": 0.95, "confidence": 0.99, "citations": [1], "answer": "AED 25."}'
+    dup_clarify = (
+        '{"confidence": 0.95, "citations": [], "needs_clarification": true, '
+        '"needs_clarification": false, "answer": "Order number?"}'
+    )
+    retriever = FakeRetriever(
+        [
+            RetrievedChunk(
+                chunk_id="ship-1",
+                source_id="101",
+                content="Standard delivery costs AED 25.",
+                score=0.95,
+                metadata={"source_name": "shipping.txt"},
+            )
+        ]
+    )
+    async with _open_backend() as (_mock_app, registry, policy, executor):
+        wa_graph = _build_v2_graph(
+            ScriptedLLM([raw_step(dup_wa)]),
+            registry,
+            policy,
+            executor,
+            retriever=retriever,
+        )
+        wa_res = await wa_graph.ainvoke(
+            *_state(
+                "How much does standard delivery cost?",
+                agent_config=_agent_config(),
+                conversation_id="conv-wa-dup-json",
+                channel="whatsapp",
+            )
+        )
+        assert wa_res["handoff"] is HandoffReason.LOW_CONFIDENCE
+
+        stream_graph = _build_v2_graph(
+            ScriptedLLM([raw_step(dup_clarify)]),
+            registry,
+            policy,
+            executor,
+        )
+        stream_res = await stream_graph.ainvoke(
+            *_state("Look up my order", conversation_id="conv-stream-dup-clarify")
+        )
+        assert stream_res["handoff"] is HandoffReason.LOW_CONFIDENCE
+
+
+@pytest.mark.asyncio
+async def test_hybrid_question_tool_low_chunk_score_preserves_tool_confidence_fallback() -> None:
+    low_score_retriever = FakeRetriever(
+        [
+            RetrievedChunk(
+                chunk_id="ship-1",
+                source_id="101",
+                content="Orders ship via Aramex.",
+                score=0.35,
+                metadata={"source_name": "shipping.txt"},
+            )
+        ]
+    )
+    async with _open_backend() as (_mock_app, registry, policy, executor):
+        llm = ScriptedLLM(
+            [
+                tool_step("lookup_order", {"order_number": "#1042"}, call_id="c-low"),
+                raw_step('{"citations": [], "answer": "Order #1042 shipped via TRK8812."}'),
+            ]
+        )
+        graph = _build_v2_graph(llm, registry, policy, executor, retriever=low_score_retriever)
+        res = await graph.ainvoke(
+            *_state("Where is my order #1042?", conversation_id="conv-hybrid-score")
+        )
+
+    assert res["handoff"] is None
+    assert res["confidence"] == pytest.approx(0.9)
+    assert "TRK8812" in res["messages"][-1].content
+
+
+@pytest.mark.asyncio
+async def test_clarification_only_tool_use_failed_retry_uses_no_tools_prompt() -> None:
+    from felops.ports.llm import LLMChunk, LLMError, LLMRequest, LLMResponse, ProviderCaps
+
+    class ClarifyRetryLLM:
+        def __init__(self) -> None:
+            self.capabilities = ProviderCaps(tools=True, json_mode=True, max_ctx=8192)
+            self.requests: list[LLMRequest] = []
+
+        async def complete(self, req: LLMRequest) -> LLMResponse:
+            raise AssertionError("not called on widget")
+
+        async def stream(self, req: LLMRequest):
+            self.requests.append(req)
+            if req.tools:
+                raise LLMError("BadRequestError", retryable=False, code="tool_use_failed")
+            yield LLMChunk(
+                delta=json.dumps(
+                    {
+                        "confidence": 0.9,
+                        "citations": [],
+                        "needs_clarification": True,
+                        "answer": "Could you share your order number?",
+                    }
+                )
+            )
+            yield LLMChunk(finish_reason="stop")
+
+    async with _open_backend() as (_mock_app, registry, policy, executor):
+        llm = ClarifyRetryLLM()
+        graph = build_graph(
+            llm=llm,  # type: ignore[arg-type]
+            prompt_store=FilePromptStore(_PROMPTS),
+            tool_registry=registry,
+            policy_evaluator=policy,
+            tool_executor=executor,
+        )
+        res = await graph.ainvoke(
+            *_state("Look up my order", conversation_id="conv-clarify-retry")
+        )
+
+    assert len(llm.requests) == 2
+    assert llm.requests[1].tools == ()
+    assert "No live tools can be invoked on this retry." in llm.requests[1].messages[0].content
+    assert "provided tools" not in llm.requests[1].messages[0].content
+    assert res["needs_clarification"] is True
+
+
+@pytest.mark.asyncio
+async def test_parallel_tool_calls_log_dropped_names_without_arguments(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from felops.ports.llm import (
+        LLMChunk,
+        LLMRequest,
+        LLMResponse,
+        LLMToolCall,
+        ProviderCaps,
+    )
+
+    class ParallelToolLLM:
+        def __init__(self) -> None:
+            self.capabilities = ProviderCaps(tools=True, json_mode=True, max_ctx=8192)
+            self.calls = 0
+
+        async def complete(self, req: LLMRequest) -> LLMResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(
+                    text="",
+                    model="fake",
+                    finish_reason="tool_calls",
+                    tool_calls=(
+                        LLMToolCall("c1", "lookup_order", {"order_number": "#1042"}),
+                        LLMToolCall("c2", "get_invoice", {"invoice_number": "SECRET-99"}),
+                    ),
+                )
+            return LLMResponse(
+                text=json.dumps({"confidence": 0.95, "citations": [], "answer": "Shipped."}),
+                model="fake",
+            )
+
+        async def stream(self, req: LLMRequest):
+            self.calls += 1
+            if self.calls == 1:
+                yield LLMChunk(
+                    finish_reason="tool_calls",
+                    tool_calls=(
+                        LLMToolCall("c1", "lookup_order", {"order_number": "#1042"}),
+                        LLMToolCall("c2", "get_case", {"case_id": "SECRET-88"}),
+                    ),
+                )
+            else:
+                yield LLMChunk(
+                    delta=json.dumps({"confidence": 0.95, "citations": [], "answer": "Shipped."})
+                )
+                yield LLMChunk(finish_reason="stop")
+
+    async with _open_backend() as (_mock_app, registry, policy, executor):
+        with caplog.at_level("WARNING", logger="felops.orchestrator.nodes.reasoner"):
+            stream_llm = ParallelToolLLM()
+            stream_graph = build_graph(
+                llm=stream_llm,  # type: ignore[arg-type]
+                prompt_store=FilePromptStore(_PROMPTS),
+                tool_registry=registry,
+                policy_evaluator=policy,
+                tool_executor=executor,
+            )
+            await stream_graph.ainvoke(
+                *_state("Look up order #1042", conversation_id="conv-par-stream")
+            )
+
+            wa_llm = ParallelToolLLM()
+            wa_graph = build_graph(
+                llm=wa_llm,  # type: ignore[arg-type]
+                prompt_store=FilePromptStore(_PROMPTS),
+                tool_registry=registry,
+                policy_evaluator=policy,
+                tool_executor=executor,
+            )
+            await wa_graph.ainvoke(
+                *_state(
+                    "Look up order #1042",
+                    conversation_id="conv-par-wa",
+                    channel="whatsapp",
+                )
+            )
+
+    assert "reasoner ignored 1 parallel tool call(s): get_case" in caplog.text
+    assert "reasoner ignored 1 parallel tool call(s): get_invoice" in caplog.text
+    assert "SECRET-88" not in caplog.text
+    assert "SECRET-99" not in caplog.text

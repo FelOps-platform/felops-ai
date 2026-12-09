@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,6 +36,8 @@ from felops.services.policy import PolicyEngine
 from felops.services.retrieval.dense import DenseRetriever
 from felops.services.tool_registry import ToolRegistry
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass
 class Container:
@@ -63,6 +66,11 @@ def _resolve_tool_registry(
     catalog_path = settings.tools.resolve_catalog_path()
     subagents_dir = settings.tools.resolve_subagents_dir()
     if not catalog_path.is_file() or not subagents_dir.is_dir():
+        logger.warning(
+            "Tool registry disabled: missing seed files (catalog=%s, subagents=%s)",
+            catalog_path.name,
+            subagents_dir.name,
+        )
         return None
     return ToolRegistry.from_files(catalog_path, subagents_dir)
 

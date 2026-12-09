@@ -742,19 +742,21 @@ def test_init_container_keeps_tools_unwired_on_graph_without_backend(
 
 
 def test_init_container_degrades_gracefully_when_seed_catalog_missing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
     monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
     monkeypatch.setenv("TOOLS__CATALOG_PATH", str(tmp_path / "missing-catalog.json"))
     captured = _capture_graph_build(monkeypatch)
 
-    container = init_container(settings=_unconfigured_settings(monkeypatch))
+    with caplog.at_level("WARNING", logger="felops.app.container"):
+        container = init_container(settings=_unconfigured_settings(monkeypatch))
 
     assert container.tool_registry is None
     assert container.policy_evaluator is None
     assert container.executor is None
     assert captured["tool_registry"] is None
+    assert "Tool registry disabled: missing seed files" in caplog.text
 
 
 def test_init_container_forwards_explicit_tool_overrides(

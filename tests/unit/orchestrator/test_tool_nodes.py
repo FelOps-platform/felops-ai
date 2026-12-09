@@ -165,6 +165,45 @@ def test_selector_never_logs_raw_arguments(caplog: pytest.LogCaptureFixture) -> 
     assert secret not in caplog.text
 
 
+def test_selector_rejects_same_turn_duplicate_succeeded_call() -> None:
+    params_hash = compute_params_hash({"order_number": "#1042"})
+    prior = ToolCall(
+        call_id="call-prev",
+        tool_id="lookup_order",
+        arguments={"order_number": "#1042"},
+        params_hash=params_hash,
+        idem_key="idem-prev",
+        outcome={"status": "succeeded", "data": {"status": "shipped"}},
+    )
+    node = make_tool_selector_node(_registry())
+    update = node(
+        _state(
+            proposed_tool_call=_proposed(order_number="#1042"),
+            turn_tool_calls=[prior],
+        )
+    )
+    assert update["selected_tool_call"] is None
+    assert update["tool_selection_error"] == "duplicate_tool_call"
+
+
+def test_selector_rejects_non_finite_floats_fail_closed() -> None:
+    node = make_tool_selector_node(_registry())
+    cfg = _config(("send_invoice", False))
+    update = node(
+        _state(
+            agent_config=cfg,
+            proposed_tool_call=_proposed(
+                "send_invoice",
+                invoice_number="INV-2210",
+                amount=float("nan"),
+                recipient_email="sara@example.com",
+            ),
+        )
+    )
+    assert update["selected_tool_call"] is None
+    assert update["tool_selection_error"] == "invalid_arguments"
+
+
 # -- policy_check ----------------------------------------------------------
 
 
@@ -299,6 +338,22 @@ async def test_executor_exception_fails_closed_without_leaking_text(
         update = await make_executor_node(fake)(_allowed_state())
     assert update["handoff"] is HandoffReason.TOOL_FAILED
     assert "secret-token-123" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_executor_exception_after_started_emits_synthetic_completed() -> None:
+    class CrashAfterStartExecutor:
+        async def execute(self, call, ctx, scope, *, emit=None):  # noqa: ANN001
+            if emit is not None:
+                emit(EventType.TOOL_STARTED, {"call_id": call.call_id})
+            raise RuntimeError("boom")
+
+    update = await make_executor_node(CrashAfterStartExecutor())(_allowed_state())  # type: ignore[arg-type]
+    assert update["handoff"] is HandoffReason.TOOL_FAILED
+    types = [e.event_type for e in update["execution_trace"]]
+    assert types == ["tool.started", "tool.completed"]
+    assert update["execution_trace"][1].data["status"] == "failed"
+    assert update["execution_trace"][1].data["call_id"] == "call-1"
 
 
 @pytest.mark.asyncio

@@ -923,7 +923,19 @@ def test_tool_call_lookup_order_accepts_order_number_without_hash() -> None:
             ),
             headers=_AI_AUTH_HEADERS,
         )
+        double_hash = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                arguments={"order_number": "##1042"}, idempotencyKey="idem-double-hash"
+            ),
+            headers=_AI_AUTH_HEADERS,
+        )
     assert response.status_code == 200
     execution = response.json()["data"]["execution"]
     assert execution["status"] == "succeeded"
     assert execution["result"]["tracking_number"] == "TRK8812"
+    assert double_hash.status_code == 200
+    double_exec = double_hash.json()["data"]["execution"]
+    assert double_exec["status"] == "succeeded"
+    assert "tracking_number" not in double_exec["result"]
+    assert double_exec["result"]["order_number"] == "##1042"

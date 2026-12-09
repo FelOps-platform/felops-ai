@@ -65,7 +65,7 @@ def build_graph(
     tool_executor: ToolExecutor | None = None,
     confidence_threshold: float = 0.55,
     retrieval_k: int = 5,
-    max_tool_steps: int = 2,
+    max_tool_steps: int = 1,
     guardrails_block_predicate: Callable[[str], bool] | None = None,
 ) -> CompiledStateGraph:
     """Compile Graph v2 with optional application-provided adapters.

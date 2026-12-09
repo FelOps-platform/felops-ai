@@ -478,9 +478,9 @@ def _failed_execution(
 
 
 def _normalize_argument(key: str, value: Any) -> Any:
-    # The catalog documents order_number as accepted with or without a leading '#'.
+    # The catalog documents order_number as accepted with or without one leading '#'.
     if key == "order_number" and isinstance(value, str):
-        return value.lstrip("#")
+        return value.removeprefix("#")
     return value
 
 

@@ -458,3 +458,38 @@ def test_graph_v2_policy_outcomes_and_tool_draft_en_and_ar() -> None:
         )
     )
     assert "تحويل" in neutral_ar
+
+    # Bare Latin reference IDs (e.g., TRK8812, INV-2210, CASE-5512) also keep Arabic context,
+    # whereas an actual English sentence switches back to English.
+    for ref_id in ("TRK8812", "INV-2210", "CASE-5512"):
+        ref_ar, _ = _assert_contract(
+            node(
+                _state(
+                    messages=[
+                        HumanMessage(content="أرسل لي الفاتورة"),
+                        AIMessage(content="ما رقم الفاتورة؟"),
+                        HumanMessage(content=ref_id),
+                    ],
+                    policy_decision=Decision(
+                        decision=PolicyDecision.REQUIRE_APPROVAL, reason="requires_approval"
+                    ),
+                )
+            )
+        )
+        assert "موافقة" in ref_ar
+
+    switched_en, _ = _assert_contract(
+        node(
+            _state(
+                messages=[
+                    HumanMessage(content="أرسل لي الفاتورة"),
+                    AIMessage(content="ما رقم الفاتورة؟"),
+                    HumanMessage(content="Actually send INV-2210 in English please"),
+                ],
+                policy_decision=Decision(
+                    decision=PolicyDecision.REQUIRE_APPROVAL, reason="requires_approval"
+                ),
+            )
+        )
+    )
+    assert "approval" in switched_en.lower()
