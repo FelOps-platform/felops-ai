@@ -477,9 +477,25 @@ def _failed_execution(
     }
 
 
+def _normalize_argument(key: str, value: Any) -> Any:
+    # The catalog documents order_number as accepted with or without a leading '#'.
+    if key == "order_number" and isinstance(value, str):
+        return value.lstrip("#")
+    return value
+
+
+def _arguments_match(expected: Any, actual: Mapping[str, Any]) -> bool:
+    if not isinstance(expected, Mapping) or set(expected) != set(actual):
+        return False
+    return all(
+        _normalize_argument(key, expected[key]) == _normalize_argument(key, actual[key])
+        for key in expected
+    )
+
+
 def _success_result(body: ToolCallBody, examples: Mapping[str, Any]) -> dict[str, Any]:
     example = examples.get(body.toolId)
-    if isinstance(example, Mapping) and example.get("arguments") == body.arguments:
+    if isinstance(example, Mapping) and _arguments_match(example.get("arguments"), body.arguments):
         result = example.get("result")
         if isinstance(result, Mapping) and isinstance(result.get("data"), Mapping):
             return copy.deepcopy(dict(result["data"]))

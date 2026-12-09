@@ -68,6 +68,26 @@ def _get(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+_KNOWN_ERROR_CODES = ("tool_use_failed", "json_validate_failed")
+
+
+def _error_code(exc: BaseException) -> str | None:
+    """Detect structured provider error codes across exception chains without leaking text."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        raw_code = getattr(cur, "code", None)
+        if isinstance(raw_code, str) and raw_code in _KNOWN_ERROR_CODES:
+            return raw_code
+        text = str(cur)
+        for code in _KNOWN_ERROR_CODES:
+            if code in text:
+                return code
+        cur = cur.__cause__ or cur.__context__
+    return None
+
+
 def _to_llm_error(exc: Exception) -> LLMError:
     """Map any vendor exception to `LLMError`.
 
@@ -80,7 +100,11 @@ def _to_llm_error(exc: Exception) -> LLMError:
     status = getattr(exc, "status_code", None)
     retryable = _is_retryable_exception(exc, status)
     suffix = f" (status={status})" if isinstance(status, int) else ""
-    return LLMError(f"{type(exc).__name__}{suffix}", retryable=retryable)
+    return LLMError(
+        f"{type(exc).__name__}{suffix}",
+        retryable=retryable,
+        code=_error_code(exc),
+    )
 
 
 def _is_retryable_exception(exc: Exception, status: Any) -> bool:
