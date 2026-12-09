@@ -1076,18 +1076,25 @@ async def test_http_source_fetcher_supports_docx_and_enforces_limits():
         )
         assert fetched == docx_payload
 
-    # application/zip without .docx suffix is rejected
-    zip_fetcher = HttpSourceFetcher(
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(
-                200, headers={"content-type": "application/zip"}, content=docx_payload
+    # Opaque application/zip URLs are accepted when their body has DOCX ZIP magic.
+    for content_type in ("application/octet-stream", "application/zip"):
+        opaque_fetcher = HttpSourceFetcher(
+            transport=httpx.MockTransport(
+                lambda request, ct=content_type: httpx.Response(
+                    200,
+                    headers={"content-type": ct},
+                    content=docx_payload,
+                )
+            ),
+            resolver=_public_resolver,
+        )
+        assert (
+            await opaque_fetcher.fetch(
+                "https://s3.example.com/objects/abc?X-Amz-Signature=sig",
+                source_type=SourceType.DOCX,
             )
-        ),
-        resolver=_public_resolver,
-    )
-    with pytest.raises(IngestionError) as err:
-        await zip_fetcher.fetch("https://s3.example.com/archive.zip", source_type=SourceType.DOCX)
-    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+            == docx_payload
+        )
 
     # PDF payload cross-rejected when fetching DOCX
     pdf_for_docx = HttpSourceFetcher(
@@ -1115,6 +1122,60 @@ async def test_http_source_fetcher_supports_docx_and_enforces_limits():
     with pytest.raises(IngestionError) as cap_err:
         await capped.fetch("https://s3.example.com/doc.docx", source_type=SourceType.DOCX)
     assert cap_err.value.code is IngestionErrorCode.VALIDATION_ERROR
+
+
+@pytest.mark.parametrize("content_type", ["application/octet-stream", "application/zip"])
+async def test_opaque_docx_non_zip_body_fast_fails_without_buffering(content_type):
+    chunks_read = 0
+
+    class HugeNonZipStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_read
+            for _ in range(20_000):
+                chunks_read += 1
+                yield b"X" * 1024
+
+    fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                headers={"content-type": content_type},
+                stream=HugeNonZipStream(),
+            )
+        ),
+        resolver=_public_resolver,
+    )
+
+    with pytest.raises(IngestionError) as err:
+        await fetcher.fetch(
+            "https://s3.example.com/objects/abc?X-Amz-Signature=sig",
+            source_type=SourceType.DOCX,
+        )
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+    assert chunks_read == 1
+
+
+async def test_docx_disposition_hint_makes_non_zip_body_parse_failure():
+    fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                headers={
+                    "content-type": "application/octet-stream",
+                    "content-disposition": 'attachment; filename="policy.docx"',
+                },
+                content=b"not a zip archive",
+            )
+        ),
+        resolver=_public_resolver,
+    )
+
+    with pytest.raises(IngestionError) as err:
+        await fetcher.fetch(
+            "https://s3.example.com/objects/abc?X-Amz-Signature=sig",
+            source_type=SourceType.DOCX,
+        )
+    assert err.value.code is IngestionErrorCode.PARSE_FAILED
 
 
 async def test_http_source_fetcher_rejects_honest_oversized_content_length_before_streaming():

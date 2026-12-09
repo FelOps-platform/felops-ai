@@ -232,8 +232,6 @@ class HttpSourceFetcher:
                     path_suffix in _DOCX_SUFFIXES
                     or _has_disposition_suffix(content_disposition, _DOCX_SUFFIXES)
                 )
-                if content_type in _ZIP_CONTENT_TYPES and not docx_hint:
-                    raise self._fail("Response is not a DOCX content type")
                 return self.max_docx_bytes, docx_hint
             if content_type.startswith("text/") or content_type in _TEXT_EXPLICIT_TYPES:
                 raise self._fail("Response is not a DOCX content type")
