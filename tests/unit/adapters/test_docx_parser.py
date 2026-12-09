@@ -816,3 +816,21 @@ async def test_no_break_hyphen_and_soft_hyphen_cleanup():
     assert "Well-known" in parsed.text
     assert "Softhyphen" in parsed.text
     assert "\u00ad" not in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_paragraph_mark_deletion_preserves_live_runs_while_dropping_deleted_runs():
+    doc = Document()
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')}>"
+        '<w:pPr><w:rPr><w:del w:id="1"/></w:rPr></w:pPr>'
+        "<w:r><w:t>Surviving merged paragraph. </w:t></w:r>"
+        '<w:del w:id="2"><w:r><w:delText>Removed clause.</w:delText></w:r></w:del>'
+        "<w:r><w:t>Continued clause.</w:t></w:r>"
+        "</w:p>",
+    )
+
+    parsed = await LightweightDocxParser().parse(doc_to_bytes(doc), source=_source())
+    assert "Surviving merged paragraph. Continued clause." in parsed.text
+    assert "Removed clause." not in parsed.text

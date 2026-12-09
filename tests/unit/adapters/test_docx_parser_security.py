@@ -478,3 +478,23 @@ async def test_mid_batch_save_error_cleans_up_already_written_images(tmp_path: P
         await parser.parse(raw, source=_source())
 
     assert not (tmp_path / "ws-security" / "src-security").exists()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_image_is_deduplicated_before_max_images_per_doc_cap() -> None:
+    img_a = make_png_bytes(160, 100, color=(200, 40, 40))
+    img_b = make_png_bytes(160, 100, color=(40, 40, 200))
+    doc = Document()
+    doc.add_paragraph("First logo:")
+    doc.add_picture(io.BytesIO(img_a), width=Inches(1.2))
+    doc.add_paragraph("Second distinct image:")
+    doc.add_picture(io.BytesIO(img_b), width=Inches(1.2))
+    doc.add_paragraph("Repeated logo:")
+    doc.add_picture(io.BytesIO(img_a), width=Inches(1.2))
+
+    parser = LightweightDocxParser(config=DocxParserConfig(max_images_per_doc=1))
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+
+    assert len(parsed.images) == 1
+    assert parsed.text.count("![Image img1]") == 2
+    assert parsed.text.count("[Image omitted: image limit reached]") == 1

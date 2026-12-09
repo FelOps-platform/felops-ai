@@ -340,11 +340,6 @@ class LightweightDocxParser:
         skipped_over_cap = 0
 
         for raw_ref in walk.images:
-            if len(pending_images) >= self._config.max_images_per_doc:
-                token_replacements[raw_ref.token] = _IMAGE_LIMIT_PLACEHOLDER
-                skipped_over_cap += 1
-                continue
-
             related = getattr(raw_ref.part, "related_parts", {})
             target_part = related.get(raw_ref.rel_id)
             blob = getattr(target_part, "blob", None) if target_part is not None else None
@@ -355,6 +350,11 @@ class LightweightDocxParser:
             raw_sha = hashlib.sha256(bytes(blob)).hexdigest()
             if raw_sha in seen_by_sha:
                 token_to_image_id[raw_ref.token] = seen_by_sha[raw_sha]
+                continue
+
+            if len(pending_images) >= self._config.max_images_per_doc:
+                token_replacements[raw_ref.token] = _IMAGE_LIMIT_PLACEHOLDER
+                skipped_over_cap += 1
                 continue
 
             content_type = getattr(target_part, "content_type", "") or ""

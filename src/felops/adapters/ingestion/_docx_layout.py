@@ -95,15 +95,13 @@ def _run_is_hidden_or_deleted(r_el: Any) -> bool:
     return _is_toggle_on(rpr.find(f"{_W}vanish")) or _is_toggle_on(rpr.find(f"{_W}webHidden"))
 
 
-def _paragraph_is_hidden_or_deleted(p_el: Any) -> bool:
+def _paragraph_is_hidden(p_el: Any) -> bool:
     ppr = p_el.find(f"{_W}pPr")
     if ppr is None:
         return False
     rpr = ppr.find(f"{_W}rPr")
     if rpr is None:
         return False
-    if rpr.find(f"{_W}del") is not None or rpr.find(f"{_W}moveFrom") is not None:
-        return True
     return _is_toggle_on(rpr.find(f"{_W}vanish")) or _is_toggle_on(rpr.find(f"{_W}webHidden"))
 
 
@@ -616,7 +614,7 @@ class _DocxWalker:
 
     def _parse_paragraph(self, p_el: Any, *, depth: int = 0) -> tuple[_ParsedParagraph, list[Any]]:
         _ensure_walk_depth(depth)
-        if _paragraph_is_hidden_or_deleted(p_el):
+        if _paragraph_is_hidden(p_el):
             return (
                 _ParsedParagraph(
                     text="",
