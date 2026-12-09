@@ -11,6 +11,7 @@ from pydantic import SecretStr, ValidationError
 
 from felops.app.settings import (
     EmbeddingSettings,
+    IngestionDocxSettings,
     IngestionFetchSettings,
     IngestionImageStoreSettings,
     IngestionPdfSettings,
@@ -74,9 +75,19 @@ def test_loads_defaults_from_default_yaml() -> None:
     assert settings.backend.running_poll_interval == 0.5
 
     assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
+    assert settings.ingestion.fetch.max_docx_bytes == 20_971_520
     assert settings.ingestion.pdf.max_pages == 50
     assert settings.ingestion.pdf.max_extracted_chars == 2_000_000
     assert settings.ingestion.pdf.render_dpi == 150
+    assert settings.ingestion.docx.max_extracted_chars == 2_000_000
+    assert settings.ingestion.docx.max_uncompressed_bytes == 104_857_600
+    assert settings.ingestion.docx.max_zip_entries == 2000
+    assert settings.ingestion.docx.max_compression_ratio == 100.0
+    assert settings.ingestion.docx.min_text_chars == 40
+    assert settings.ingestion.docx.min_image_px == 64
+    assert settings.ingestion.docx.max_image_px == 2048
+    assert settings.ingestion.docx.max_image_pixels == 50_000_000
+    assert settings.ingestion.docx.max_images_per_doc == 20
     assert settings.ingestion.vision.api_key is None
     assert settings.ingestion.vision.timeout == 45.0
     assert settings.ingestion.vision.max_concurrency == 3
@@ -207,9 +218,19 @@ def test_empty_env_preserves_yaml_defaults_and_whitespace_normalizes_to_none(
     assert settings.backend.running_poll_interval == 0.5
 
     assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
+    assert settings.ingestion.fetch.max_docx_bytes == 20_971_520
     assert settings.ingestion.pdf.max_pages == 50
     assert settings.ingestion.pdf.max_extracted_chars == 2_000_000
     assert settings.ingestion.pdf.render_dpi == 150
+    assert settings.ingestion.docx.max_extracted_chars == 2_000_000
+    assert settings.ingestion.docx.max_uncompressed_bytes == 104_857_600
+    assert settings.ingestion.docx.max_zip_entries == 2000
+    assert settings.ingestion.docx.max_compression_ratio == 100.0
+    assert settings.ingestion.docx.min_text_chars == 40
+    assert settings.ingestion.docx.min_image_px == 64
+    assert settings.ingestion.docx.max_image_px == 2048
+    assert settings.ingestion.docx.max_image_pixels == 50_000_000
+    assert settings.ingestion.docx.max_images_per_doc == 20
     assert settings.ingestion.vision.api_key is None
     assert settings.ingestion.vision.timeout == 45.0
     assert settings.ingestion.vision.max_concurrency == 3
@@ -279,9 +300,19 @@ def test_legacy_flat_env_names_are_ignored(monkeypatch: pytest.MonkeyPatch) -> N
     assert settings.backend.running_poll_interval == 0.5
 
     assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
+    assert settings.ingestion.fetch.max_docx_bytes == 20_971_520
     assert settings.ingestion.pdf.max_pages == 50
     assert settings.ingestion.pdf.max_extracted_chars == 2_000_000
     assert settings.ingestion.pdf.render_dpi == 150
+    assert settings.ingestion.docx.max_extracted_chars == 2_000_000
+    assert settings.ingestion.docx.max_uncompressed_bytes == 104_857_600
+    assert settings.ingestion.docx.max_zip_entries == 2000
+    assert settings.ingestion.docx.max_compression_ratio == 100.0
+    assert settings.ingestion.docx.min_text_chars == 40
+    assert settings.ingestion.docx.min_image_px == 64
+    assert settings.ingestion.docx.max_image_px == 2048
+    assert settings.ingestion.docx.max_image_pixels == 50_000_000
+    assert settings.ingestion.docx.max_images_per_doc == 20
     assert settings.ingestion.vision.api_key is None
     assert settings.ingestion.vision.timeout == 45.0
     assert settings.ingestion.vision.max_concurrency == 3
@@ -361,7 +392,9 @@ def test_ingestion_pdf_vision_and_image_store_settings(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("INGESTION__FETCH__MAX_PDF_BYTES", "10485760")
+    monkeypatch.setenv("INGESTION__FETCH__MAX_DOCX_BYTES", "8388608")
     monkeypatch.setenv("INGESTION__PDF__MAX_PAGES", "25")
+    monkeypatch.setenv("INGESTION__DOCX__MAX_IMAGES_PER_DOC", "12")
     monkeypatch.setenv("INGESTION__VISION__PROVIDER", "gemini")
     monkeypatch.setenv("INGESTION__VISION__MODEL", "gemini-2.5-flash-lite")
     monkeypatch.setenv("INGESTION__VISION__API_KEY", "vision-secret")
@@ -369,7 +402,10 @@ def test_ingestion_pdf_vision_and_image_store_settings(
 
     settings = Settings(_env_file=None)
     assert settings.ingestion.fetch.max_pdf_bytes == 10_485_760
+    assert settings.ingestion.fetch.max_docx_bytes == 8_388_608
     assert settings.ingestion.pdf.max_pages == 25
+    assert settings.ingestion.docx.max_images_per_doc == 12
+    assert settings.ingestion.docx.to_docx_parser_config().max_images_per_doc == 12
     assert settings.ingestion.image_store.resolve_root() == (tmp_path / "imgs").resolve()
 
     vision_cfg = settings.ingestion.vision.to_vision_config()
@@ -424,6 +460,8 @@ def test_non_finite_floats_are_rejected_for_timeouts_and_ratios(bad_float: float
         IngestionVisionSettings(timeout=bad_float)
     with pytest.raises(ValidationError):
         IngestionPdfSettings(arabic_char_ratio=bad_float)
+    with pytest.raises(ValidationError):
+        IngestionDocxSettings(max_compression_ratio=bad_float)
 
 
 @pytest.mark.parametrize(
@@ -505,6 +543,64 @@ def test_ingestion_pdf_settings_validate_scan_bounds_and_round_trip() -> None:
     assert cfg.min_image_area_ratio == 0.02
     assert cfg.max_images_per_page == 3
     assert cfg.max_images_per_doc == 9
+
+
+def test_ingestion_docx_settings_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INGESTION__FETCH__MAX_DOCX_BYTES", "5242880")
+    monkeypatch.setenv("INGESTION__DOCX__MAX_EXTRACTED_CHARS", "750000")
+    monkeypatch.setenv("INGESTION__DOCX__MAX_UNCOMPRESSED_BYTES", "52428800")
+    monkeypatch.setenv("INGESTION__DOCX__MAX_ZIP_ENTRIES", "500")
+    monkeypatch.setenv("INGESTION__DOCX__MAX_COMPRESSION_RATIO", "45.5")
+    monkeypatch.setenv("INGESTION__DOCX__MIN_TEXT_CHARS", "25")
+    monkeypatch.setenv("INGESTION__DOCX__MIN_IMAGE_PX", "128")
+    monkeypatch.setenv("INGESTION__DOCX__MAX_IMAGE_PX", "1024")
+    monkeypatch.setenv("INGESTION__DOCX__MAX_IMAGE_PIXELS", "10000000")
+    monkeypatch.setenv("INGESTION__DOCX__MAX_IMAGES_PER_DOC", "7")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.ingestion.fetch.max_docx_bytes == 5_242_880
+    assert settings.ingestion.docx.max_extracted_chars == 750_000
+    assert settings.ingestion.docx.max_uncompressed_bytes == 52_428_800
+    assert settings.ingestion.docx.max_zip_entries == 500
+    assert settings.ingestion.docx.max_compression_ratio == 45.5
+    assert settings.ingestion.docx.min_text_chars == 25
+    assert settings.ingestion.docx.min_image_px == 128
+    assert settings.ingestion.docx.max_image_px == 1024
+    assert settings.ingestion.docx.max_image_pixels == 10_000_000
+    assert settings.ingestion.docx.max_images_per_doc == 7
+
+
+def test_ingestion_docx_settings_validate_bounds_and_round_trip() -> None:
+    with pytest.raises(ValidationError):
+        IngestionDocxSettings(max_uncompressed_bytes=0)
+    with pytest.raises(ValidationError, match="max_image_px"):
+        IngestionDocxSettings(min_image_px=512, max_image_px=256)
+    for bad_ratio in (0.0, -1.0, 1.0):
+        with pytest.raises(ValidationError):
+            IngestionDocxSettings(max_compression_ratio=bad_ratio)
+
+    docx_settings = IngestionDocxSettings(
+        max_extracted_chars=600_000,
+        max_uncompressed_bytes=40_000_000,
+        max_zip_entries=400,
+        max_compression_ratio=25.0,
+        min_text_chars=20,
+        min_image_px=96,
+        max_image_px=1536,
+        max_image_pixels=12_000_000,
+        max_images_per_doc=8,
+    )
+    cfg = docx_settings.to_docx_parser_config()
+    assert cfg.max_extracted_chars == 600_000
+    assert cfg.max_uncompressed_bytes == 40_000_000
+    assert cfg.max_zip_entries == 400
+    assert cfg.max_compression_ratio == 25.0
+    assert cfg.min_text_chars == 20
+    assert cfg.min_image_px == 96
+    assert cfg.max_image_px == 1536
+    assert cfg.max_image_pixels == 12_000_000
+    assert cfg.max_images_per_doc == 8
 
 
 def test_ingestion_image_store_resolve_root_resolves_relative_path(tmp_path: Path) -> None:

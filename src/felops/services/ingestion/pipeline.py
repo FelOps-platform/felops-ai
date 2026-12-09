@@ -79,6 +79,8 @@ class IngestionPipeline:
         max_bytes: int = MAX_INGESTION_BYTES,
         max_binary_bytes: int = DEFAULT_MAX_BINARY_BYTES,
         max_extracted_chars: int | None = None,
+        max_binary_bytes_by_type: Mapping[SourceType, int] | None = None,
+        max_extracted_chars_by_type: Mapping[SourceType, int] | None = None,
     ) -> None:
         if embed_batch_size <= 0 or upsert_batch_size <= 0:
             raise ValueError("batch sizes must be positive")
@@ -88,6 +90,14 @@ class IngestionPipeline:
             raise ValueError("max_binary_bytes must be positive")
         if max_extracted_chars is not None and max_extracted_chars <= 0:
             raise ValueError("max_extracted_chars must be positive")
+        if max_binary_bytes_by_type is not None:
+            for limit in max_binary_bytes_by_type.values():
+                if isinstance(limit, bool) or limit <= 0:
+                    raise ValueError("max_binary_bytes_by_type values must be positive")
+        if max_extracted_chars_by_type is not None:
+            for limit in max_extracted_chars_by_type.values():
+                if isinstance(limit, bool) or limit <= 0:
+                    raise ValueError("max_extracted_chars_by_type values must be positive")
         self.embedding_model = embedding_model
         self.vector_store = vector_store
         self.text_fetcher = text_fetcher if text_fetcher is not None else source_fetcher
@@ -108,6 +118,12 @@ class IngestionPipeline:
             max_extracted_chars
             if max_extracted_chars is not None
             else max(max_bytes, DEFAULT_MAX_EXTRACTED_CHARS)
+        )
+        self.max_binary_bytes_by_type: dict[SourceType, int] = dict(
+            max_binary_bytes_by_type or {}
+        )
+        self.max_extracted_chars_by_type: dict[SourceType, int] = dict(
+            max_extracted_chars_by_type or {}
         )
 
     @staticmethod
@@ -199,10 +215,11 @@ class IngestionPipeline:
                 str(exc) or "Source fetch failed",
                 retryable=True,
             ) from exc
-        if len(raw) > self.max_binary_bytes:
+        binary_limit = self.max_binary_bytes_by_type.get(source.type, self.max_binary_bytes)
+        if len(raw) > binary_limit:
             raise IngestionError(
                 IngestionErrorCode.VALIDATION_ERROR,
-                f"Input exceeds the maximum size of {self.max_binary_bytes} bytes",
+                f"Input exceeds the maximum size of {binary_limit} bytes",
             )
         try:
             parsed = await parser.parse(raw, source=source)
@@ -212,7 +229,10 @@ class IngestionPipeline:
                 str(exc) or "Document parsing failed",
                 retryable=True,
             ) from exc
-        return parsed.text, self.max_extracted_chars, parsed.images
+        chars_limit = self.max_extracted_chars_by_type.get(
+            source.type, self.max_extracted_chars
+        )
+        return parsed.text, chars_limit, parsed.images
 
     async def ingest(self, source: IngestionSource) -> IngestionResult:
         content_hash: str | None = None

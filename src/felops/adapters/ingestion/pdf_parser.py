@@ -13,7 +13,7 @@ import threading
 import zlib
 from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any
 
 import pdfplumber
 import pypdfium2
@@ -23,6 +23,9 @@ from pdfplumber.utils.exceptions import MalformedPDFException, PdfminerException
 from PIL import Image
 from pypdfium2 import PdfiumError
 
+from felops.adapters.ingestion._markdown import format_image_markdown as _format_image_markdown
+from felops.adapters.ingestion._markdown import gather_checked as _gather_checked
+from felops.adapters.ingestion._markdown import sanitize_markdown
 from felops.adapters.ingestion._pdf_config import PdfParserConfig
 from felops.adapters.ingestion._pdf_layout import (
     BBox,
@@ -31,7 +34,6 @@ from felops.adapters.ingestion._pdf_layout import (
     compute_body_font_size,
     extract_tables_and_bboxes,
     extract_text_blocks,
-    sanitize_markdown,
 )
 from felops.domain.ingestion import (
     ExtractedImageRef,
@@ -51,7 +53,6 @@ _PDF_MAGIC = b"%PDF-"
 _MAX_OCR_RENDER_PX = 2048
 _MAX_RENDER_PIXELS = 25_000_000
 _MAX_BUFFERED_PNG_BYTES = 64 * 1024 * 1024
-_OMITTED_IMAGE_NOTE = "[Image omitted: vision model not configured]"
 # PDFium (libpdfium.so + pypdfium2's global ObjectTracker) is not thread-safe.
 _PDFIUM_LOCK = threading.Lock()
 
@@ -199,52 +200,6 @@ def _is_password_error(exc: Exception) -> bool:
             return True
         cur = cur.__cause__ or cur.__context__
     return False
-
-
-_T = TypeVar("_T")
-
-
-async def _gather_checked(coros: Sequence[Awaitable[_T]]) -> list[_T]:
-    """Run coroutines concurrently, cancelling remaining tasks on first error or cancellation."""
-    tasks = [asyncio.ensure_future(coro) for coro in coros]
-    if not tasks:
-        return []
-    try:
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-        first_exc: BaseException | None = None
-        for task in done:
-            if task.cancelled():
-                first_exc = asyncio.CancelledError()
-                break
-            exc = task.exception()
-            if exc is not None:
-                first_exc = exc
-                break
-        if first_exc is not None:
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            raise first_exc
-        return [task.result() for task in tasks]
-    except BaseException:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
-
-
-def _format_image_markdown(
-    image_id: str,
-    storage_key: str,
-    description: str | None,
-) -> str:
-    if description is None:
-        return f"![Image {image_id}]({storage_key})\n> {_OMITTED_IMAGE_NOTE}"
-    full_text = f"Image description: {description.strip()}"
-    quoted = "\n".join(f"> {line}" if line else ">" for line in full_text.splitlines())
-    return f"![Image {image_id}]({storage_key})\n{quoted}"
 
 
 def _nearest_context_hint(

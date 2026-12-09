@@ -9,15 +9,20 @@ from felops.adapters.ingestion.fetcher import HttpSourceFetcher, HttpTextFetcher
 from felops.adapters.ingestion.image_store import LocalFileImageStore
 
 if TYPE_CHECKING:
+    from felops.adapters.ingestion._docx_config import DocxParserConfig
     from felops.adapters.ingestion._pdf_config import PdfParserConfig
+    from felops.adapters.ingestion.docx_parser import LightweightDocxParser
     from felops.adapters.ingestion.pdf_parser import LightweightPdfParser
 
 _LAZY_PDF_EXPORTS = frozenset({"LightweightPdfParser", "PdfParserConfig"})
+_LAZY_DOCX_EXPORTS = frozenset({"DocxParserConfig", "LightweightDocxParser"})
 
 __all__ = [
+    "DocxParserConfig",
     "FixedSizeChunker",
     "HttpSourceFetcher",
     "HttpTextFetcher",
+    "LightweightDocxParser",
     "LightweightPdfParser",
     "LocalFileImageStore",
     "PdfParserConfig",
@@ -25,15 +30,23 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily load heavy PDF dependencies only when PDF parser symbols are requested."""
+    """Lazily load heavy PDF/DOCX dependencies only when parser symbols are requested."""
     if name == "PdfParserConfig":
         from felops.adapters.ingestion._pdf_config import PdfParserConfig
 
         return PdfParserConfig
+    if name == "DocxParserConfig":
+        from felops.adapters.ingestion._docx_config import DocxParserConfig
+
+        return DocxParserConfig
     if name in _LAZY_PDF_EXPORTS:
         from felops.adapters.ingestion import pdf_parser
 
         return getattr(pdf_parser, name)
+    if name in _LAZY_DOCX_EXPORTS:
+        from felops.adapters.ingestion import docx_parser
+
+        return getattr(docx_parser, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

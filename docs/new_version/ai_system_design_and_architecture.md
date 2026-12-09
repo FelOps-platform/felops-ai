@@ -108,7 +108,7 @@ flowchart LR
 | Lexical (BM25) | Qdrant sparse vectors, IDF modifier | Keyword leg of hybrid | Avoids a separate search cluster |
 | Embedding | BGE-M3 served by external Hugging Face Text Embeddings Inference (TEI) over async HTTP; OpenAI-compatible adapter as alternate | Multilingual dense vectors | Strong Arabic and English, 8k context. Inference runs in a separate TEI service; the application calls it asynchronously over HTTP, keeping the API event loop unblocked. |
 | Reranker | bge-reranker-v2-m3; Cohere Rerank adapter | Cross-encoder rerank | Same multilingual coverage, local option. Runs in the same thread pool. |
-| Parsing | `pdfplumber` + `pypdfium2` + external Vision LLM (`LiteLLMVisionClient`) for PDF (V1 lightweight CPU + OCR); DOCX deferred (Task 2.7 Part 2), `trafilatura` planned for web (Task 2.8); pluggable behind `DocumentParser` | Ingestion extraction | Permissive CPU-only V1 with Arabic/scanned Vision OCR; Docling and heavier parsers remain swappable via config ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)) |
+| Parsing | `pdfplumber` + `pypdfium2` + external Vision LLM (`LiteLLMVisionClient`) for PDF (`LightweightPdfParser`, Part 1 `#152`) and `python-docx` + `lxml` + `Pillow` + optional `LiteLLMVisionClient` for DOCX (`LightweightDocxParser`, Part 2 `#156`); `trafilatura` planned for web (Task 2.8); pluggable behind `DocumentParser` | Ingestion extraction | Permissive CPU-only V1 with direct Arabic/EN DOCX extraction plus Arabic/scanned Vision OCR; Docling and heavier parsers remain swappable via config ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)) |
 | Job runner | asyncio background tasks, Postgres `jobs` table | Async plans and ingestion | No broker needed at dev scale. Job state survives restarts. |
 | Events | Postgres `events` table + in-process bus | Ordered per-conversation events, SSE and replay | One less service. `seq` gives ordering and `Last-Event-ID` replay. |
 | State store | PostgreSQL | Checkpoints, traces, events, jobs, idempotency ledger, catalog copy | One transactional store for graph state and ledger |
@@ -259,7 +259,7 @@ class SubAgentResolver(Protocol):     # static (V1) | channel_audience (later)
 class SourceFetcher(Protocol):        # SSRF-safe HTTP/S3 binary & text fetcher (HttpSourceFetcher)
     async def fetch(self, ref: str, *, source_type: SourceType = SourceType.TXT) -> bytes: ...
 
-class DocumentParser(Protocol):       # lightweight PDF (V1) | DOCX (Part 2) | URL (2.8) | Docling (later)
+class DocumentParser(Protocol):       # LightweightPdfParser, LightweightDocxParser (V1) | URL (2.8) | Docling (later)
     async def parse(self, raw: bytes, *, source: IngestionSource) -> ParsedDocument: ...
 
 class VisionClient(Protocol):         # external or self-hosted multimodal VLM (LiteLLMVisionClient)
@@ -293,7 +293,7 @@ sub_agents: {enabled: [customer_support], resolver: static}
 | Tools | Backend REST (`BackendConnector`) | per-tool `connector_id` |
 | Memory | postgres, redis | `memory.backend` |
 | Sub-agents and resolver | file manifests, static (V1); db manifests, channel_audience (later) | `sub_agents.enabled`, `sub_agents.resolver` |
-| Ingestion parser | Lightweight CPU PDF (`pdfplumber` + `pypdfium2`, V1); DOCX (Part 2), web `trafilatura` (2.8), Docling (later) | `ingestion.pdf` |
+| Ingestion parser | Lightweight CPU PDF (`LightweightPdfParser`: `pdfplumber` + `pypdfium2`) and DOCX (`LightweightDocxParser`: `python-docx` + `lxml` + `Pillow`) in V1; web `trafilatura` (2.8), Docling (later) | `ingestion.pdf`, `ingestion.docx` |
 | Vision OCR | LiteLLM multimodal (`LiteLLMVisionClient`, external or self-hosted `api_base`) | `ingestion.vision` |
 | Image store | Local filesystem (`LocalFileImageStore`, V1 interim); S3 / MinIO / Postgres (later) | `ingestion.image_store` |
 
@@ -565,6 +565,7 @@ flowchart LR
 
 - **Fetch:** files come from the presigned S3 URL in `ref`, and the AI repo has no S3 credentials. File hosts are allowlisted, and website fetches block private address ranges.
 - **PDF parsing & extracted images:** `LightweightPdfParser` classifies each page into `EMPTY`, `DIGITAL`, `OCR_SCANNED`, or `OCR_ARABIC`. Digital pages extract headings, paragraphs, GFM tables, and significant embedded images persisted via `ImageStore` under `(workspace_id, source_id)` and captioned via `VisionClient` (or marked `[Image omitted: vision model not configured]` when Vision is unconfigured); scanned and Arabic/garbled pages render to PNG via `pypdfium2` for `VisionClient.ocr_page_to_markdown` (failing with `parse_failed` if Vision is unconfigured). Deferred `ImageStore` writes and cancellation/post-parse cleanup prevent orphaned files ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)).
+- **DOCX parsing & extracted images:** `LightweightDocxParser` validates ZIP archives via stream-bounded decompression/entry/ratio guards, rejects OLE binaries and XML DTD/entity declarations, and ignores external linked images. Word XML extraction converts heading styles/`outlineLvl`, numbering lists, and GFM tables (falling back to plain text for non-GFM tables while skipping tracked deletions and hidden text) into Markdown with `ParsedDocument.page_count=None`. English and Arabic digital DOCX files extract logical Unicode directly without OCR; image-only/scanned DOCX files route through `VisionClient.ocr_page_to_markdown` (failing with `parse_failed` if Vision is unconfigured). Significant raster images are SHA-256 deduplicated, persisted via `ImageStore` under `(workspace_id, source_id)` (`page_number=1`), and captioned via `VisionClient.describe_image` (or marked `[Image omitted: vision model not configured]` on digital docs when unconfigured), with pre-save `max_extracted_chars` checks and non-destructive cancellation/failure `ImageStore.delete_source` cleanup ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)).
 - **Chunking:** structure-aware, with section headings carried in chunk metadata. Arabic text is normalized (diacritics, alef/yā variants) before the BM25 leg. The source's content hash makes ingestion idempotent.
 - **Status:** `ingestion.status` webhooks carry the integer `source_id`, `agent_id`, `processing`, `ready`, `failed`, `chunks` and an error code (`fetch_failed` for an expired or failed URL).
 - **Retry:** `POST /workspaces/{workspace_id}/knowledge-sources/{id}/retry` is the "Retry available" action on a failed DOCX like `onboarding-guide.docx`. After `fetch_failed` the backend retries with a fresh `ref`; re-ingestion replaces prior vectors and purges stale extracted images via `ImageStore.delete_source`.
