@@ -273,8 +273,15 @@ class MessageService:
                         )
                         or final_published
                     )
-                elif mode == "custom" and channel != "whatsapp":
-                    if isinstance(payload, dict) and isinstance(payload.get("text"), str):
+                elif mode == "custom":
+                    if isinstance(payload, TraceEvent):
+                        # Live node events (tool.*) take the same path as trace events.
+                        self._emit_trace_event(job, channel, payload, sub_agent_id)
+                    elif (
+                        channel != "whatsapp"
+                        and isinstance(payload, dict)
+                        and isinstance(payload.get("text"), str)
+                    ):
                         self._publish(
                             job,
                             EventType.MESSAGE_DELTA,
