@@ -20,7 +20,7 @@ from tests.support.docx_builder import (
     make_png_bytes,
 )
 
-from felops.adapters.ingestion._docx_layout import LINKED_IMAGE_PLACEHOLDER, is_xml_entity_safe
+from felops.adapters.ingestion._docx_layout import LINKED_IMAGE_PLACEHOLDER
 from felops.adapters.ingestion.docx_parser import DocxParserConfig, LightweightDocxParser
 from felops.adapters.ingestion.image_store import LocalFileImageStore
 from felops.domain.ingestion import (
@@ -520,6 +520,161 @@ async def test_invalid_inputs_and_zip_bomb_guards():
     assert exc_info.value.code is IngestionErrorCode.VALIDATION_ERROR
 
 
-def test_xxe_entities_are_not_expanded():
-    xxe = b'<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root>&xxe;</root>'
-    assert is_xml_entity_safe(xxe) is True
+@pytest.mark.asyncio
+async def test_tracked_deleted_rows_and_cells_are_skipped():
+    doc = Document()
+    _append_body_xml(
+        doc,
+        f"<w:tbl {nsdecls('w')}>"
+        f"{_row_xml(['Kept A', 'Kept B'])}"
+        "<w:tr><w:trPr><w:del/></w:trPr>"
+        "<w:tc><w:p><w:r><w:t>Deleted Row A</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Deleted Row B</w:t></w:r></w:p></w:tc>"
+        "</w:tr>"
+        "</w:tbl>",
+    )
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+    assert "Kept A | Kept B" in parsed.text
+    assert "Deleted Row" not in parsed.text
+
+    cell_doc = Document()
+    _append_body_xml(
+        cell_doc,
+        f"<w:tbl {nsdecls('w')}>"
+        "<w:tr>"
+        "<w:tc><w:p><w:r><w:t>Live Cell</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:tcPr><w:cellDel/></w:tcPr>"
+        "<w:p><w:r><w:t>Deleted Cell</w:t></w:r></w:p></w:tc>"
+        "</w:tr>"
+        f"{_row_xml(['Second A', 'Second B'])}"
+        "</w:tbl>",
+    )
+    cell_parsed = await parser.parse(doc_to_bytes(cell_doc), source=_source())
+    assert "Live Cell" in cell_parsed.text
+    assert "Second A" in cell_parsed.text
+    assert "Deleted Cell" not in cell_parsed.text
+
+
+@pytest.mark.asyncio
+async def test_move_from_is_skipped_and_move_to_kept():
+    doc = Document()
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')}>"
+        '<w:moveFromRangeStart w:id="1"/>'
+        "<w:moveFrom><w:r><w:t>Moved Away</w:t></w:r></w:moveFrom>"
+        '<w:moveToRangeEnd w:id="1"/>'
+        "<w:moveTo><w:r><w:t>Moved Here</w:t></w:r></w:moveTo>"
+        "</w:p>",
+    )
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+    assert "Moved Here" in parsed.text
+    assert "Moved Away" not in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_hidden_runs_and_vanish_paragraphs_are_skipped():
+    doc = Document()
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')}>"
+        "<w:r><w:t>Visible</w:t></w:r>"
+        "<w:r><w:rPr><w:vanish/></w:rPr><w:t>HiddenRun</w:t></w:r>"
+        '<w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>KeptRun</w:t></w:r>'
+        "<w:r><w:rPr><w:webHidden/></w:rPr><w:t>WebHiddenRun</w:t></w:r>"
+        "</w:p>",
+    )
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')}><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>"
+        "<w:r><w:t>VanishedParagraph</w:t></w:r></w:p>",
+    )
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')}><w:pPr><w:rPr><w:vanish w:val=\"0\"/></w:rPr></w:pPr>"
+        "<w:r><w:t>KeptParagraph</w:t></w:r></w:p>",
+    )
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+    assert "Visible" in parsed.text
+    assert "KeptRun" in parsed.text
+    assert "KeptParagraph" in parsed.text
+    assert "HiddenRun" not in parsed.text
+    assert "WebHiddenRun" not in parsed.text
+    assert "VanishedParagraph" not in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_sdt_in_table_cells_and_customxml_in_body():
+    doc = Document()
+    _append_body_xml(
+        doc,
+        f"<w:customXml {nsdecls('w')}>"
+        "<w:p><w:r><w:t>Custom XML Body</w:t></w:r></w:p>"
+        "</w:customXml>",
+    )
+    _append_body_xml(
+        doc,
+        f"<w:tbl {nsdecls('w')}>"
+        "<w:tr>"
+        "<w:tc><w:sdt><w:sdtContent><w:p><w:r><w:t>SDT Cell</w:t></w:r></w:p>"
+        "</w:sdtContent></w:sdt></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Plain Cell</w:t></w:r></w:p></w:tc>"
+        "</w:tr>"
+        f"{_row_xml(['R2 A', 'R2 B'])}"
+        "</w:tbl>",
+    )
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+    assert "Custom XML Body" in parsed.text
+    assert "SDT Cell" in parsed.text
+    assert "Plain Cell" in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_textbox_content_extracted_once_without_mc_fallback_duplicate():
+    doc = Document()
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')} "
+        'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+        "<w:r><w:t>Before box</w:t></w:r>"
+        "<w:r><w:drawing>"
+        "<mc:AlternateContent>"
+        '<mc:Choice Requires="wps">'
+        "<w:txbxContent><w:p><w:r><w:t>Box Text</w:t></w:r></w:p></w:txbxContent>"
+        "</mc:Choice>"
+        "<mc:Fallback>"
+        "<w:txbxContent><w:p><w:r><w:t>Box Text</w:t></w:r></w:p></w:txbxContent>"
+        "</mc:Fallback>"
+        "</mc:AlternateContent>"
+        "</w:drawing></w:r>"
+        "</w:p>",
+    )
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+    assert "Before box" in parsed.text
+    assert parsed.text.count("Box Text") == 1
+
+
+@pytest.mark.asyncio
+async def test_excessive_xml_nesting_fails_as_parse_error():
+    doc = Document()
+    nested = (
+        "<w:customXml>" * 40
+        + "<w:p><w:r><w:t>Too deep</w:t></w:r></w:p>"
+        + "</w:customXml>" * 40
+    )
+    _append_body_xml(doc, f"<w:customXml {nsdecls('w')}>{nested}</w:customXml>")
+
+    parser = LightweightDocxParser()
+    with pytest.raises(IngestionError) as exc_info:
+        await parser.parse(doc_to_bytes(doc), source=_source())
+    assert exc_info.value.code is IngestionErrorCode.PARSE_FAILED

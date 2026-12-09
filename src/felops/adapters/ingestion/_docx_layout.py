@@ -10,8 +10,6 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
-from lxml import etree
-
 from felops.adapters.ingestion._markdown import clean_table_cell, format_gfm_table
 
 _NS = {
@@ -37,6 +35,8 @@ _HEADING_NAME_RE = re.compile(r"^heading\s+([1-9]\d*)$", re.IGNORECASE)
 _TOC_NAME_RE = re.compile(r"^toc(?:\s+(?:heading|\d+))?$", re.IGNORECASE)
 _SENTENCE_END_RE = re.compile(r"[.?!:;,؟؛،]$")
 _ALLOWED_LINK_SCHEMES = frozenset({"http", "https", "mailto"})
+_FALSE_TOGGLE_VALUES = frozenset({"0", "false", "off"})
+_MAX_WALK_DEPTH = 32
 
 LINKED_IMAGE_PLACEHOLDER = "[Image omitted: linked image]"
 UNSUPPORTED_IMAGE_PLACEHOLDER = "[Image omitted: unsupported vector format]"
@@ -77,6 +77,41 @@ def _w_attr(el: Any, local: str) -> str | None:
     return el.get(f"{_W}{local}")
 
 
+def _is_toggle_on(el: Any) -> bool:
+    """Return True for an OOXML on/off property element (absent val means on)."""
+    if el is None:
+        return False
+    val = _w_attr(el, "val")
+    return val is None or val.strip().lower() not in _FALSE_TOGGLE_VALUES
+
+
+def _run_is_hidden_or_deleted(r_el: Any) -> bool:
+    rpr = r_el.find(f"{_W}rPr")
+    if rpr is None:
+        return False
+    if rpr.find(f"{_W}del") is not None or rpr.find(f"{_W}moveFrom") is not None:
+        return True
+    return _is_toggle_on(rpr.find(f"{_W}vanish")) or _is_toggle_on(rpr.find(f"{_W}webHidden"))
+
+
+def _paragraph_is_hidden_or_deleted(p_el: Any) -> bool:
+    ppr = p_el.find(f"{_W}pPr")
+    if ppr is None:
+        return False
+    rpr = ppr.find(f"{_W}rPr")
+    if rpr is None:
+        return False
+    if rpr.find(f"{_W}del") is not None or rpr.find(f"{_W}moveFrom") is not None:
+        return True
+    return _is_toggle_on(rpr.find(f"{_W}vanish")) or _is_toggle_on(rpr.find(f"{_W}webHidden"))
+
+
+def _ensure_walk_depth(depth: int) -> None:
+    if depth > _MAX_WALK_DEPTH:
+        raise ValueError("DOCX XML exceeds maximum nesting depth")
+
+
+
 def _local_name(el: Any) -> str:
     tag = el.tag
     if not isinstance(tag, str):
@@ -101,13 +136,21 @@ def _iter_unwrapped_children(parent: Any, tag: str) -> list[Any]:
 
 
 def _iter_table_rows(tbl_el: Any) -> list[Any]:
-    """Return a table's ``w:tr`` rows, unwrapping sdt/customXml wrappers."""
-    return _iter_unwrapped_children(tbl_el, f"{_W}tr")
+    """Return live ``w:tr`` rows, unwrapping sdt/customXml wrappers."""
+    return [
+        tr
+        for tr in _iter_unwrapped_children(tbl_el, f"{_W}tr")
+        if tr.find(f"{_W}trPr/{_W}del") is None
+    ]
 
 
 def _iter_row_cells(tr_el: Any) -> list[Any]:
-    """Return a row's ``w:tc`` cells, unwrapping sdt/customXml wrappers."""
-    return _iter_unwrapped_children(tr_el, f"{_W}tc")
+    """Return live ``w:tc`` cells, unwrapping sdt/customXml wrappers."""
+    return [
+        tc
+        for tc in _iter_unwrapped_children(tr_el, f"{_W}tc")
+        if tc.find(f"{_W}tcPr/{_W}cellDel") is None
+    ]
 
 
 def _build_style_map(document: Any) -> dict[str, dict[str, Any]]:
@@ -407,11 +450,16 @@ class _DocxWalker:
         run_sizes: list[float],
         run_bolds: list[bool],
         context_text_parts: list[str],
+        depth: int = 0,
     ) -> None:
+        _ensure_walk_depth(depth)
         tag = node.tag
         if tag in (
             f"{_W}del",
             f"{_W}delText",
+            f"{_W}moveFrom",
+            f"{_W}moveFromRangeStart",
+            f"{_W}moveFromRangeEnd",
             f"{_W}instrText",
             f"{_W}footnoteReference",
             f"{_W}endnoteReference",
@@ -429,6 +477,7 @@ class _DocxWalker:
                         run_sizes=run_sizes,
                         run_bolds=run_bolds,
                         context_text_parts=context_text_parts,
+                        depth=depth + 1,
                     )
             return
         if tag == f"{_W}txbxContent":
@@ -457,6 +506,7 @@ class _DocxWalker:
                     run_sizes=run_sizes,
                     run_bolds=run_bolds,
                     context_text_parts=context_text_parts,
+                    depth=depth + 1,
                 )
             link_text = "".join(link_parts).strip()
             if not link_text:
@@ -493,7 +543,7 @@ class _DocxWalker:
                     out_text.append(f"\n\n{LINKED_IMAGE_PLACEHOLDER}\n\n")
             # Also descend into any text boxes embedded inside the drawing,
             # respecting mc:AlternateContent Choice-only and skipping deletions.
-            self._collect_txbx_in_subtree(node, out_txbx)
+            self._collect_txbx_in_subtree(node, out_txbx, depth=depth + 1)
             return
         if tag == f"{_V}imagedata":
             rid = node.get(f"{_R}id")
@@ -504,6 +554,8 @@ class _DocxWalker:
             return
 
         if tag == f"{_W}r":
+            if _run_is_hidden_or_deleted(node):
+                return
             has_text = any(
                 el.tag in (f"{_W}t", f"{_M}t") and (el.text or "").strip()
                 for el in node.iter()
@@ -523,24 +575,47 @@ class _DocxWalker:
                 run_sizes=run_sizes,
                 run_bolds=run_bolds,
                 context_text_parts=context_text_parts,
+                depth=depth + 1,
             )
 
-    def _collect_txbx_in_subtree(self, node: Any, out_txbx: list[Any]) -> None:
+    def _collect_txbx_in_subtree(
+        self, node: Any, out_txbx: list[Any], *, depth: int = 0
+    ) -> None:
+        _ensure_walk_depth(depth)
         for child in node:
             tag = child.tag
-            if tag in (f"{_W}del", f"{_W}delText", f"{_MC}Fallback"):
+            if tag in (
+                f"{_W}del",
+                f"{_W}delText",
+                f"{_W}moveFrom",
+                f"{_W}moveFromRangeStart",
+                f"{_W}moveFromRangeEnd",
+                f"{_MC}Fallback",
+            ):
                 continue
             if tag == f"{_MC}AlternateContent":
                 choice = child.find(f"{_MC}Choice")
                 if choice is not None:
-                    self._collect_txbx_in_subtree(choice, out_txbx)
+                    self._collect_txbx_in_subtree(choice, out_txbx, depth=depth + 1)
                 continue
             if tag == f"{_W}txbxContent":
                 out_txbx.append(child)
                 continue
-            self._collect_txbx_in_subtree(child, out_txbx)
+            self._collect_txbx_in_subtree(child, out_txbx, depth=depth + 1)
 
-    def _parse_paragraph(self, p_el: Any) -> tuple[_ParsedParagraph, list[Any]]:
+    def _parse_paragraph(self, p_el: Any, *, depth: int = 0) -> tuple[_ParsedParagraph, list[Any]]:
+        _ensure_walk_depth(depth)
+        if _paragraph_is_hidden_or_deleted(p_el):
+            return (
+                _ParsedParagraph(
+                    text="",
+                    heading_level=None,
+                    list_prefix=None,
+                    font_size_pt=None,
+                    all_bold=False,
+                ),
+                [],
+            )
         ppr = p_el.find(f"{_W}pPr")
         style_id: str | None = None
         if ppr is not None:
@@ -571,6 +646,7 @@ class _DocxWalker:
                 run_sizes=run_sizes,
                 run_bolds=run_bolds,
                 context_text_parts=ctx_parts,
+                depth=depth + 1,
             )
 
         raw_text = "".join(out_text).strip()
@@ -592,13 +668,15 @@ class _DocxWalker:
         tc_el: Any,
         *,
         cell_images: list[str],
+        depth: int = 0,
     ) -> tuple[str, list[_ParsedParagraph]]:
         """Extract cell text (joining paragraphs with '; ') and raw parsed paragraphs."""
+        _ensure_walk_depth(depth)
         para_texts: list[str] = []
         parsed_paras: list[_ParsedParagraph] = []
         for child in tc_el:
             if child.tag == f"{_W}p":
-                parsed, txbxs = self._parse_paragraph(child)
+                parsed, txbxs = self._parse_paragraph(child, depth=depth + 1)
                 parsed_paras.append(parsed)
                 cleaned_parts: list[str] = []
                 for line in parsed.text.splitlines():
@@ -614,11 +692,13 @@ class _DocxWalker:
                     para_texts.append(joined)
                 for tb in txbxs:
                     for tb_p in tb.findall(f"{_W}p"):
-                        tb_parsed, _ = self._parse_paragraph(tb_p)
+                        tb_parsed, _ = self._parse_paragraph(tb_p, depth=depth + 1)
                         if tb_parsed.text:
                             para_texts.append(tb_parsed.text)
             elif child.tag == f"{_W}tbl":
-                nested_rows = self._extract_table_grid(child, cell_images=cell_images)
+                nested_rows = self._extract_table_grid(
+                    child, cell_images=cell_images, depth=depth + 1
+                )
                 flat_rows = [
                     " / ".join(c for c in row if c)
                     for row in nested_rows
@@ -626,6 +706,22 @@ class _DocxWalker:
                 ]
                 if flat_rows:
                     para_texts.append("; ".join(flat_rows))
+            elif child.tag == f"{_W}sdt":
+                sdt_content = child.find(f"{_W}sdtContent")
+                if sdt_content is not None:
+                    nested_text, nested_paras = self._collect_cell_content(
+                        sdt_content, cell_images=cell_images, depth=depth + 1
+                    )
+                    if nested_text:
+                        para_texts.append(nested_text)
+                    parsed_paras.extend(nested_paras)
+            elif child.tag == f"{_W}customXml":
+                nested_text, nested_paras = self._collect_cell_content(
+                    child, cell_images=cell_images, depth=depth + 1
+                )
+                if nested_text:
+                    para_texts.append(nested_text)
+                parsed_paras.extend(nested_paras)
         return "; ".join(para_texts), parsed_paras
 
     def _extract_table_grid(
@@ -633,8 +729,10 @@ class _DocxWalker:
         tbl_el: Any,
         *,
         cell_images: list[str],
+        depth: int = 0,
     ) -> list[list[str]]:
         """Extract a ``w:tbl`` into a 2D grid, repeating merged cell values."""
+        _ensure_walk_depth(depth)
         grid: list[list[str]] = []
         for tr_el in _iter_table_rows(tbl_el):
             row: list[str] = []
@@ -653,7 +751,9 @@ class _DocxWalker:
                     if vm is not None:
                         v_merge = _w_attr(vm, "val") or "continue"
 
-                cell_text, _ = self._collect_cell_content(tc_el, cell_images=cell_images)
+                cell_text, _ = self._collect_cell_content(
+                    tc_el, cell_images=cell_images, depth=depth + 1
+                )
                 if v_merge == "continue" and not cell_text and grid:
                     prev_row = grid[-1]
                     for offset in range(grid_span):
@@ -687,7 +787,10 @@ class _DocxWalker:
             max_cols = max(max_cols, cols)
         return len(tr_els), max_cols
 
-    def _walk_table(self, tbl_el: Any, out_items: list[tuple[str, Any]]) -> None:
+    def _walk_table(
+        self, tbl_el: Any, out_items: list[tuple[str, Any]], *, depth: int = 0
+    ) -> None:
+        _ensure_walk_depth(depth)
         nrows, max_cols = self._table_dims(tbl_el)
         if nrows == 0 or max_cols == 0:
             return
@@ -695,11 +798,11 @@ class _DocxWalker:
             # Layout table (1 column or single cell): emit cell paragraphs as normal blocks.
             for tr_el in _iter_table_rows(tbl_el):
                 for tc_el in _iter_row_cells(tr_el):
-                    self._walk_container(tc_el, out_items)
+                    self._walk_container(tc_el, out_items, depth=depth + 1)
             return
 
         cell_images: list[str] = []
-        rows = self._extract_table_grid(tbl_el, cell_images=cell_images)
+        rows = self._extract_table_grid(tbl_el, cell_images=cell_images, depth=depth + 1)
         if not rows:
             return
 
@@ -739,7 +842,10 @@ class _DocxWalker:
         for img_tok in cell_images:
             out_items.append(("block", img_tok))
 
-    def _walk_container(self, container: Any, out_items: list[tuple[str, Any]]) -> None:
+    def _walk_container(
+        self, container: Any, out_items: list[tuple[str, Any]], *, depth: int = 0
+    ) -> None:
+        _ensure_walk_depth(depth)
         for child in container:
             tag = child.tag
             if tag == f"{_W}sectPr":
@@ -747,10 +853,13 @@ class _DocxWalker:
             if tag == f"{_W}sdt":
                 sdt_content = child.find(f"{_W}sdtContent")
                 if sdt_content is not None:
-                    self._walk_container(sdt_content, out_items)
+                    self._walk_container(sdt_content, out_items, depth=depth + 1)
+                continue
+            if tag in (f"{_W}customXml", f"{_W}sdtContent"):
+                self._walk_container(child, out_items, depth=depth + 1)
                 continue
             if tag == f"{_W}p":
-                parsed, txbxs = self._parse_paragraph(child)
+                parsed, txbxs = self._parse_paragraph(child, depth=depth + 1)
                 if not parsed.is_toc and parsed.text:
                     out_items.append(("para", parsed))
                     if parsed.is_styled_heading and parsed.heading_level is not None:
@@ -758,10 +867,10 @@ class _DocxWalker:
                     else:
                         self._last_para = parsed.text
                 for tb in txbxs:
-                    self._walk_container(tb, out_items)
+                    self._walk_container(tb, out_items, depth=depth + 1)
                 continue
             if tag == f"{_W}tbl":
-                self._walk_table(child, out_items)
+                self._walk_table(child, out_items, depth=depth + 1)
 
     def walk(self) -> DocxWalkResult:
         body = self._doc.element.body
@@ -830,10 +939,3 @@ class _DocxWalker:
 def walk_docx_body(document: Any) -> DocxWalkResult:
     """Walk a ``python-docx`` Document body into Markdown blocks and image refs."""
     return _DocxWalker(document).walk()
-
-
-def is_xml_entity_safe(xml_bytes: bytes) -> bool:
-    """Verify lxml's parser does not expand XML entities."""
-    parser = etree.XMLParser(resolve_entities=False)
-    etree.fromstring(xml_bytes, parser=parser)
-    return True
