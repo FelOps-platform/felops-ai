@@ -20,7 +20,7 @@ from tests.support.docx_builder import (
     make_png_bytes,
 )
 
-from felops.adapters.ingestion._docx_layout import LINKED_IMAGE_PLACEHOLDER
+from felops.adapters.ingestion._docx_layout import LINKED_IMAGE_PLACEHOLDER, walk_docx_body
 from felops.adapters.ingestion.docx_parser import DocxParserConfig, LightweightDocxParser
 from felops.adapters.ingestion.image_store import LocalFileImageStore
 from felops.domain.ingestion import (
@@ -678,3 +678,136 @@ async def test_excessive_xml_nesting_fails_as_parse_error():
     with pytest.raises(IngestionError) as exc_info:
         await parser.parse(doc_to_bytes(doc), source=_source())
     assert exc_info.value.code is IngestionErrorCode.PARSE_FAILED
+
+
+@pytest.mark.asyncio
+async def test_localized_heading_style_id_matches_heading_level():
+    doc = Document()
+    doc.styles.element.append(
+        parse_xml(
+            f'<w:style {nsdecls("w")} w:type="paragraph" w:styleId="Heading1">'
+            '<w:name w:val="Título 1"/>'
+            '<w:pPr><w:outlineLvl w:val="0"/></w:pPr>'
+            "</w:style>"
+        )
+    )
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')}><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr>"
+        "<w:r><w:t>Título del documento</w:t></w:r></w:p>",
+    )
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+    assert "# Título del documento" in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_toc_sdt_gallery_and_contents_style_are_skipped():
+    doc = Document()
+    doc.styles.element.append(
+        parse_xml(
+            f'<w:style {nsdecls("w")} w:type="paragraph" w:styleId="Contents1">'
+            '<w:name w:val="Contents 1"/>'
+            "</w:style>"
+        )
+    )
+    _append_body_xml(
+        doc,
+        f"<w:sdt {nsdecls('w')}>"
+        "<w:sdtPr><w:docPartObj>"
+        '<w:docPartGallery w:val="Table of Contents"/>'
+        "</w:docPartObj></w:sdtPr>"
+        "<w:sdtContent><w:p><w:r><w:t>TOC Gallery Entry</w:t></w:r></w:p></w:sdtContent>"
+        "</w:sdt>",
+    )
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')}><w:pPr><w:pStyle w:val=\"Contents1\"/></w:pPr>"
+        "<w:r><w:t>Contents Style Entry</w:t></w:r></w:p>",
+    )
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')}><w:r><w:t>Real body text.</w:t></w:r></w:p>",
+    )
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+    assert "TOC Gallery Entry" not in parsed.text
+    assert "Contents Style Entry" not in parsed.text
+    assert "Real body text." in parsed.text
+
+
+def test_style_inherited_numid_keeps_explicit_ilvl_and_four_space_nesting():
+    doc = Document()
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')}><w:pPr><w:pStyle w:val=\"ListNumber\"/></w:pPr>"
+        "<w:r><w:t>Parent step</w:t></w:r></w:p>",
+    )
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')}><w:pPr><w:pStyle w:val=\"ListNumber\"/>"
+        '<w:numPr><w:ilvl w:val="1"/></w:numPr></w:pPr>'
+        "<w:r><w:t>Child step</w:t></w:r></w:p>",
+    )
+
+    # Walk the layout directly: the parser strips each block's leading indent.
+    result = walk_docx_body(doc)
+    assert "1. Parent step" in result.blocks
+    assert "    1. Child step" in result.blocks
+
+
+@pytest.mark.asyncio
+async def test_numfmt_none_renders_as_normal_paragraph():
+    doc = Document()
+    numbering = doc.part.numbering_part.element
+    numbering.append(
+        parse_xml(
+            f'<w:abstractNum {nsdecls("w")} w:abstractNumId="99">'
+            '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="none"/>'
+            '<w:lvlText w:val=""/></w:lvl>'
+            "</w:abstractNum>"
+        )
+    )
+    numbering.append(
+        parse_xml(
+            f'<w:num {nsdecls("w")} w:numId="99">'
+            '<w:abstractNumId w:val="99"/>'
+            "</w:num>"
+        )
+    )
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')}><w:pPr><w:numPr>"
+        '<w:ilvl w:val="0"/><w:numId w:val="99"/>'
+        "</w:numPr></w:pPr>"
+        "<w:r><w:t>Unnumbered paragraph</w:t></w:r></w:p>",
+    )
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+    assert "Unnumbered paragraph" in parsed.text
+    assert "1. Unnumbered paragraph" not in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_no_break_hyphen_and_soft_hyphen_cleanup():
+    doc = Document()
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')}>"
+        "<w:r><w:t>Well</w:t></w:r>"
+        "<w:r><w:noBreakHyphen/><w:t>known</w:t></w:r>"
+        "</w:p>",
+    )
+    _append_body_xml(
+        doc,
+        f"<w:p {nsdecls('w')}><w:r><w:t>Soft\u00adhyphen</w:t></w:r></w:p>",
+    )
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+    assert "Well-known" in parsed.text
+    assert "Softhyphen" in parsed.text
+    assert "\u00ad" not in parsed.text

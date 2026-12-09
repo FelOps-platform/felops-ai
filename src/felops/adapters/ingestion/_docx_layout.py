@@ -31,8 +31,9 @@ _M = f"{{{_NS['m']}}}"
 _MC = f"{{{_NS['mc']}}}"
 _V = f"{{{_NS['v']}}}"
 
-_HEADING_NAME_RE = re.compile(r"^heading\s+([1-9]\d*)$", re.IGNORECASE)
-_TOC_NAME_RE = re.compile(r"^toc(?:\s+(?:heading|\d+))?$", re.IGNORECASE)
+_HEADING_NAME_RE = re.compile(r"^heading\s*([1-9]\d*)$", re.IGNORECASE)
+_TOC_NAME_RE = re.compile(r"^toc(?:\s*(?:heading|\d+))?$", re.IGNORECASE)
+_TOC_CONTENTS_RE = re.compile(r"^contents\s*\d*$", re.IGNORECASE)
 _SENTENCE_END_RE = re.compile(r"[.?!:;,؟؛،]$")
 _ALLOWED_LINK_SCHEMES = frozenset({"http", "https", "mailto"})
 _FALSE_TOGGLE_VALUES = frozenset({"0", "false", "off"})
@@ -109,7 +110,6 @@ def _paragraph_is_hidden_or_deleted(p_el: Any) -> bool:
 def _ensure_walk_depth(depth: int) -> None:
     if depth > _MAX_WALK_DEPTH:
         raise ValueError("DOCX XML exceeds maximum nesting depth")
-
 
 
 def _local_name(el: Any) -> str:
@@ -209,6 +209,7 @@ def _build_style_map(document: Any) -> dict[str, dict[str, Any]]:
                 bold = bval not in ("0", "false", "off")
 
         styles[style_id] = {
+            "style_id": style_id,
             "name": name,
             "based_on": based_on,
             "outline_lvl": outline_lvl,
@@ -299,13 +300,15 @@ def _heading_from_style(
 
     chain = _resolve_style_chain(style_id, styles)
     for entry in chain:
-        name = entry.get("name")
-        if name:
-            if _TOC_NAME_RE.match(name.strip()):
+        for candidate in (entry.get("style_id"), entry.get("name")):
+            if not candidate:
+                continue
+            label = candidate.strip()
+            if _TOC_NAME_RE.match(label) or _TOC_CONTENTS_RE.match(label):
                 return None, True, False
-            if name.strip().lower() == "title":
+            if label.lower() == "title":
                 return 1, False, True
-            m = _HEADING_NAME_RE.match(name.strip())
+            m = _HEADING_NAME_RE.match(label)
             if m:
                 return min(int(m.group(1)), 6), False, True
 
@@ -326,6 +329,7 @@ def _list_prefix_from_p(
     ppr = p_el.find(f"{_W}pPr")
     num_id: str | None = None
     ilvl: int = 0
+    has_explicit_ilvl = False
     style_id: str | None = None
     if ppr is not None:
         ps = ppr.find(f"{_W}pStyle")
@@ -341,12 +345,14 @@ def _list_prefix_from_p(
                 iv = _w_attr(ilvl_el, "val")
                 if iv is not None and iv.isdigit():
                     ilvl = int(iv)
+                    has_explicit_ilvl = True
 
     if num_id is None and style_id:
         for entry in _resolve_style_chain(style_id, styles):
             if entry.get("num_id") is not None:
                 num_id = entry["num_id"]
-                ilvl = entry.get("ilvl", 0)
+                if not has_explicit_ilvl:
+                    ilvl = entry.get("ilvl", 0)
                 break
 
     if not num_id or num_id == "0":
@@ -355,7 +361,9 @@ def _list_prefix_from_p(
         (num_id, ilvl),
         "bullet" if "bullet" in (style_id or "").lower() else "decimal",
     )
-    indent = "  " * min(ilvl, 4)
+    if fmt == "none":
+        return None
+    indent = "    " * min(ilvl, 4)
     marker = "-" if fmt == "bullet" else "1."
     return f"{indent}{marker} "
 
@@ -490,6 +498,9 @@ class _DocxWalker:
             return
         if tag == f"{_W}tab":
             out_text.append(" ")
+            return
+        if tag == f"{_W}noBreakHyphen":
+            out_text.append("-")
             return
         if tag in (f"{_W}br", f"{_W}cr"):
             out_text.append("\n")
@@ -649,7 +660,7 @@ class _DocxWalker:
                 depth=depth + 1,
             )
 
-        raw_text = "".join(out_text).strip()
+        raw_text = "".join(out_text).replace("\u00ad", "").strip()
         font_size = statistics.median(run_sizes) if run_sizes else None
         all_bold = bool(run_bolds) and all(run_bolds)
         parsed = _ParsedParagraph(
@@ -851,6 +862,11 @@ class _DocxWalker:
             if tag == f"{_W}sectPr":
                 continue
             if tag == f"{_W}sdt":
+                gallery = child.find(f"{_W}sdtPr/{_W}docPartObj/{_W}docPartGallery")
+                if gallery is not None and "table of contents" in (
+                    _w_attr(gallery, "val") or ""
+                ).strip().lower():
+                    continue
                 sdt_content = child.find(f"{_W}sdtContent")
                 if sdt_content is not None:
                     self._walk_container(sdt_content, out_items, depth=depth + 1)
