@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for #134 from `dev` at `c0d4444` and Task 2.7 Part 1 `#152`, 8 December 2026)
+## Verified technical state (updated for #134 from `dev` at `c0d4444` and Task 2.7 Part 1 `#152` and Task 2.6, 8 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route needs
   `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a mismatch, 500 when the
@@ -24,7 +24,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **SSE events** ([`routes/events.py`](../src/felops/api/routes/events.py)):
   `GET /workspaces/{workspace_id}/conversations/{conversation_id}/events` streams per-conversation
   events via the in-process [`EventBus`](../src/felops/services/event_bus.py) with `Last-Event-ID`
-  replay and periodic keepalives ([#144](https://github.com/FelOps-platform/felops-ai/pull/144)).
+  replay and periodic keepalives ([#144](https://github.com/FelOps-platform/felops-ai/pull/144)). `retrieval.completed` and `tool.*` reach the bus with the full envelope (`workspace_id`, `agent_id`, `sub_agent_id`, `conversation_id`, `job_id`, per-conversation `seq`) and the contract `data` keys (task 2.6).
 - **Knowledge sources** ([`knowledge_sources.py`](../src/felops/api/knowledge_sources.py)):
   `POST /workspaces/{workspace_id}/knowledge-sources` (202; requires and echoes a positive integer
   `source_id` assigned by the Backend, returning 409 on duplicate `(workspace_id, source_id)`) and
@@ -72,7 +72,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   (`backend_timeout`, `backend_unavailable`, `execution_in_progress`) with the same `idem_key`;
   terminal provider errors are the Backend's retry responsibility, and a duplicate key replays the
   stored result/error. Authorization (the effective-set allowlist) remains upstream in
-  `policy_check`; no graph node calls the executor yet.
+  `policy_check`; no graph node calls the executor yet. Passing `felops.orchestrator.stream_events.emit_to_stream` as `ExecutorOptions.emit` streams `tool.*` live from inside a graph node; `MessageService` publishes them through its trace-event path (task 2.6).
 - **Backend connector** ([`connector/backend.py`](../src/felops/adapters/connector/backend.py)):
   `BackendConnector` implements the `Connector` port over `POST /internal/workspaces/{workspace_id}/tools/call`
   with `AUTH__AI_IDENTITY_TOKEN`, omits `conversationId` for preview reads, and polls bounded `202 running`
