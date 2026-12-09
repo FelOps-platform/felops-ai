@@ -9,7 +9,7 @@ import io
 import logging
 import threading
 import zipfile
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 
 from docx import Document as open_docx_document
@@ -75,6 +75,40 @@ class _DocxCpuResult:
     token_to_image_id: dict[str, str]
     pending_images: tuple[_PendingDocxImage, ...]
     is_image_only: bool
+
+
+def _render_markdown(
+    cpu_result: _DocxCpuResult,
+    vision_outputs: Mapping[str, str],
+    ref_by_id_or_none: Mapping[str, ExtractedImageRef] | None,
+) -> str:
+    """Render normalized Markdown, using empty image keys for a pre-save lower bound."""
+    rendered_blocks: list[str] = []
+    for block in cpu_result.blocks:
+        resolved = block
+        for token, replacement in cpu_result.token_replacements.items():
+            if token in resolved:
+                resolved = resolved.replace(token, replacement)
+        for token, image_id in cpu_result.token_to_image_id.items():
+            if token not in resolved:
+                continue
+            ref = ref_by_id_or_none.get(image_id) if ref_by_id_or_none is not None else None
+            storage_key = ref.storage_key if ref is not None else ""
+            if cpu_result.is_image_only:
+                ocr_md = vision_outputs.get(image_id, "").strip()
+                img_md = f"![Image {image_id}]({storage_key})"
+                if ocr_md:
+                    img_md = f"{img_md}\n\n{ocr_md}"
+            else:
+                img_md = format_image_markdown(
+                    image_id,
+                    storage_key,
+                    vision_outputs.get(image_id),
+                )
+            resolved = resolved.replace(token, img_md)
+        if resolved.strip():
+            rendered_blocks.append(resolved.strip())
+    return sanitize_markdown("\n\n".join(rendered_blocks))
 
 
 def _validate_zip_container(raw: bytes, config: DocxParserConfig) -> None:
@@ -429,6 +463,21 @@ class LightweightDocxParser:
                 retryable=False,
             )
 
+        precheck_markdown = _render_markdown(cpu_result, vision_outputs, None)
+        if not precheck_markdown:
+            raise IngestionError(
+                IngestionErrorCode.EMPTY_CONTENT,
+                "DOCX contains no extractable text",
+                retryable=False,
+            )
+        if len(precheck_markdown) > self._config.max_extracted_chars:
+            raise IngestionError(
+                IngestionErrorCode.VALIDATION_ERROR,
+                f"Extracted Markdown exceeds maximum length of "
+                f"{self._config.max_extracted_chars} characters",
+                retryable=False,
+            )
+
         if self._image_store is not None:
             try:
                 await self._image_store.delete_source(
@@ -448,17 +497,23 @@ class LightweightDocxParser:
                     retryable=True,
                 ) from exc
 
+        in_flight_saves: list[asyncio.Task[str]] = []
+
         async def _save_image(pending: _PendingDocxImage) -> ExtractedImageRef:
             ext = ".jpg" if pending.mime_type == "image/jpeg" else ".png"
             if self._image_store is not None:
                 try:
-                    storage_key = await self._image_store.save(
-                        workspace_id=source.workspace_id,
-                        source_id=source.source_id,
-                        image_id=pending.image_id,
-                        data=pending.data,
-                        mime_type=pending.mime_type,
+                    save_task = asyncio.create_task(
+                        self._image_store.save(
+                            workspace_id=source.workspace_id,
+                            source_id=source.source_id,
+                            image_id=pending.image_id,
+                            data=pending.data,
+                            mime_type=pending.mime_type,
+                        )
                     )
+                    in_flight_saves.append(save_task)
+                    storage_key = await asyncio.shield(save_task)
                 except ValueError as exc:
                     raise IngestionError(
                         IngestionErrorCode.VALIDATION_ERROR,
@@ -489,30 +544,7 @@ class LightweightDocxParser:
                 [_save_image(p) for p in cpu_result.pending_images]
             )
             ref_by_id = {ref.image_id: ref for ref in saved_refs}
-
-            rendered_blocks: list[str] = []
-            for block in cpu_result.blocks:
-                resolved = block
-                for tok, replacement in cpu_result.token_replacements.items():
-                    if tok in resolved:
-                        resolved = resolved.replace(tok, replacement)
-                for tok, image_id in cpu_result.token_to_image_id.items():
-                    if tok in resolved:
-                        ref = ref_by_id[image_id]
-                        if cpu_result.is_image_only:
-                            ocr_md = vision_outputs.get(image_id, "").strip()
-                            img_md = f"![Image {image_id}]({ref.storage_key})"
-                            if ocr_md:
-                                img_md = f"{img_md}\n\n{ocr_md}"
-                        else:
-                            img_md = format_image_markdown(
-                                image_id, ref.storage_key, ref.description
-                            )
-                        resolved = resolved.replace(tok, img_md)
-                if resolved.strip():
-                    rendered_blocks.append(resolved.strip())
-
-            markdown = sanitize_markdown("\n\n".join(rendered_blocks))
+            markdown = _render_markdown(cpu_result, vision_outputs, ref_by_id)
             if not markdown:
                 raise IngestionError(
                     IngestionErrorCode.EMPTY_CONTENT,
@@ -534,6 +566,11 @@ class LightweightDocxParser:
             )
         except BaseException:
             if self._image_store is not None:
+                if in_flight_saves:
+                    with contextlib.suppress(BaseException):
+                        await asyncio.shield(
+                            asyncio.gather(*in_flight_saves, return_exceptions=True)
+                        )
                 with contextlib.suppress(Exception):
                     await asyncio.shield(
                         self._image_store.delete_source(

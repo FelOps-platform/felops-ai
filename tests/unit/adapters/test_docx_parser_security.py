@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import os
+import shutil
 import struct
 import threading
 import zipfile
@@ -331,3 +333,148 @@ async def test_image_after_document_limit_gets_visible_placeholder() -> None:
     parsed = await parser.parse(raw, source=_source())
     assert len(parsed.images) == 1
     assert "[Image omitted: image limit reached]" in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_cancelled_parse_waits_for_in_flight_save_before_cleanup(tmp_path: Path) -> None:
+    class BlockingStore:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.events: list[str] = []
+            self.delete_calls = 0
+            self.source_dir = tmp_path / "ws-security" / "src-security"
+
+        async def save(
+            self,
+            *,
+            workspace_id: str,
+            source_id: str,
+            image_id: str,
+            data: bytes,
+            mime_type: str = "image/png",
+        ) -> str:
+            del mime_type
+
+            def write() -> str:
+                self.started.set()
+                if not self.release.wait(timeout=5):
+                    raise TimeoutError("test did not release blocked image save")
+                self.source_dir.mkdir(parents=True, exist_ok=True)
+                (self.source_dir / f"{image_id}.png").write_bytes(data)
+                return f"local:///{workspace_id}/{source_id}/{image_id}.png"
+
+            key = await asyncio.to_thread(write)
+            self.events.append("save_complete")
+            return key
+
+        async def delete_source(self, *, workspace_id: str, source_id: str) -> int:
+            del workspace_id, source_id
+            self.delete_calls += 1
+            self.events.append("delete")
+            if not self.source_dir.exists():
+                return 0
+            count = len(list(self.source_dir.iterdir()))
+            shutil.rmtree(self.source_dir)
+            return count
+
+    store = BlockingStore()
+    parser = LightweightDocxParser(image_store=store)
+    task = asyncio.create_task(parser.parse(_image_docx(), source=_source()))
+    assert await asyncio.to_thread(store.started.wait, 2)
+
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    assert store.delete_calls == 1
+
+    store.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert store.events[-2:] == ["save_complete", "delete"]
+    assert not store.source_dir.exists()
+
+
+class _FailingVisionClient:
+    async def describe_image(self, *_args, **_kwargs) -> str:
+        raise IngestionError(
+            IngestionErrorCode.PARSE_FAILED,
+            "simulated vision failure",
+            retryable=True,
+        )
+
+    async def ocr_page_to_markdown(self, *_args, **_kwargs) -> str:
+        raise IngestionError(
+            IngestionErrorCode.PARSE_FAILED,
+            "simulated OCR failure",
+            retryable=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_vision_failure_preserves_preexisting_image_store_contents(tmp_path: Path) -> None:
+    store = LocalFileImageStore(tmp_path)
+    await store.save(
+        workspace_id="ws-security",
+        source_id="src-security",
+        image_id="preexisting",
+        data=make_png_bytes(),
+    )
+    image_path = tmp_path / "ws-security" / "src-security" / "preexisting.png"
+    parser = LightweightDocxParser(vision_client=_FailingVisionClient(), image_store=store)
+
+    with pytest.raises(IngestionError, match="simulated vision failure"):
+        await parser.parse(_image_docx(), source=_source())
+
+    assert image_path.is_file()
+
+
+@pytest.mark.asyncio
+async def test_extracted_character_limit_preserves_preexisting_images(tmp_path: Path) -> None:
+    store = LocalFileImageStore(tmp_path)
+    await store.save(
+        workspace_id="ws-security",
+        source_id="src-security",
+        image_id="preexisting",
+        data=make_png_bytes(),
+    )
+    image_path = tmp_path / "ws-security" / "src-security" / "preexisting.png"
+    parser = LightweightDocxParser(
+        image_store=store,
+        config=DocxParserConfig(max_extracted_chars=20),
+    )
+
+    with pytest.raises(IngestionError) as exc_info:
+        await parser.parse(_image_docx(), source=_source())
+
+    assert exc_info.value.code is IngestionErrorCode.VALIDATION_ERROR
+    assert image_path.is_file()
+
+
+@pytest.mark.asyncio
+async def test_mid_batch_save_error_cleans_up_already_written_images(tmp_path: Path) -> None:
+    class FailingSecondSaveStore(LocalFileImageStore):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.first_saved = asyncio.Event()
+
+        async def save(self, *, image_id: str, **kwargs) -> str:
+            if image_id == "img2":
+                await self.first_saved.wait()
+                raise OSError("simulated second save failure")
+            key = await super().save(image_id=image_id, **kwargs)
+            self.first_saved.set()
+            return key
+
+    store = FailingSecondSaveStore(tmp_path)
+    raw = _image_docx(
+        make_png_bytes(160, 100),
+        second_image=make_png_bytes(160, 100, color=(10, 20, 30)),
+    )
+    parser = LightweightDocxParser(image_store=store)
+
+    with pytest.raises(IngestionError, match="Failed to persist extracted image"):
+        await parser.parse(raw, source=_source())
+
+    assert not (tmp_path / "ws-security" / "src-security").exists()
