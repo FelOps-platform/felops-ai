@@ -107,7 +107,7 @@ def _render_markdown(
                 )
             resolved = resolved.replace(token, img_md)
         if resolved.strip():
-            rendered_blocks.append(resolved.strip())
+            rendered_blocks.append(resolved.strip("\n\r").rstrip())
     return sanitize_markdown("\n\n".join(rendered_blocks))
 
 

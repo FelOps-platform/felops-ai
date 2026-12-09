@@ -738,7 +738,8 @@ async def test_toc_sdt_gallery_and_contents_style_are_skipped():
     assert "Real body text." in parsed.text
 
 
-def test_style_inherited_numid_keeps_explicit_ilvl_and_four_space_nesting():
+@pytest.mark.asyncio
+async def test_style_inherited_numid_keeps_explicit_ilvl_and_four_space_nesting():
     doc = Document()
     _append_body_xml(
         doc,
@@ -752,10 +753,14 @@ def test_style_inherited_numid_keeps_explicit_ilvl_and_four_space_nesting():
         "<w:r><w:t>Child step</w:t></w:r></w:p>",
     )
 
-    # Walk the layout directly: the parser strips each block's leading indent.
     result = walk_docx_body(doc)
     assert "1. Parent step" in result.blocks
     assert "    1. Child step" in result.blocks
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+    assert "1. Parent step" in parsed.text
+    assert "\n    1. Child step" in parsed.text
 
 
 @pytest.mark.asyncio
