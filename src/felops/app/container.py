@@ -302,10 +302,18 @@ def init_container(
             chunker=FixedSizeChunker(),
             max_bytes=fetch_settings.max_bytes,
             max_binary_bytes=max(fetch_settings.max_pdf_bytes, fetch_settings.max_docx_bytes),
+            max_binary_bytes_by_type={
+                SourceType.PDF: fetch_settings.max_pdf_bytes,
+                SourceType.DOCX: fetch_settings.max_docx_bytes,
+            },
             max_extracted_chars=max(
                 resolved_settings.ingestion.pdf.max_extracted_chars,
                 resolved_settings.ingestion.docx.max_extracted_chars,
             ),
+            max_extracted_chars_by_type={
+                SourceType.PDF: resolved_settings.ingestion.pdf.max_extracted_chars,
+                SourceType.DOCX: resolved_settings.ingestion.docx.max_extracted_chars,
+            },
         )
 
     knowledge_sources = None

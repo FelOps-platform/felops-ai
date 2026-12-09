@@ -214,6 +214,14 @@ class IngestionDocxSettings(BaseModel):
     max_image_pixels: int = Field(default=50_000_000, gt=0)
     max_images_per_doc: int = Field(default=20, ge=0)
 
+    @model_validator(mode="after")
+    def _validate_image_bounds(self) -> IngestionDocxSettings:
+        if self.max_image_px < self.min_image_px:
+            raise ValueError(
+                "ingestion.docx.max_image_px must be >= ingestion.docx.min_image_px"
+            )
+        return self
+
     def to_docx_parser_config(self) -> DocxParserConfig:
         """Build ``DocxParserConfig`` from merged YAML + env settings."""
         from felops.adapters.ingestion._docx_config import DocxParserConfig

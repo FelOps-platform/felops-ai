@@ -16,7 +16,12 @@ from langgraph.graph.state import CompiledStateGraph
 import felops.app.container as container_module
 from felops.adapters.connector import BackendConnector
 from felops.adapters.embedding import TeiEmbeddingModel
-from felops.adapters.ingestion import LightweightPdfParser, LocalFileImageStore
+from felops.adapters.ingestion import (
+    FixedSizeChunker,
+    LightweightDocxParser,
+    LightweightPdfParser,
+    LocalFileImageStore,
+)
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
 from felops.api.deps import (
@@ -38,7 +43,14 @@ from felops.app.settings import (
     IngestionVisionSettings,
     Settings,
 )
-from felops.domain.ingestion import SourceType
+from felops.domain.ingestion import (
+    ChunkingConfig,
+    IngestionErrorCode,
+    IngestionSource,
+    IngestionStatus,
+    ParsedDocument,
+    SourceType,
+)
 from felops.orchestrator.graph import make_thread_config
 from felops.ports.prompts import PromptScope
 from felops.services.event_bus import EventBus
@@ -363,6 +375,7 @@ def test_init_container_wires_pdf_parser_with_vision_when_configured(
     container = init_container(settings=settings)
     assert container.ingestion is not None
     assert container.ingestion.source_fetcher.max_pdf_bytes == 12_345_678
+    assert container.ingestion.source_fetcher.max_docx_bytes == 12_345_678
     assert container.ingestion.max_binary_bytes == 12_345_678
     pdf_parser = container.ingestion.parsers[SourceType.PDF]
     assert isinstance(pdf_parser, LightweightPdfParser)
@@ -370,6 +383,13 @@ def test_init_container_wires_pdf_parser_with_vision_when_configured(
     assert pdf_parser._vision_client.model == "gemini-2.5-flash-lite"
     assert isinstance(pdf_parser._image_store, LocalFileImageStore)
     assert pdf_parser._image_store.root == (tmp_path / "imgs").resolve()
+    docx_parser = container.ingestion.parsers[SourceType.DOCX]
+    assert isinstance(docx_parser, LightweightDocxParser)
+    assert isinstance(docx_parser._vision_client, LiteLLMVisionClient)
+    assert docx_parser._vision_client is pdf_parser._vision_client
+    assert docx_parser._vision_client.model == "gemini-2.5-flash-lite"
+    assert isinstance(docx_parser._image_store, LocalFileImageStore)
+    assert docx_parser._image_store.root == (tmp_path / "imgs").resolve()
 
 
 def test_init_container_wires_tei_when_embedding_url_set(monkeypatch: pytest.MonkeyPatch):
@@ -591,10 +611,176 @@ def test_init_container_forwards_vision_image_store_and_max_extracted_chars(
     )
     assert container.ingestion is not None
     assert container.ingestion.max_extracted_chars == 123_456
+    assert container.ingestion.max_extracted_chars_by_type == {
+        SourceType.PDF: 123_456,
+        SourceType.DOCX: 123_456,
+    }
     pdf_parser = container.ingestion.parsers[SourceType.PDF]
     assert isinstance(pdf_parser, LightweightPdfParser)
     assert pdf_parser._vision_client is explicit_vision
     assert pdf_parser._image_store is explicit_image_store
+    docx_parser = container.ingestion.parsers[SourceType.DOCX]
+    assert isinstance(docx_parser, LightweightDocxParser)
+    assert docx_parser._vision_client is explicit_vision
+    assert docx_parser._image_store is explicit_image_store
+    assert docx_parser._config.max_extracted_chars == 123_456
+
+
+def test_init_container_keeps_asymmetric_pdf_and_docx_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    settings = Settings(
+        _env_file=None,
+        ingestion=IngestionSettings(
+            fetch=IngestionFetchSettings(max_pdf_bytes=1_000_000, max_docx_bytes=5_000_000),
+            pdf=IngestionPdfSettings(max_extracted_chars=500_000),
+            docx=IngestionDocxSettings(max_extracted_chars=1_500_000),
+        ),
+    )
+
+    container = init_container(settings=settings)
+    assert container.ingestion is not None
+    assert container.ingestion.max_binary_bytes == 5_000_000
+    assert container.ingestion.max_binary_bytes_by_type == {
+        SourceType.PDF: 1_000_000,
+        SourceType.DOCX: 5_000_000,
+    }
+    assert container.ingestion.max_extracted_chars == 1_500_000
+    assert container.ingestion.max_extracted_chars_by_type == {
+        SourceType.PDF: 500_000,
+        SourceType.DOCX: 1_500_000,
+    }
+    assert container.ingestion.source_fetcher.max_pdf_bytes == 1_000_000
+    assert container.ingestion.source_fetcher.max_docx_bytes == 5_000_000
+    assert container.ingestion.parsers[SourceType.PDF]._config.max_extracted_chars == 500_000
+    assert container.ingestion.parsers[SourceType.DOCX]._config.max_extracted_chars == 1_500_000
+
+
+@pytest.mark.asyncio
+async def test_ingestion_pipeline_enforces_per_type_limits_and_validates_positive_bounds() -> None:
+    from tests.fakes.retrieval import FakeEmbeddingModel, FakeVectorStore
+
+    class _StubFetcher:
+        def __init__(self, payloads: dict[SourceType, bytes]) -> None:
+            self.payloads = payloads
+
+        async def fetch(self, ref: str, *, source_type: SourceType = SourceType.TXT) -> bytes:
+            return self.payloads[source_type]
+
+    class _StubParser:
+        def __init__(self, texts: dict[SourceType, str]) -> None:
+            self.texts = texts
+
+        async def parse(self, raw: bytes, *, source: IngestionSource) -> ParsedDocument:
+            return ParsedDocument(text=self.texts[source.type])
+
+    chunker = FixedSizeChunker(ChunkingConfig(chunk_size=100, chunk_overlap=0))
+    with pytest.raises(ValueError, match="max_binary_bytes_by_type"):
+        IngestionPipeline(
+            FakeEmbeddingModel(),
+            FakeVectorStore(),
+            chunker=chunker,
+            max_binary_bytes_by_type={SourceType.DOCX: 0},
+        )
+    with pytest.raises(ValueError, match="max_extracted_chars_by_type"):
+        IngestionPipeline(
+            FakeEmbeddingModel(),
+            FakeVectorStore(),
+            chunker=chunker,
+            max_extracted_chars_by_type={SourceType.PDF: 0},
+        )
+
+    pipeline = IngestionPipeline(
+        FakeEmbeddingModel(),
+        FakeVectorStore(),
+        chunker=chunker,
+        source_fetcher=_StubFetcher(
+            {
+                SourceType.PDF: b"x" * 20,
+                SourceType.DOCX: b"y" * 20,
+            }
+        ),
+        parsers={
+            SourceType.PDF: _StubParser({SourceType.PDF: "ok"}),
+            SourceType.DOCX: _StubParser({SourceType.DOCX: "ok"}),
+        },
+        max_binary_bytes=100,
+        max_binary_bytes_by_type={SourceType.PDF: 10, SourceType.DOCX: 50},
+        max_extracted_chars=100,
+        max_extracted_chars_by_type={SourceType.PDF: 5, SourceType.DOCX: 50},
+    )
+
+    pdf_too_big = await pipeline.ingest(
+        IngestionSource(
+            workspace_id="ws-1",
+            agent_id="1",
+            source_id="1",
+            type=SourceType.PDF,
+            name="a.pdf",
+            ref="https://example.com/a.pdf",
+        )
+    )
+    assert pdf_too_big.status is IngestionStatus.FAILED
+    assert pdf_too_big.error is IngestionErrorCode.VALIDATION_ERROR
+
+    docx_within_binary = await pipeline.ingest(
+        IngestionSource(
+            workspace_id="ws-1",
+            agent_id="1",
+            source_id="2",
+            type=SourceType.DOCX,
+            name="a.docx",
+            ref="https://example.com/a.docx",
+        )
+    )
+    assert docx_within_binary.status is IngestionStatus.READY
+
+    char_pipeline = IngestionPipeline(
+        FakeEmbeddingModel(),
+        FakeVectorStore(),
+        chunker=chunker,
+        source_fetcher=_StubFetcher(
+            {
+                SourceType.PDF: b"x" * 5,
+                SourceType.DOCX: b"y" * 5,
+            }
+        ),
+        parsers={
+            SourceType.PDF: _StubParser({SourceType.PDF: "1234567890"}),
+            SourceType.DOCX: _StubParser({SourceType.DOCX: "1234567890"}),
+        },
+        max_binary_bytes=100,
+        max_binary_bytes_by_type={SourceType.PDF: 50, SourceType.DOCX: 50},
+        max_extracted_chars=100,
+        max_extracted_chars_by_type={SourceType.PDF: 5, SourceType.DOCX: 50},
+    )
+
+    pdf_too_long = await char_pipeline.ingest(
+        IngestionSource(
+            workspace_id="ws-1",
+            agent_id="1",
+            source_id="3",
+            type=SourceType.PDF,
+            name="b.pdf",
+            ref="https://example.com/b.pdf",
+        )
+    )
+    assert pdf_too_long.status is IngestionStatus.FAILED
+    assert pdf_too_long.error is IngestionErrorCode.VALIDATION_ERROR
+
+    docx_within_chars = await char_pipeline.ingest(
+        IngestionSource(
+            workspace_id="ws-1",
+            agent_id="1",
+            source_id="4",
+            type=SourceType.DOCX,
+            name="b.docx",
+            ref="https://example.com/b.docx",
+        )
+    )
+    assert docx_within_chars.status is IngestionStatus.READY
 
 
 @pytest.mark.parametrize(
@@ -695,12 +881,24 @@ def test_importing_container_does_not_load_pdf_vendor_libraries() -> None:
         "import felops.app.settings\n"
         "import felops.app.container\n"
         "import felops.adapters.ingestion\n"
-        "loaded = [m for m in ('pdfplumber', 'pypdfium2', 'pdfminer') if m in sys.modules]\n"
-        "assert not loaded, f'unexpected pdf imports: {loaded}'\n"
-        "from felops.adapters.ingestion import LightweightPdfParser, PdfParserConfig\n"
+        "settings = felops.app.settings.Settings(_env_file=None)\n"
+        "cfg = settings.ingestion.docx.to_docx_parser_config()\n"
+        "from felops.adapters.ingestion import DocxParserConfig\n"
+        "assert cfg.__class__ is DocxParserConfig\n"
+        "vendors = ('pdfplumber', 'pypdfium2', 'pdfminer', 'docx', 'lxml')\n"
+        "loaded = [m for m in vendors if m in sys.modules]\n"
+        "assert not loaded, f'unexpected vendor imports: {loaded}'\n"
+        "assert DocxParserConfig.__name__ == 'DocxParserConfig'\n"
+        "from felops.adapters.ingestion import (\n"
+        "    LightweightDocxParser,\n"
+        "    LightweightPdfParser,\n"
+        "    PdfParserConfig,\n"
+        ")\n"
+        "assert LightweightDocxParser.__name__ == 'LightweightDocxParser'\n"
         "assert LightweightPdfParser.__name__ == 'LightweightPdfParser'\n"
         "assert PdfParserConfig.__name__ == 'PdfParserConfig'\n"
         "assert 'LightweightPdfParser' in dir(felops.adapters.ingestion)\n"
+        "assert 'LightweightDocxParser' in dir(felops.adapters.ingestion)\n"
         "try:\n"
         "    getattr(felops.adapters.ingestion, 'NoSuchExport')\n"
         "except AttributeError:\n"
