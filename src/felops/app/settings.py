@@ -357,6 +357,31 @@ class PromptSettings(BaseModel):
         return root.resolve()
 
 
+class ToolsSettings(BaseModel):
+    """Seed catalog and sub-agent manifests for the Tool Registry.
+
+    The catalog file is the seed copy until startup/push sync lands (task 2.10);
+    the manifests are versioned with the code (design §4.1 inv. 3).
+    """
+
+    catalog_path: NonBlankStr = "fixtures/catalog/catalog.json"
+    subagents_dir: NonBlankStr = "config/subagents"
+    max_steps: int = Field(default=1, ge=1, le=5)
+
+    def resolve_catalog_path(self) -> Path:
+        return _resolve_under_project_root(self.catalog_path)
+
+    def resolve_subagents_dir(self) -> Path:
+        return _resolve_under_project_root(self.subagents_dir)
+
+
+def _resolve_under_project_root(value: str) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = resolve_project_root() / path
+    return path.resolve()
+
+
 class AuthSettings(BaseModel):
     """Service-to-service authentication configuration."""
 
@@ -411,6 +436,7 @@ class Settings(BaseSettings):
     ingestion: IngestionSettings = Field(default_factory=IngestionSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     prompts: PromptSettings = Field(default_factory=PromptSettings)
+    tools: ToolsSettings = Field(default_factory=ToolsSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
     backend: BackendSettings = Field(default_factory=BackendSettings)
 

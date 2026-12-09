@@ -41,9 +41,12 @@ from felops.domain.ingestion import SourceType
 from felops.orchestrator.graph import make_thread_config
 from felops.ports.prompts import PromptScope
 from felops.services.event_bus import EventBus
+from felops.services.executor import Executor
 from felops.services.ingestion import IngestionPipeline
 from felops.services.message_service import MessageService
+from felops.services.policy import PolicyEngine
 from felops.services.retrieval.dense import DenseRetriever
+from felops.services.tool_registry import ToolRegistry
 
 _ENV_PREFIXES = (
     "EMBEDDING__",
@@ -53,6 +56,7 @@ _ENV_PREFIXES = (
     "PROMPTS__",
     "AUTH__",
     "BACKEND__",
+    "TOOLS__",
 )
 
 
@@ -635,12 +639,44 @@ def test_init_container_validates_all_configs_before_instantiating_clients(
         instantiated.append("qdrant")
         raise AssertionError("QdrantVectorStore should not be instantiated")
 
+    def _fail_connector(*args: object, **kwargs: object) -> object:
+        instantiated.append("connector")
+        raise AssertionError("BackendConnector should not be instantiated")
+
     monkeypatch.setattr(container_module, "TeiEmbeddingModel", _fail_tei)
     monkeypatch.setattr(container_module, "QdrantVectorStore", _fail_qdrant)
+    monkeypatch.setattr(container_module, "BackendConnector", _fail_connector)
 
     settings = setup_fn()  # type: ignore[operator]
     with pytest.raises(ValueError, match=error_pattern):
         init_container(settings=settings)
+    assert instantiated == []
+
+
+def test_init_container_rejects_malformed_catalog_before_instantiating_clients(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bad_catalog = tmp_path / "bad_catalog.json"
+    bad_catalog.write_text('{"tools": [{"tool_id": "only_one_field"}]}', encoding="utf-8")
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(bad_catalog))
+
+    instantiated: list[str] = []
+    monkeypatch.setattr(
+        container_module, "TeiEmbeddingModel", lambda *a, **kw: instantiated.append("tei")
+    )
+    monkeypatch.setattr(
+        container_module, "QdrantVectorStore", lambda *a, **kw: instantiated.append("qdrant")
+    )
+    monkeypatch.setattr(
+        container_module, "BackendConnector", lambda *a, **kw: instantiated.append("connector")
+    )
+
+    with pytest.raises(ValueError, match="missing required field"):
+        init_container(settings=Settings(_env_file=None))
     assert instantiated == []
 
 
@@ -664,3 +700,81 @@ def test_importing_container_does_not_load_pdf_vendor_libraries() -> None:
         "    raise AssertionError('expected AttributeError for unknown attribute')\n"
     )
     subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
+
+
+def test_init_container_wires_tool_pipeline_when_backend_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(root / "fixtures/catalog/catalog.json"))
+    monkeypatch.setenv("TOOLS__SUBAGENTS_DIR", str(root / "config/subagents"))
+    monkeypatch.setenv("TOOLS__MAX_STEPS", "3")
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+
+    assert isinstance(container.tool_registry, ToolRegistry)
+    assert isinstance(container.policy_evaluator, PolicyEngine)
+    assert isinstance(container.executor, Executor)
+    assert captured["tool_registry"] is container.tool_registry
+    assert captured["policy_evaluator"] is container.policy_evaluator
+    assert captured["tool_executor"] is container.executor
+    assert captured["max_tool_steps"] == 3
+
+
+def test_init_container_keeps_tools_unwired_on_graph_without_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(root / "fixtures/catalog/catalog.json"))
+    monkeypatch.setenv("TOOLS__SUBAGENTS_DIR", str(root / "config/subagents"))
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+
+    assert isinstance(container.tool_registry, ToolRegistry)
+    assert container.executor is None
+    assert captured["tool_registry"] is None
+    assert captured["policy_evaluator"] is None
+    assert captured["tool_executor"] is None
+
+
+def test_init_container_degrades_gracefully_when_seed_catalog_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(tmp_path / "missing-catalog.json"))
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+
+    assert container.tool_registry is None
+    assert container.policy_evaluator is None
+    assert container.executor is None
+    assert captured["tool_registry"] is None
+
+
+def test_init_container_forwards_explicit_tool_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _capture_graph_build(monkeypatch)
+    reg = object()
+    pol = object()
+    exe = object()
+
+    container = init_container(
+        settings=_unconfigured_settings(monkeypatch),
+        tool_registry=reg,  # type: ignore[arg-type]
+        policy_evaluator=pol,  # type: ignore[arg-type]
+        tool_executor=exe,  # type: ignore[arg-type]
+    )
+
+    assert container.tool_registry is reg
+    assert container.policy_evaluator is pol
+    assert container.executor is exe
+    assert captured["tool_registry"] is reg
+    assert captured["policy_evaluator"] is pol
+    assert captured["tool_executor"] is exe

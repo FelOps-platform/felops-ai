@@ -17,6 +17,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.embedding = container.embedding
     app.state.vector_store = container.vector_store
     app.state.connector = container.connector
+    app.state.tool_registry = container.tool_registry
     app.state.knowledge_sources = container.knowledge_sources
 
     try:
@@ -44,6 +45,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.embedding = None
         app.state.vector_store = None
         app.state.connector = None
+        app.state.tool_registry = None
         app.state.knowledge_sources = None
 
 
