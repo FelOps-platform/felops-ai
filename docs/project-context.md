@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Task 2.4 Graph v2, 9 December 2026)
+## Verified technical state (updated for Task 2.4 Graph v2 `#155` and Task 2.6 `#154`, 9 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route needs
   `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a mismatch, 500 when the
@@ -24,7 +24,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **SSE events** ([`routes/events.py`](../src/felops/api/routes/events.py)):
   `GET /workspaces/{workspace_id}/conversations/{conversation_id}/events` streams per-conversation
   events via the in-process [`EventBus`](../src/felops/services/event_bus.py) with `Last-Event-ID`
-  replay and periodic keepalives ([#144](https://github.com/FelOps-platform/felops-ai/pull/144)).
+  replay and periodic keepalives ([#144](https://github.com/FelOps-platform/felops-ai/pull/144)). `retrieval.completed` (via `execution_trace`) and live `tool.*` (via [`emit_to_stream`](../src/felops/orchestrator/stream_events.py) on LangGraph's `custom` stream) reach the bus with the full 10-field envelope (`event_id`, per-conversation `seq`, `ts`, `type`, `workspace_id`, `agent_id`, `sub_agent_id`, `conversation_id`, `job_id`, `data`) and the contract `data` keys across all channels including `whatsapp` (task 2.6).
 - **Knowledge sources** ([`knowledge_sources.py`](../src/felops/api/knowledge_sources.py)):
   `POST /workspaces/{workspace_id}/knowledge-sources` (202; requires and echoes a positive integer
   `source_id` assigned by the Backend, returning 409 on duplicate `(workspace_id, source_id)`) and
@@ -38,7 +38,8 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `reasoner` proposes at most `tools.max_steps` calls per turn over `ToolRegistryPort.effective_for`,
   `tool_selector` validates JSON Schema arguments and assigns `params_hash` + per-attempt `idem_key`,
   `policy_check` evaluates `PolicyEvaluator` (`ALLOW` → `executor`; `DENY` and `REQUIRE_APPROVAL`
-  route fail-closed to `responder` until Task 3.2 `approval_gate` lands), and `executor` loops
+  route fail-closed to `responder` until Task 3.2 `approval_gate` lands), and `executor` streams
+  `tool.*` live via [`emit_to_stream`](../src/felops/orchestrator/stream_events.py) and loops
   successful calls back to `reasoner` or hands off on `TOOL_FAILED` / `CONNECTOR_NOT_CONNECTED`.
 - **Checkpoints:** `InMemorySaver` unless a checkpointer is injected. No code in `src/` reads
   `DATABASE_URL` or opens Postgres, so the Postgres checkpointer (task 3.1) is not built.
@@ -76,8 +77,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `Executor` v0 (task 2.2) validates arguments against the catalog, requires an explicit
   `ExecutionScope` (no fake default ids), builds catalog-verified `ToolCallRequest` payloads
   through `Connector.call`, mocks side-effecting preview writes, emits best-effort `tool.started` /
-  `tool.completed` events (including per-call sinks collected by the `executor` graph node into
-  `execution_trace`), and retries only non-terminal Backend failures (`backend_timeout`,
+  `tool.completed` events (wired per call via [`emit_to_stream`](../src/felops/orchestrator/stream_events.py) in [`nodes/executor.py`](../src/felops/orchestrator/nodes/executor.py) so `MessageService` publishes live `tool.*` SSE envelopes without duplicating them in `execution_trace`), and retries only non-terminal Backend failures (`backend_timeout`,
   `backend_unavailable`, `execution_in_progress`) with the same `idem_key`; terminal provider errors
   remain the Backend's retry responsibility, and a duplicate key replays the stored result/error.
 - **Backend connector** ([`connector/backend.py`](../src/felops/adapters/connector/backend.py)):
@@ -104,7 +104,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   config check on pushes and pull requests to `dev` and `main`. CI sets no `LLM__API_KEY`, so the
   `live` tests skip ([`test_litellm_live.py`](../tests/unit/adapters/test_litellm_live.py)).
 
-## Execution Plan progress (GitHub, 7 December 2026)
+## Execution Plan progress (GitHub, 9 December 2026)
 
 Task names follow the Execution Plan at `ffa6fa3`. States come from GitHub issues and pull requests:
 Done is a closed issue with a merged PR; In review is an open PR; Not started is an open issue with
@@ -144,16 +144,16 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 1.11 | `effective_tools(P, S)` | Done | [#21](https://github.com/FelOps-platform/felops-ai/issues/21) | [#126](https://github.com/FelOps-platform/felops-ai/pull/126) |
 | 1.12 | Catalog entries | Done | [#22](https://github.com/FelOps-platform/felops-ai/issues/22) | [#128](https://github.com/FelOps-platform/felops-ai/pull/128) |
 
-**P2, Tool slice:** three done, one in review, one in progress, five not started.
+**P2, Tool slice:** four done, one in review, one in progress, four not started.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
 | 2.1 | Tool Registry v0 | Done | [#23](https://github.com/FelOps-platform/felops-ai/issues/23) | [#131](https://github.com/FelOps-platform/felops-ai/pull/131) |
 | 2.2 | Executor v0 | Done | [#24](https://github.com/FelOps-platform/felops-ai/issues/24) | [#134](https://github.com/FelOps-platform/felops-ai/pull/134) |
 | 2.3 | Policy Engine v0 | Done | [#25](https://github.com/FelOps-platform/felops-ai/issues/25) | [#132](https://github.com/FelOps-platform/felops-ai/pull/132) |
-| 2.4 | Graph v2 | In review ([brief](work/2.4-graph-v2/brief.md)) | [#26](https://github.com/FelOps-platform/felops-ai/issues/26) | [#155](https://github.com/FelOps-platform/felops-ai/pull/155) |
+| 2.4 | Graph v2 | Done ([brief](work/2.4-graph-v2/brief.md)) | [#26](https://github.com/FelOps-platform/felops-ai/issues/26) | [#155](https://github.com/FelOps-platform/felops-ai/pull/155) |
 | 2.5 | Per-request `agent_config`, minimal `config:validate` | Not started | [#27](https://github.com/FelOps-platform/felops-ai/issues/27) | – |
-| 2.6 | `retrieval.completed` and `tool.*` events | Not started | [#28](https://github.com/FelOps-platform/felops-ai/issues/28) | – |
+| 2.6 | `retrieval.completed` and `tool.*` events | In review ([plan](work/2.6-events-retrieval-tool-envelope/plan.md)) | [#28](https://github.com/FelOps-platform/felops-ai/issues/28) | [#154](https://github.com/FelOps-platform/felops-ai/pull/154) |
 | 2.7 | PDF and DOCX parsers | In progress (Part 1: PDF; DOCX deferred) | [#29](https://github.com/FelOps-platform/felops-ai/issues/29) | [#152](https://github.com/FelOps-platform/felops-ai/pull/152) |
 | 2.8 | Web URL parser | Not started | [#30](https://github.com/FelOps-platform/felops-ai/issues/30) | – |
 | 2.9 | Retrieval eval seed | Not started | [#31](https://github.com/FelOps-platform/felops-ai/issues/31) | – |
@@ -182,10 +182,12 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## In flight
 
-- **Graph v2 runtime tool calls (Task 2.4, in progress):** `ToolRegistry`, `PolicyEngine`, `Executor`,
-  and `BackendConnector` are wired into `container.py` and `graph.py`. Pending approvals
-  (`REQUIRE_APPROVAL`) fail closed to `responder` until Task 3.2 (`approval_gate`) lands.
-- **Open Phase 2/3 PRs:** [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (task 3.6 idempotency ledger) and [#152](https://github.com/FelOps-platform/felops-ai/pull/152) (task 2.7 Part 1 PDF parser); see the tables above.
+- **Live `tool.*` streaming & complete event envelopes (Task 2.6, in review [#154](https://github.com/FelOps-platform/felops-ai/pull/154)):**
+  [`nodes/executor.py`](../src/felops/orchestrator/nodes/executor.py) streams `tool.*` live through
+  [`emit_to_stream`](../src/felops/orchestrator/stream_events.py), and
+  [`MessageService`](../src/felops/services/message_service.py) forwards `custom` `TraceEvent`
+  payloads with full 10-field §9 envelopes across all channels.
+- **Open Phase 2/3 PRs:** [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (task 3.6 idempotency ledger) and [#152](https://github.com/FelOps-platform/felops-ai/pull/152) (task 2.7 Part 1 PDF parser merged; Part 2 DOCX pending); see the tables above.
 - **[#38](https://github.com/FelOps-platform/felops-ai/issues/38)** (task 3.7): a 27 November comment marks the Verifier v0 scope superseded
   because verification moved to the Backend ([ADR-0004](adr/ADR-0004-backend-owns-verification.md)).
 

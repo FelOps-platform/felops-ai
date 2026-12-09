@@ -38,6 +38,7 @@ felops-ai/
 │   ├── templates/                  # ADR-template.md, feature-template.md, implementation-plan-template.md
 │   ├── work/                       # active multi-slice task records (README.md)
 │   │   ├── 2.4-graph-v2/           # brief.md, plan.md (Graph v2 tool-calling loop)
+│   │   ├── 2.6-events-retrieval-tool-envelope/  # plan.md (live tool.* streaming & full §7.2 envelopes)
 │   │   └── 2.7-document-parsers/   # brief.md, plan.md (Part 1 PDF #152, Part 2 DOCX pending)
 │   ├── project-context.md          # verified technical state on dev
 │   └── tree.txt                    # repository structure map (this file)
@@ -88,7 +89,7 @@ felops-ai/
     │   ├── executor.py             # P2·2.2 — Executor v0 (Connector + ToolRegistry + tool.* events)
     │   ├── ingestion/              # P1·1.3, #152 — pipeline.py (IngestionPipeline), text.py (normalization & hashing)
     │   ├── knowledge_sources.py    # P1·1.9 — InMemorySourceStore, KnowledgeSourceService
-    │   ├── message_service.py      # P1·1.7 — async message job runner & Idempotency-Key ledger
+    │   ├── message_service.py      # P1·1.7, P2·2.6 — async message job runner, custom TraceEvent envelope dispatch & Idempotency-Key ledger
     │   ├── model_gateway.py        # P0 — one provider, direct (plan §5 map) · v1 P5 · tiers P8
     │   ├── policy.py               # P2·2.3 / P3·3.3 — PolicyEngine v1 (allowlist + requires_approval, §4 Policy)
     │   ├── retrieval/              # P1·1.4 — dense.py (DenseRetriever)
@@ -97,9 +98,10 @@ felops-ai/
     │
     ├── orchestrator/               # LangGraph (§6). Imports ports + domain ONLY — enforced.
     │   ├── graph.py                # P0·0.9, P1·1.5, P2·2.4 — Graph v2: + tool_selector → policy_check → executor
+    │   ├── stream_events.py        # P2·2.6 — guarded LangGraph custom-stream adapter (emit_to_stream)
     │   └── nodes/                  # one file per §6.2 node
     │       ├── _message_utils.py   # message extraction helpers
-    │       ├── executor.py         # P2·2.4 — authorised tool execution + tool.* trace events
+    │       ├── executor.py         # P2·2.4, P2·2.6 — authorised tool execution + live tool.* stream events
     │       ├── guardrails.py       # P1·1.5, P2·2.4 — input guardrails stub + per-turn channel reset
     │       ├── policy_check.py     # P2·2.4 — PolicyEvaluator gate (ALLOW / REQUIRE_APPROVAL / DENY)
     │       ├── reasoner.py         # P1·1.5, P2·2.4 — grounded RAG + tool-calling synthesis
