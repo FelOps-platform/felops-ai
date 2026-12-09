@@ -20,7 +20,7 @@ from felops.domain.agent import AgentConfig, AgentInstructions, AgentToolConfig,
 from felops.domain.events import EventEnvelope, EventType
 from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.retrieval_types import RetrievedChunk
-from felops.domain.state import STATE_TYPES, AgentState
+from felops.domain.state import STATE_TYPES, AgentState, TraceEvent
 from felops.domain.tools import CatalogSnapshot, ProposedToolCall
 from felops.orchestrator.graph import build_graph, make_thread_config
 from felops.services.executor import Executor, ExecutorOptions
@@ -139,6 +139,30 @@ def _state(
     return state, make_thread_config("ws-sara", conversation_id)
 
 
+async def _stream_v2(
+    graph: Any, state: AgentState, config: dict[str, Any]
+) -> tuple[dict[str, Any], list[TraceEvent]]:
+    """Run Graph v2 via ``astream`` collecting both live ``custom`` and ``updates`` events."""
+    final_state: dict[str, Any] = {}
+    traces: list[TraceEvent] = []
+    async for mode, payload in graph.astream(
+        state, config=config, stream_mode=["values", "updates", "custom"]
+    ):
+        if mode == "values":
+            final_state = payload
+        elif mode == "custom" and isinstance(payload, TraceEvent):
+            traces.append(payload)
+        elif mode == "updates" and isinstance(payload, dict):
+            for node_output in payload.values():
+                if isinstance(node_output, dict):
+                    traces.extend(
+                        ev
+                        for ev in (node_output.get("execution_trace") or ())
+                        if isinstance(ev, TraceEvent)
+                    )
+    return final_state, traces
+
+
 # -- happy path ------------------------------------------------------------
 
 
@@ -179,7 +203,7 @@ async def test_order_lookup_runs_end_to_end_through_mock_backend(
         graph = _build_v2_graph(llm, registry, policy, executor)
         state, cfg = _state(query, conversation_id=f"conv-{route}")
 
-        result = await graph.ainvoke(state, config=cfg)
+        result, trace_events = await _stream_v2(graph, state, cfg)
 
     assert result["route"] == route
     assert result["handoff"] is None
@@ -206,13 +230,16 @@ async def test_order_lookup_runs_end_to_end_through_mock_backend(
     assert recorded[0]["connectorId"] == "shopify"
     assert recorded[0]["arguments"] == {"order_number": order_arg}
 
-    # Execution trace has tool.started, tool.completed, message.final in order.
-    trace_types = [e.event_type for e in result["execution_trace"]]
-    assert "tool.started" in trace_types
-    assert "tool.completed" in trace_types
+    # Trace has live tool.started, tool.completed, and message.final in order (zero duplicates).
+    trace_types = [e.event_type for e in trace_events]
+    assert trace_types.count("tool.started") == 1
+    assert trace_types.count("tool.completed") == 1
     assert trace_types[-1] == "message.final"
     assert trace_types.index("tool.started") < trace_types.index("tool.completed")
-    completed = next(e for e in result["execution_trace"] if e.event_type == "tool.completed")
+    assert not any(
+        e.event_type in {"tool.started", "tool.completed"} for e in result["execution_trace"]
+    )
+    completed = next(e for e in trace_events if e.event_type == "tool.completed")
     assert completed.data["status"] == "succeeded"
     assert completed.data["initiated_by"] == "auto"
     assert "shipped" in completed.data["result_summary"]
@@ -244,7 +271,7 @@ async def test_deselected_tool_is_never_offered_and_rogue_proposal_is_blocked() 
             conversation_id="conv-deselected",
         )
 
-        result = await graph.ainvoke(state, config=thread_cfg)
+        result, trace_events = await _stream_v2(graph, state, thread_cfg)
 
     assert [t.name for t in llm.requests[0].tools] == ["lookup_order"]
     assert len(llm.requests) == 1
@@ -254,7 +281,7 @@ async def test_deselected_tool_is_never_offered_and_rogue_proposal_is_blocked() 
     assert "not authorized" in result["messages"][-1].content.lower()
     assert not any(
         e.event_type in {"tool.started", "tool.completed", "handoff.requested"}
-        for e in result["execution_trace"]
+        for e in trace_events
     )
 
 
@@ -315,7 +342,7 @@ async def test_requires_approval_fails_closed_without_calling_backend(
         graph = _build_v2_graph(llm, registry, policy, executor)
         state, thread_cfg = _state(query, conversation_id=f"conv-apr-{hash(query)}")
 
-        result = await graph.ainvoke(state, config=thread_cfg)
+        result, trace_events = await _stream_v2(graph, state, thread_cfg)
 
     assert mock_app.state.mock_backend.tool_calls == []
     assert result["policy_decision"].decision is PolicyDecision.REQUIRE_APPROVAL
@@ -323,7 +350,7 @@ async def test_requires_approval_fails_closed_without_calling_backend(
     assert expected_fragment in result["messages"][-1].content
     assert result["tool_calls"] == []
     assert not any(
-        e.event_type in {"tool.started", "tool.completed"} for e in result["execution_trace"]
+        e.event_type in {"tool.started", "tool.completed"} for e in trace_events
     )
 
 
@@ -457,8 +484,8 @@ async def test_message_service_streams_tool_events_and_deltas_with_full_envelope
 
         types = [e.type for e in events]
         assert types[0] is EventType.RETRIEVAL_COMPLETED
-        assert EventType.TOOL_STARTED in types
-        assert EventType.TOOL_COMPLETED in types
+        assert types.count(EventType.TOOL_STARTED) == 1
+        assert types.count(EventType.TOOL_COMPLETED) == 1
         assert EventType.MESSAGE_DELTA in types
         assert types[-2] is EventType.MESSAGE_FINAL
         assert types[-1] is EventType.JOB_COMPLETED
@@ -737,11 +764,11 @@ async def test_preview_mode_mocks_side_effecting_write_without_backend_call() ->
             preview=True,
         )
 
-        result = await graph.ainvoke(state, config=cfg)
+        result, trace_events = await _stream_v2(graph, state, cfg)
 
     assert mock_app.state.mock_backend.tool_calls == []
     assert result["tool_calls"][0].outcome["data"]["mocked"] is True
-    completed = next(e for e in result["execution_trace"] if e.event_type == "tool.completed")
+    completed = next(e for e in trace_events if e.event_type == "tool.completed")
     assert completed.data["result_summary"].startswith("[Preview]")
 
 
