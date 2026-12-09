@@ -33,6 +33,8 @@ class DocxParserConfig:
             raise ValueError("min_image_px must be at least 1")
         if self.max_image_px < 64:
             raise ValueError("max_image_px must be at least 64")
+        if self.max_image_px < self.min_image_px:
+            raise ValueError("max_image_px must be greater than or equal to min_image_px")
         if self.max_image_pixels <= 0:
             raise ValueError("max_image_pixels must be positive")
         if self.max_images_per_doc < 0:

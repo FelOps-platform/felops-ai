@@ -100,25 +100,45 @@ def _validate_zip_container(raw: bytes, config: DocxParserConfig) -> None:
             total_uncompressed = 0
             names: set[str] = set()
             for info in infos:
-                names.add(info.filename)
-                total_uncompressed += info.file_size
-                if total_uncompressed > config.max_uncompressed_bytes:
+                if info.flag_bits & 0x1:
                     raise IngestionError(
-                        IngestionErrorCode.VALIDATION_ERROR,
-                        "DOCX archive exceeds maximum uncompressed size",
+                        IngestionErrorCode.PARSE_FAILED,
+                        "Encrypted DOCX archives are not supported",
                         retryable=False,
                     )
-                if info.compress_size > 0:
-                    if info.file_size / info.compress_size > config.max_compression_ratio:
-                        raise IngestionError(
-                            IngestionErrorCode.VALIDATION_ERROR,
-                            "DOCX archive exceeds maximum compression ratio",
-                            retryable=False,
-                        )
-                elif info.file_size > 1024:
+                names.add(info.filename)
+                entry_actual = 0
+                with zf.open(info) as entry:
+                    # ZipExtFile normally stops at the header's file_size, which would hide
+                    # trailing decompressed bytes when that header is spoofed downward.
+                    if hasattr(entry, "_left"):
+                        entry._left = max(entry._left, config.max_uncompressed_bytes + 1)
+                    while chunk := entry.read(64 * 1024):
+                        entry_actual += len(chunk)
+                        total_uncompressed += len(chunk)
+                        if total_uncompressed > config.max_uncompressed_bytes:
+                            raise IngestionError(
+                                IngestionErrorCode.VALIDATION_ERROR,
+                                "DOCX archive exceeds maximum uncompressed size",
+                                retryable=False,
+                            )
+                        if info.compress_size > 0:
+                            if entry_actual / info.compress_size > config.max_compression_ratio:
+                                raise IngestionError(
+                                    IngestionErrorCode.VALIDATION_ERROR,
+                                    "DOCX archive exceeds maximum compression ratio",
+                                    retryable=False,
+                                )
+                        elif entry_actual > 1024:
+                            raise IngestionError(
+                                IngestionErrorCode.VALIDATION_ERROR,
+                                "DOCX archive contains suspicious uncompressed entry",
+                                retryable=False,
+                            )
+                if entry_actual != info.file_size:
                     raise IngestionError(
                         IngestionErrorCode.VALIDATION_ERROR,
-                        "DOCX archive contains suspicious uncompressed entry",
+                        "DOCX archive contains inconsistent entry size",
                         retryable=False,
                     )
             if "word/document.xml" not in names:
@@ -129,7 +149,14 @@ def _validate_zip_container(raw: bytes, config: DocxParserConfig) -> None:
                 )
     except IngestionError:
         raise
-    except (zipfile.BadZipFile, OSError, ValueError) as exc:
+    except (
+        zipfile.BadZipFile,
+        OSError,
+        ValueError,
+        RuntimeError,
+        NotImplementedError,
+        EOFError,
+    ) as exc:
         raise IngestionError(
             IngestionErrorCode.PARSE_FAILED,
             "Input is not a valid DOCX archive",
@@ -238,6 +265,9 @@ class LightweightDocxParser:
             etree.XMLSyntaxError,
             zipfile.BadZipFile,
             OSError,
+            RuntimeError,
+            NotImplementedError,
+            RecursionError,
         ) as exc:
             raise IngestionError(
                 IngestionErrorCode.PARSE_FAILED,
