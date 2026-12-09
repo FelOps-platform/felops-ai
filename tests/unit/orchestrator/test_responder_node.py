@@ -6,7 +6,9 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 from felops.domain.agent import HandoffReason
 from felops.domain.events import EventType
+from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.state import AgentState
+from felops.domain.tools import ToolCall
 from felops.orchestrator.nodes.responder import CANNED_REPLY, make_responder_node, responder
 
 
@@ -18,6 +20,8 @@ def _state(
     route: str | None = None,
     draft_answer: str | None = None,
     citations: list[dict[str, str]] | None = None,
+    policy_decision: Decision | None = None,
+    turn_tool_calls: list[ToolCall] | None = None,
 ) -> AgentState:
     return AgentState(
         workspace_id="ws-1",
@@ -29,6 +33,8 @@ def _state(
         route=route,  # type: ignore[arg-type]
         draft_answer=draft_answer,
         citations=citations or [],
+        policy_decision=policy_decision,
+        turn_tool_calls=turn_tool_calls or [],
     )
 
 
@@ -367,3 +373,88 @@ def test_handoff_requested_precedes_message_final_in_trace() -> None:
         EventType.HANDOFF_REQUESTED.value,
         EventType.MESSAGE_FINAL.value,
     ]
+
+
+def test_graph_v2_policy_outcomes_and_tool_draft_en_and_ar() -> None:
+    node = make_responder_node(llm_configured=True)
+
+    apr_en, _ = _assert_contract(
+        node(
+            _state(
+                messages=[HumanMessage(content="Send my invoice")],
+                policy_decision=Decision(
+                    decision=PolicyDecision.REQUIRE_APPROVAL, reason="requires_approval"
+                ),
+            )
+        )
+    )
+    assert "approval" in apr_en.lower()
+
+    apr_ar, _ = _assert_contract(
+        node(
+            _state(
+                messages=[HumanMessage(content="أرسل لي الفاتورة")],
+                policy_decision=Decision(
+                    decision=PolicyDecision.REQUIRE_APPROVAL, reason="requires_approval"
+                ),
+            )
+        )
+    )
+    assert "موافقة" in apr_ar
+
+    denied_en, _ = _assert_contract(
+        node(
+            _state(
+                messages=[HumanMessage(content="Refund my order")],
+                policy_decision=Decision(
+                    decision=PolicyDecision.DENY, reason="out_of_effective_set"
+                ),
+            )
+        )
+    )
+    assert "not authorized" in denied_en.lower()
+
+    bad_args_ar, _ = _assert_contract(
+        node(
+            _state(
+                messages=[HumanMessage(content="تحقق من طلبي")],
+                policy_decision=Decision(
+                    decision=PolicyDecision.DENY, reason="invalid_arguments"
+                ),
+            )
+        )
+    )
+    assert "تفاصيل" in bad_args_ar
+
+    # A task route whose tool succeeded must release draft_answer instead of task_fallback.
+    succeeded_call = ToolCall(
+        tool_id="lookup_order",
+        idem_key="idem-1",
+        outcome={"status": "succeeded", "data": {"status": "shipped"}},
+    )
+    tool_text, _ = _assert_contract(
+        node(
+            _state(
+                messages=[HumanMessage(content="Look up order #1042")],
+                route="task",
+                draft_answer="Order #1042 is shipped.",
+                turn_tool_calls=[succeeded_call],
+            )
+        )
+    )
+    assert tool_text == "Order #1042 is shipped."
+
+    # Script-neutral follow-up (e.g. "#1042") keeps Arabic from the previous human turn.
+    neutral_ar, _ = _assert_contract(
+        node(
+            _state(
+                messages=[
+                    HumanMessage(content="تحقق من حالة طلبي"),
+                    AIMessage(content="ما هو رقم الطلب؟"),
+                    HumanMessage(content="#1042"),
+                ],
+                handoff=HandoffReason.TOOL_FAILED,
+            )
+        )
+    )
+    assert "تحويل" in neutral_ar

@@ -1,4 +1,4 @@
-"""Graph v1 wiring for the grounded support agent."""
+"""Graph v2 wiring for the tool-capable support agent."""
 
 from __future__ import annotations
 
@@ -11,18 +11,47 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
+from felops.domain.policy import PolicyDecision
 from felops.domain.state import STATE_TYPES, AgentState
 from felops.domain.workspace import make_thread_id
 from felops.orchestrator.nodes import (
+    make_executor_node,
     make_guardrails_in_node,
+    make_policy_check_node,
     make_reasoner_node,
     make_responder_node,
     make_retriever_node,
+    make_tool_selector_node,
     router,
 )
 from felops.ports.llm import LLMProvider
+from felops.ports.policy import PolicyEvaluator
 from felops.ports.prompts import PromptStore
 from felops.ports.retrieval import RetrievalStrategy
+from felops.ports.tools import ToolExecutor, ToolRegistryPort
+
+
+def _after_reasoner(state: AgentState) -> str:
+    return "tool_selector" if state.proposed_tool_call is not None else "responder"
+
+
+def _after_policy_check(state: AgentState) -> str:
+    # REQUIRE_APPROVAL fails closed to the responder until approval_gate
+    # (task 3.2) exists; only an explicit ALLOW on a selected call executes.
+    decision = state.policy_decision
+    if (
+        decision is not None
+        and decision.decision is PolicyDecision.ALLOW
+        and state.selected_tool_call is not None
+    ):
+        return "executor"
+    return "responder"
+
+
+def _after_executor(state: AgentState) -> str:
+    # A failed or fail-closed execution hands off; a success loops back so the
+    # reasoner can ground its answer in the verified tool result.
+    return "responder" if state.handoff is not None else "reasoner"
 
 
 def build_graph(
@@ -31,13 +60,24 @@ def build_graph(
     llm: LLMProvider | None = None,
     prompt_store: PromptStore | None = None,
     retriever: RetrievalStrategy | None = None,
+    tool_registry: ToolRegistryPort | None = None,
+    policy_evaluator: PolicyEvaluator | None = None,
+    tool_executor: ToolExecutor | None = None,
     confidence_threshold: float = 0.55,
     retrieval_k: int = 5,
+    max_tool_steps: int = 2,
     guardrails_block_predicate: Callable[[str], bool] | None = None,
 ) -> CompiledStateGraph:
-    """Compile Graph v1 with optional application-provided adapters."""
+    """Compile Graph v2 with optional application-provided adapters.
+
+    Without ``tool_registry`` the graph behaves exactly like Graph v1: the model
+    is offered no tools and a ``task`` intent takes the safe responder fallback.
+    """
     if checkpointer is None:
         checkpointer = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES))
+
+    tools_enabled = llm is not None and tool_registry is not None
+    task_target = "reasoner" if tools_enabled else "responder"
 
     builder = StateGraph(AgentState)
     builder.add_node(
@@ -48,8 +88,17 @@ def build_graph(
     builder.add_node("retriever", make_retriever_node(retriever, k=retrieval_k))
     builder.add_node(
         "reasoner",
-        make_reasoner_node(llm, prompt_store, confidence_threshold=confidence_threshold),
+        make_reasoner_node(
+            llm,
+            prompt_store,
+            tool_registry=tool_registry,
+            confidence_threshold=confidence_threshold,
+            max_tool_steps=max_tool_steps,
+        ),
     )
+    builder.add_node("tool_selector", make_tool_selector_node(tool_registry))
+    builder.add_node("policy_check", make_policy_check_node(policy_evaluator))
+    builder.add_node("executor", make_executor_node(tool_executor))
     builder.add_node("responder", make_responder_node(llm_configured=llm is not None))
 
     builder.add_edge(START, "guardrails_in")
@@ -67,12 +116,29 @@ def build_graph(
         {
             "human_control": END,
             "question": "retriever",
-            "task": "responder",  # P1 fallback; planner is a P2/P3 TODO.
+            # Planner (task 3.8) is not built: a task goes straight to the reasoner,
+            # which may propose one tool call over the effective tools.
+            "task": task_target,
             "greeting": "responder",
         },
     )
     builder.add_edge("retriever", "reasoner")
-    builder.add_edge("reasoner", "responder")
+    builder.add_conditional_edges(
+        "reasoner",
+        _after_reasoner,
+        {"tool_selector": "tool_selector", "responder": "responder"},
+    )
+    builder.add_edge("tool_selector", "policy_check")
+    builder.add_conditional_edges(
+        "policy_check",
+        _after_policy_check,
+        {"executor": "executor", "responder": "responder"},
+    )
+    builder.add_conditional_edges(
+        "executor",
+        _after_executor,
+        {"reasoner": "reasoner", "responder": "responder"},
+    )
     builder.add_edge("responder", END)
     return builder.compile(checkpointer=checkpointer)
 
