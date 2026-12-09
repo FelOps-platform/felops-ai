@@ -12,8 +12,11 @@ The vendor SDK is imported only in this module (§5: vendor SDKs live in
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import logging
+import math
+import re
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -68,6 +71,29 @@ def _get(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+_KNOWN_ERROR_CODES = frozenset({"tool_use_failed", "json_validate_failed"})
+_ERROR_CODE_TEXT_RE = re.compile(
+    r"""(?:['"]?code['"]?\s*[:=]\s*['"]?|base 10:\s*['"]?)"""
+    r"(tool_use_failed|json_validate_failed)\b"
+)
+
+
+def _error_code(exc: BaseException) -> str | None:
+    """Detect structured provider error codes across exception chains without leaking text."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        raw_code = getattr(cur, "code", None)
+        if isinstance(raw_code, str) and raw_code.strip():
+            return raw_code if raw_code in _KNOWN_ERROR_CODES else None
+        match = _ERROR_CODE_TEXT_RE.search(str(cur))
+        if match is not None:
+            return match.group(1)
+        cur = cur.__cause__ or cur.__context__
+    return None
+
+
 def _to_llm_error(exc: Exception) -> LLMError:
     """Map any vendor exception to `LLMError`.
 
@@ -80,7 +106,11 @@ def _to_llm_error(exc: Exception) -> LLMError:
     status = getattr(exc, "status_code", None)
     retryable = _is_retryable_exception(exc, status)
     suffix = f" (status={status})" if isinstance(status, int) else ""
-    return LLMError(f"{type(exc).__name__}{suffix}", retryable=retryable)
+    return LLMError(
+        f"{type(exc).__name__}{suffix}",
+        retryable=retryable,
+        code=_error_code(exc),
+    )
 
 
 def _is_retryable_exception(exc: Exception, status: Any) -> bool:
@@ -156,22 +186,40 @@ def _build_tool_call(call_id: str, name: str, raw_args: Any) -> LLMToolCall:
     return LLMToolCall(id=call_id, name=name, arguments=_freeze_value(arguments))
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _ensure_finite_numbers(value: Any) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise LLMError("malformed tool arguments", retryable=True)
+    if isinstance(value, Mapping):
+        for item in value.values():
+            _ensure_finite_numbers(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _ensure_finite_numbers(item)
+
+
 def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
     if raw_args is None or raw_args == "":
         return {}
     if isinstance(raw_args, Mapping):
-        return dict(raw_args)
+        args = dict(raw_args)
+        _ensure_finite_numbers(args)
+        return args
     return _decode_json_object(raw_args)
 
 
 def _decode_json_object(raw_args: Any) -> dict[str, Any]:
     try:
-        parsed = json.loads(raw_args)
+        parsed = json.loads(raw_args, parse_constant=_reject_json_constant)
     except (TypeError, ValueError):
         # Broken JSON from the model is non-deterministic: a retry may succeed.
         raise LLMError("malformed tool arguments", retryable=True) from None
     if not isinstance(parsed, dict):
         raise LLMError("tool arguments must be an object", retryable=True)
+    _ensure_finite_numbers(parsed)
     return parsed
 
 
@@ -235,7 +283,7 @@ def _tool_to_dict(t: LLMToolSpec) -> dict[str, Any]:
         "function": {
             "name": t.name,
             "description": t.description,
-            "parameters": dict(t.parameters),
+            "parameters": copy.deepcopy(dict(t.parameters)),
         },
     }
 

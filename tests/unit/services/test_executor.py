@@ -7,6 +7,7 @@ paths.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -693,3 +694,75 @@ async def test_preview_write_mocks_result_without_calling_connector() -> None:
     assert events[-1][1]["result_summary"].startswith(
         "[Preview] Refund AED 120.0 on order #1042"
     )
+
+
+@pytest.mark.asyncio
+async def test_per_call_emit_sink_receives_events_independently_and_tolerates_sink_errors() -> None:
+    global_events: list[EventType] = []
+    call_events: list[tuple[EventType, dict[str, Any]]] = []
+    connector = ScriptedConnector([_success({"order_number": "#1042", "status": "shipped"})])
+
+    def failing_global(_kind: EventType, _data: dict[str, Any]) -> None:
+        global_events.append(_kind)
+        raise RuntimeError("global sink failure")
+
+    executor = _executor(connector, options=_options(emit=failing_global))
+    outcome = await executor.execute(
+        _call("lookup_order", order_number="#1042"),
+        _CTX,
+        _SCOPE,
+        emit=lambda kind, data: call_events.append((kind, data)),
+    )
+
+    assert outcome.result.status == "succeeded"
+    assert global_events == [EventType.TOOL_STARTED, EventType.TOOL_COMPLETED]
+    assert [kind for kind, _ in call_events] == [
+        EventType.TOOL_STARTED,
+        EventType.TOOL_COMPLETED,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_execute_calls_isolate_per_call_event_sinks() -> None:
+    class SlowConnector:
+        async def call(self, request: ToolCallRequest, ctx: WorkspaceContext) -> ToolResult:
+            await asyncio.sleep(0.01 if request.call_id == "c1" else 0.001)
+            return _success({"order_number": request.arguments["order_number"], "status": "ok"})
+
+    executor = _executor(SlowConnector())  # type: ignore[arg-type]
+    events_one: list[tuple[EventType, str]] = []
+    events_two: list[tuple[EventType, str]] = []
+
+    await asyncio.gather(
+        executor.execute(
+            ToolCall(
+                call_id="c1",
+                tool_id="lookup_order",
+                arguments={"order_number": "#1001"},
+                idem_key="idem-c1",
+            ),
+            _CTX,
+            _SCOPE,
+            emit=lambda kind, data: events_one.append((kind, str(data["call_id"]))),
+        ),
+        executor.execute(
+            ToolCall(
+                call_id="c2",
+                tool_id="lookup_order",
+                arguments={"order_number": "#1002"},
+                idem_key="idem-c2",
+            ),
+            _CTX,
+            _SCOPE,
+            emit=lambda kind, data: events_two.append((kind, str(data["call_id"]))),
+        ),
+    )
+
+    assert events_one == [
+        (EventType.TOOL_STARTED, "c1"),
+        (EventType.TOOL_COMPLETED, "c1"),
+    ]
+    assert events_two == [
+        (EventType.TOOL_STARTED, "c2"),
+        (EventType.TOOL_COMPLETED, "c2"),
+    ]

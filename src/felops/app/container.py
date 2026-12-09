@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,14 +22,21 @@ from felops.ports.connector import Connector
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.ingestion import ImageStore, VisionClient
 from felops.ports.llm import LLMProvider
+from felops.ports.policy import PolicyEvaluator
 from felops.ports.prompts import PromptStore
 from felops.ports.retrieval import RetrievalStrategy
+from felops.ports.tools import ToolExecutor, ToolRegistryPort
 from felops.ports.vector import VectorStore
 from felops.services.event_bus import EventBus
+from felops.services.executor import Executor
 from felops.services.ingestion.pipeline import IngestionPipeline
 from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
 from felops.services.message_service import MessageService
+from felops.services.policy import PolicyEngine
 from felops.services.retrieval.dense import DenseRetriever
+from felops.services.tool_registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -43,6 +51,28 @@ class Container:
     connector: Connector | None = None
     ingestion: IngestionPipeline | None = None
     knowledge_sources: KnowledgeSourceService | None = None
+    tool_registry: ToolRegistryPort | None = None
+    policy_evaluator: PolicyEvaluator | None = None
+    executor: ToolExecutor | None = None
+
+
+def _resolve_tool_registry(
+    settings: Settings,
+    tool_registry: ToolRegistryPort | None,
+) -> ToolRegistryPort | None:
+    """Load the seed catalog and manifests; a missing seed degrades to no tools."""
+    if tool_registry is not None:
+        return tool_registry
+    catalog_path = settings.tools.resolve_catalog_path()
+    subagents_dir = settings.tools.resolve_subagents_dir()
+    if not catalog_path.is_file() or not subagents_dir.is_dir():
+        logger.warning(
+            "Tool registry disabled: missing seed files (catalog=%s, subagents=%s)",
+            catalog_path.name,
+            subagents_dir.name,
+        )
+        return None
+    return ToolRegistry.from_files(catalog_path, subagents_dir)
 
 
 def _resolve_connector(
@@ -100,6 +130,9 @@ def init_container(
     event_bus: EventBus | None = None,
     vision_client: VisionClient | None = None,
     image_store: ImageStore | None = None,
+    tool_registry: ToolRegistryPort | None = None,
+    policy_evaluator: PolicyEvaluator | None = None,
+    tool_executor: ToolExecutor | None = None,
 ) -> Container:
     """Build the process-level container once.
 
@@ -139,6 +172,7 @@ def init_container(
         else None
     )
     vision_config = _resolve_vision_config(resolved_settings, vision_client)
+    resolved_tool_registry = _resolve_tool_registry(resolved_settings, tool_registry)
 
     ingestion_enabled = (embedding is not None or tei_config is not None) and (
         vector_store is not None or qdrant_config is not None
@@ -189,6 +223,20 @@ def init_container(
         else (BackendConnector(connector_config) if connector_config else None)
     )
 
+    resolved_policy = policy_evaluator
+    if resolved_policy is None and resolved_tool_registry is not None:
+        resolved_policy = PolicyEngine(resolved_tool_registry)
+    resolved_executor = tool_executor
+    if (
+        resolved_executor is None
+        and resolved_tool_registry is not None
+        and resolved_connector is not None
+    ):
+        resolved_executor = Executor(resolved_tool_registry, resolved_connector)
+    # Offer tools to the model only when something can actually run them, so a
+    # RAG-only deployment (no BACKEND__URL) never proposes unexecutable calls.
+    tools_wired = resolved_executor is not None and resolved_policy is not None
+
     resolved_retriever = retriever
     if (
         resolved_retriever is None
@@ -202,6 +250,10 @@ def init_container(
         llm=resolved_llm,
         prompt_store=resolved_prompt_store,
         retriever=resolved_retriever,
+        tool_registry=resolved_tool_registry if tools_wired else None,
+        policy_evaluator=resolved_policy if tools_wired else None,
+        tool_executor=resolved_executor if tools_wired else None,
+        max_tool_steps=resolved_settings.tools.max_steps,
     )
     if graph.checkpointer is None:
         raise RuntimeError("Graph was built without a checkpointer.")
@@ -258,4 +310,7 @@ def init_container(
         connector=resolved_connector,
         ingestion=ingestion,
         knowledge_sources=knowledge_sources,
+        tool_registry=resolved_tool_registry,
+        policy_evaluator=resolved_policy,
+        executor=resolved_executor,
     )

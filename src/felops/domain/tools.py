@@ -334,6 +334,18 @@ def mock_preview_write(spec: ToolSpec, arguments: Mapping[str, Any] | None = Non
     )
 
 
+class ProposedToolCall(BaseModel, frozen=True):
+    """Unvalidated tool invocation proposed by the reasoner before ``tool_selector``.
+
+    ``tool_selector`` validates it against the effective set and the catalog schema
+    and only then binds it to a ``ToolCall`` carrying ``params_hash`` and ``idem_key``.
+    """
+
+    call_id: _NonEmptyStr = Field(default_factory=lambda: f"call_{uuid.uuid4().hex[:12]}")
+    tool_id: _NonEmptyStr
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
 class ToolCall(BaseModel):
     """A proposed or executed tool call.
 

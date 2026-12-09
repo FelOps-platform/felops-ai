@@ -45,7 +45,7 @@ from felops.domain.tools import (
 )
 from felops.domain.workspace import WorkspaceContext
 from felops.ports.connector import Connector
-from felops.services.tool_registry import ToolRegistry
+from felops.ports.tools import ToolRegistryPort
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ class Executor:
 
     def __init__(
         self,
-        registry: ToolRegistry,
+        registry: ToolRegistryPort,
         connector: Connector,
         options: ExecutorOptions | None = None,
     ) -> None:
@@ -117,14 +117,20 @@ class Executor:
         call: ToolCall,
         ctx: WorkspaceContext,
         scope: ExecutionScope,
+        *,
+        emit: EventEmitter | None = None,
     ) -> ToolOutcome:
-        """Run *call* and return the outcome with attempt metadata."""
+        """Run *call* and return the outcome with attempt metadata.
+
+        *emit* is an optional per-call sink for this run's ``tool.*`` events, so
+        concurrent graph runs sharing one executor collect their own events.
+        """
         spec = self._preflight(call)
         if isinstance(spec, ToolOutcome):
             return spec
 
         if scope.preview and spec.is_side_effecting:
-            self._emit_started(call, spec)
+            self._emit_started(call, spec, emit)
             outcome = ToolOutcome(
                 call_id=call.call_id,
                 tool_id=call.tool_id,
@@ -132,10 +138,10 @@ class Executor:
                 attempts=0,
                 result=mock_preview_write(spec, call.arguments),
             )
-            return self._record_outcome(call, spec, outcome, scope.initiated_by)
+            return self._record_outcome(call, spec, outcome, scope.initiated_by, emit)
 
         request = ToolCallRequest.from_spec(spec, scope, call)
-        self._emit_started(call, spec)
+        self._emit_started(call, spec, emit)
         result, attempts = await self._call_with_retry(
             request, ctx, spec.side_effect_class
         )
@@ -146,7 +152,7 @@ class Executor:
             attempts=attempts,
             result=result,
         )
-        return self._record_outcome(call, spec, outcome, scope.initiated_by)
+        return self._record_outcome(call, spec, outcome, scope.initiated_by, emit)
 
     def _preflight(self, call: ToolCall) -> ToolSpec | ToolOutcome:
         spec = self._registry.get(call.tool_id)
@@ -202,14 +208,17 @@ class Executor:
         spec: ToolSpec,
         outcome: ToolOutcome,
         initiated_by: str,
+        emit: EventEmitter | None = None,
     ) -> ToolOutcome:
         call.outcome = outcome.result.model_dump(mode="json")
-        self._emit_completed(outcome, spec, initiated_by)
+        self._emit_completed(outcome, spec, initiated_by, emit)
         return outcome
 
     # -- events -------------------------------------------------------------
 
-    def _emit_started(self, call: ToolCall, spec: ToolSpec) -> None:
+    def _emit_started(
+        self, call: ToolCall, spec: ToolSpec, emit: EventEmitter | None = None
+    ) -> None:
         self._emit_event(
             EventType.TOOL_STARTED,
             {
@@ -220,10 +229,15 @@ class Executor:
                 "integration": spec.connector_id,
                 "params_summary": _params_summary(spec, call.arguments),
             },
+            emit,
         )
 
     def _emit_completed(
-        self, outcome: ToolOutcome, spec: ToolSpec, initiated_by: str
+        self,
+        outcome: ToolOutcome,
+        spec: ToolSpec,
+        initiated_by: str,
+        emit: EventEmitter | None = None,
     ) -> None:
         self._emit_event(
             EventType.TOOL_COMPLETED,
@@ -233,19 +247,29 @@ class Executor:
                 "result_summary": _summary(spec, outcome.result),
                 "initiated_by": initiated_by,
             },
+            emit,
         )
 
-    def _emit_event(self, event_type: EventType, data: dict[str, Any]) -> None:
-        if self._emit is None:
-            return
-        try:
-            self._emit(event_type, data)
-        except Exception:  # noqa: BLE001 - a trace sink must not lose a tool result
-            logger.exception(
-                "tool event sink failed: event_type=%s call_id=%s",
-                event_type,
-                data.get("call_id"),
-            )
+    def _emit_event(
+        self,
+        event_type: EventType,
+        data: dict[str, Any],
+        emit: EventEmitter | None = None,
+    ) -> None:
+        sinks = [self._emit]
+        if emit is not None and emit is not self._emit:
+            sinks.append(emit)
+        for sink in sinks:
+            if sink is None:
+                continue
+            try:
+                sink(event_type, data)
+            except Exception:  # noqa: BLE001 - a trace sink must not lose a tool result
+                logger.exception(
+                    "tool event sink failed: event_type=%s call_id=%s",
+                    event_type,
+                    data.get("call_id"),
+                )
 
 
 def _should_retry(result: ToolResult, attempts: int, policy: RetryPolicy) -> bool:

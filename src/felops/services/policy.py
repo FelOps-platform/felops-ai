@@ -23,13 +23,13 @@ from __future__ import annotations
 from felops.domain.agent import AgentConfig, AgentRef
 from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.tools import ToolCall
-from felops.services.tool_registry import ToolRegistry
+from felops.ports.tools import ToolRegistryPort
 
 
 class PolicyEngine:
     """Evaluates calls against the effective set and the approval setting."""
 
-    def __init__(self, registry: ToolRegistry) -> None:
+    def __init__(self, registry: ToolRegistryPort) -> None:
         self._registry = registry
 
     def evaluate(
