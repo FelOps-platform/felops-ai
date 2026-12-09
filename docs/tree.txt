@@ -13,7 +13,7 @@ felops-ai/
 │   └── .env.example                # Compose orchestration defaults (DB, TEI tags, profiles)
 │
 ├── config/                         # swap by config, not code (§5.2). Factory input.
-│   ├── default.yaml                # P0·0.7, #152 — llm, vector, embedding, ingestion.* keys
+│   ├── default.yaml                # P0·0.7, #152, P2·2.4 — llm, vector, embedding, ingestion.*, tools.* keys
 │   └── subagents/                  # SubAgentSpec manifests (customer_support.json)
 │
 ├── prompts/                        # file PromptStore source (§5.2, #147). Git-versioned templates.
@@ -37,6 +37,7 @@ felops-ai/
 │   ├── new_version/                # ai_system_design_and_architecture.md, ai-service-contract.md, Execution Plan
 │   ├── templates/                  # ADR-template.md, feature-template.md, implementation-plan-template.md
 │   ├── work/                       # active multi-slice task records (README.md)
+│   │   ├── 2.4-graph-v2/           # brief.md, plan.md (Graph v2 tool-calling loop)
 │   │   └── 2.7-document-parsers/   # brief.md, plan.md (Part 1 PDF #152, Part 2 DOCX pending)
 │   ├── project-context.md          # verified technical state on dev
 │   └── tree.txt                    # repository structure map (this file)
@@ -55,7 +56,7 @@ felops-ai/
     │   ├── policy.py               # P2·2.3 — PolicyDecision, Decision (§4 Policy)
     │   ├── retrieval_types.py      # Query, VectorItem, Filter, Hit, RetrievedChunk
     │   ├── state.py                # P0·0.3 — AgentState (§6.1)
-    │   ├── tools.py                # P1·1.11, #148 — effective_tools, ToolSpec, ToolCallRequest, ToolOutcome
+    │   ├── tools.py                # P1·1.11, #148, P2·2.4 — effective_tools, ToolSpec, ProposedToolCall, ToolOutcome
     │   └── workspace.py            # P0·0.3 — WorkspaceContext, NameSpace, IngressId (§2.3)
     │   # grows: model_policy P9
     │
@@ -68,8 +69,9 @@ felops-ai/
     │   ├── policy.py               # P2·2.3 — PolicyEvaluator (§4 Policy, §5.1)
     │   ├── prompts.py              # P0·0.4 — PromptStore
     │   ├── retrieval.py            # P1·1.4 — RetrievalStrategy
+    │   ├── tools.py                # P2·2.4 — ToolRegistryPort, ToolExecutor, ToolEventSink
     │   └── vector.py               # P0·0.5 — VectorStore
-    │   # grows: guardrails P4 · rerank P8 · subagents P9 · service Protocols (tool_registry, executor, planner, verifier, conversation)
+    │   # grows: guardrails P4 · rerank P8 · subagents P9 · service Protocols (planner, verifier, conversation)
     │
     ├── adapters/                   # vendor SDKs live here only. Swap = new subfolder + config line.
     │   ├── connector/              # P1·1.10, #148 — backend.py (BackendConnector REST /internal/.../tools/call)
@@ -94,19 +96,21 @@ felops-ai/
     │   # grows: planner, verifier P3 · memory, conversation, guardrails P4 · subagents P9
     │
     ├── orchestrator/               # LangGraph (§6). Imports ports + domain ONLY — enforced.
-    │   ├── graph.py                # P0·0.9, P1·1.5 — Graph v1: guardrails_in → router → retriever → reasoner → responder
+    │   ├── graph.py                # P0·0.9, P1·1.5, P2·2.4 — Graph v2: + tool_selector → policy_check → executor
     │   └── nodes/                  # one file per §6.2 node
     │       ├── _message_utils.py   # message extraction helpers
-    │       ├── guardrails.py       # P1·1.5 — input guardrails stub
-    │       ├── reasoner.py         # P1·1.5 — grounded reasoning with persona + wizard_block
-    │       ├── responder.py        # P0·0.9, P1·1.5 — final response node
+    │       ├── executor.py         # P2·2.4 — authorised tool execution + tool.* trace events
+    │       ├── guardrails.py       # P1·1.5, P2·2.4 — input guardrails stub + per-turn channel reset
+    │       ├── policy_check.py     # P2·2.4 — PolicyEvaluator gate (ALLOW / REQUIRE_APPROVAL / DENY)
+    │       ├── reasoner.py         # P1·1.5, P2·2.4 — grounded RAG + tool-calling synthesis
+    │       ├── responder.py        # P0·0.9, P1·1.5, P2·2.4 — final response & handoff/policy formatting
     │       ├── retriever.py        # P1·1.5 — namespace-scoped retrieval node
-    │       └── router.py           # P0·0.9, P1·1.5 — rule-based router · LLM P4
-    │   # grows: tool_selector, policy_check, executor P2 · planner, approval_gate, verifier P3 ·
-    │   # guardrails_out, memory_writer P4 · sub_agent_selector P10 (§6.6 seam)
+    │       ├── router.py           # P0·0.9, P1·1.5 — rule-based router · LLM P4
+    │       └── tool_selector.py    # P2·2.4 — catalog binding, JSON Schema check, params_hash, idem_key
+    │   # grows: planner, approval_gate P3 · guardrails_out, memory_writer P4 · sub_agent_selector P10 (§6.6 seam)
     │
     ├── app/                        # composition root (Factory §5.3). ONLY place importing adapters.
-    │   ├── container.py            # P0, #152 — build from settings, wire graph, ingestion, and connectors
+    │   ├── container.py            # P0, #152, P2·2.4 — wire graph, ingestion, connectors, and tools
     │   └── settings.py             # Pydantic settings merging config/default.yaml, .env, and __ env overrides
     │   # grows: webhooks P3 · startup P5
     │

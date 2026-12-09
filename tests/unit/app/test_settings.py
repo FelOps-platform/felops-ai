@@ -28,6 +28,7 @@ _ENV_PREFIXES = (
     "PROMPTS__",
     "AUTH__",
     "BACKEND__",
+    "TOOLS__",
 )
 
 
@@ -512,3 +513,24 @@ def test_ingestion_image_store_resolve_root_resolves_relative_path(tmp_path: Pat
 
     assert rel.resolve_root() == (Path(__file__).resolve().parents[3] / "custom-images").resolve()
     assert abs_path.resolve_root() == (tmp_path / "abs-images").resolve()
+
+
+def test_tools_settings_defaults_and_env_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    defaults = Settings(_env_file=None)
+    root = Path(__file__).resolve().parents[3]
+    assert defaults.tools.catalog_path == "fixtures/catalog/catalog.json"
+    assert defaults.tools.subagents_dir == "config/subagents"
+    assert defaults.tools.max_steps == 1
+    assert defaults.tools.resolve_catalog_path() == (
+        root / "fixtures/catalog/catalog.json"
+    ).resolve()
+    assert defaults.tools.resolve_subagents_dir() == (root / "config/subagents").resolve()
+
+    custom_catalog = tmp_path / "cat.json"
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(custom_catalog))
+    monkeypatch.setenv("TOOLS__MAX_STEPS", "4")
+    overridden = Settings(_env_file=None)
+    assert overridden.tools.resolve_catalog_path() == custom_catalog.resolve()
+    assert overridden.tools.max_steps == 4

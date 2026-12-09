@@ -1,14 +1,21 @@
 """Graph node callables and dependency-injected node factories."""
 
+from felops.orchestrator.nodes.executor import executor, make_executor_node
 from felops.orchestrator.nodes.guardrails import guardrails_in, make_guardrails_in_node
+from felops.orchestrator.nodes.policy_check import make_policy_check_node, policy_check
 from felops.orchestrator.nodes.reasoner import make_reasoner_node, reasoner
 from felops.orchestrator.nodes.responder import make_responder_node, responder
 from felops.orchestrator.nodes.retriever import make_retriever_node, retriever
 from felops.orchestrator.nodes.router import router
+from felops.orchestrator.nodes.tool_selector import make_tool_selector_node, tool_selector
 
 __all__ = [
+    "executor",
+    "make_executor_node",
     "guardrails_in",
     "make_guardrails_in_node",
+    "policy_check",
+    "make_policy_check_node",
     "router",
     "retriever",
     "make_retriever_node",
@@ -16,4 +23,6 @@ __all__ = [
     "make_reasoner_node",
     "responder",
     "make_responder_node",
+    "tool_selector",
+    "make_tool_selector_node",
 ]

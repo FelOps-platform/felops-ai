@@ -139,7 +139,7 @@ class TestToolCall:
     def test_state_types_allowlist(self):
         assert ToolCall in STATE_TYPES
         assert RetrievedChunk in STATE_TYPES
-        assert len(STATE_TYPES) == 11
+        assert len(STATE_TYPES) == 14
         assert all(t.__name__ != "SideEffectClass" for t in STATE_TYPES)
 
 
