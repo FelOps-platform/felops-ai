@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from lxml import etree
 
-from felops.adapters.ingestion._markdown import format_gfm_table
+from felops.adapters.ingestion._markdown import clean_table_cell, format_gfm_table
 
 _NS = {
     "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
@@ -84,6 +84,30 @@ def _local_name(el: Any) -> str:
     if "}" in tag:
         return tag.split("}", 1)[1]
     return tag
+
+
+_TABLE_WRAPPER_TAGS = frozenset({f"{_W}sdt", f"{_W}sdtContent", f"{_W}customXml"})
+
+
+def _iter_unwrapped_children(parent: Any, tag: str) -> list[Any]:
+    """Collect direct ``tag`` children, descending through sdt/customXml wrappers."""
+    found: list[Any] = []
+    for child in parent:
+        if child.tag == tag:
+            found.append(child)
+        elif child.tag in _TABLE_WRAPPER_TAGS:
+            found.extend(_iter_unwrapped_children(child, tag))
+    return found
+
+
+def _iter_table_rows(tbl_el: Any) -> list[Any]:
+    """Return a table's ``w:tr`` rows, unwrapping sdt/customXml wrappers."""
+    return _iter_unwrapped_children(tbl_el, f"{_W}tr")
+
+
+def _iter_row_cells(tr_el: Any) -> list[Any]:
+    """Return a row's ``w:tc`` cells, unwrapping sdt/customXml wrappers."""
+    return _iter_unwrapped_children(tr_el, f"{_W}tc")
 
 
 def _build_style_map(document: Any) -> dict[str, dict[str, Any]]:
@@ -612,10 +636,10 @@ class _DocxWalker:
     ) -> list[list[str]]:
         """Extract a ``w:tbl`` into a 2D grid, repeating merged cell values."""
         grid: list[list[str]] = []
-        for tr_el in tbl_el.findall(f"{_W}tr"):
+        for tr_el in _iter_table_rows(tbl_el):
             row: list[str] = []
             col_idx = 0
-            for tc_el in tr_el.findall(f"{_W}tc"):
+            for tc_el in _iter_row_cells(tr_el):
                 tc_pr = tc_el.find(f"{_W}tcPr")
                 grid_span = 1
                 v_merge: str | None = None
@@ -646,11 +670,11 @@ class _DocxWalker:
 
     @staticmethod
     def _table_dims(tbl_el: Any) -> tuple[int, int]:
-        tr_els = tbl_el.findall(f"{_W}tr")
+        tr_els = _iter_table_rows(tbl_el)
         max_cols = 0
         for tr_el in tr_els:
             cols = 0
-            for tc_el in tr_el.findall(f"{_W}tc"):
+            for tc_el in _iter_row_cells(tr_el):
                 tc_pr = tc_el.find(f"{_W}tcPr")
                 span = 1
                 if tc_pr is not None:
@@ -669,8 +693,8 @@ class _DocxWalker:
             return
         if max_cols < 2 or (nrows == 1 and max_cols == 1):
             # Layout table (1 column or single cell): emit cell paragraphs as normal blocks.
-            for tr_el in tbl_el.findall(f"{_W}tr"):
-                for tc_el in tr_el.findall(f"{_W}tc"):
+            for tr_el in _iter_table_rows(tbl_el):
+                for tc_el in _iter_row_cells(tr_el):
                     self._walk_container(tc_el, out_items)
             return
 
@@ -680,7 +704,7 @@ class _DocxWalker:
             return
 
         # Reorder header row(s) if w:tblHeader is explicitly set on a non-first row.
-        tr_els = tbl_el.findall(f"{_W}tr")
+        tr_els = _iter_table_rows(tbl_el)
         header_indices = [
             idx
             for idx, tr in enumerate(tr_els)
@@ -701,6 +725,17 @@ class _DocxWalker:
         if gfm:
             out_items.append(("block", gfm))
             self._last_para = gfm[:200]
+        else:
+            # format_gfm_table returns None for single-row/sparse tables; keep the text.
+            lines = [
+                " | ".join(cell for cell in cleaned if cell)
+                for cleaned in ([clean_table_cell(cell) for cell in row] for row in rows)
+                if any(cleaned)
+            ]
+            if lines:
+                fallback_text = "\n".join(lines)
+                out_items.append(("block", fallback_text))
+                self._last_para = fallback_text[:200]
         for img_tok in cell_images:
             out_items.append(("block", img_tok))
 

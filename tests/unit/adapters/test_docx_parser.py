@@ -42,6 +42,20 @@ def _source(source_id: str = "src-docx-1", workspace_id: str = "ws-1") -> Ingest
     )
 
 
+def _cell_xml(text: str, *, span: int | None = None) -> str:
+    tc_pr = f'<w:tcPr><w:gridSpan w:val="{span}"/></w:tcPr>' if span else ""
+    return f"<w:tc>{tc_pr}<w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"
+
+
+def _row_xml(cells: list[str], *, header: bool = False) -> str:
+    tr_pr = "<w:trPr><w:tblHeader/></w:trPr>" if header else ""
+    return "<w:tr>" + tr_pr + "".join(_cell_xml(cell) for cell in cells) + "</w:tr>"
+
+
+def _append_body_xml(doc: Document, fragment: str) -> None:
+    doc.element.body.append(parse_xml(fragment))
+
+
 class _FakeVisionClient:
     def __init__(
         self,
@@ -204,6 +218,110 @@ async def test_tables_gfm_merged_cells_and_layout_table():
     assert "| Region | Rule | Fee |" in parsed.text
     assert "| EU | Standard \\| Express | Free |" in parsed.text
     assert "| EU | Returns | 5 EUR |" in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_single_row_multicolumn_table_keeps_all_cell_text():
+    doc = Document()
+    doc.add_paragraph("Key/value banner below.")
+    _append_body_xml(
+        doc,
+        f"<w:tbl {nsdecls('w')}>"
+        + _row_xml(["Name", "Alice", "Role", "Engineer"])
+        + "</w:tbl>",
+    )
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+
+    assert "Name | Alice | Role | Engineer" in parsed.text
+    assert "| Name | Alice |" not in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_sparse_table_with_one_non_empty_row_keeps_text():
+    doc = Document()
+    tbl = doc.add_table(rows=3, cols=2)
+    tbl.cell(0, 0).text = "Status"
+    tbl.cell(0, 1).text = "Active"
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+
+    assert "Status | Active" in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_sdt_wrapped_table_rows_are_unwrapped():
+    doc = Document()
+    _append_body_xml(
+        doc,
+        f"<w:tbl {nsdecls('w')}>"
+        f"<w:sdt><w:sdtContent>{_row_xml(['Header A', 'Header B'])}</w:sdtContent></w:sdt>"
+        f"{_row_xml(['Value A', 'Value B'])}"
+        "</w:tbl>",
+    )
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+
+    assert "| Header A | Header B |" in parsed.text
+    assert "| Value A | Value B |" in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_nested_table_grid_span_and_multirow_header():
+    nested_table = (
+        "<w:tbl>"
+        "<w:tr><w:tc><w:p><w:r><w:t>Inner1</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Inner2</w:t></w:r></w:p></w:tc></w:tr>"
+        "</w:tbl>"
+    )
+    nested_doc = Document()
+    _append_body_xml(
+        nested_doc,
+        f"<w:tbl {nsdecls('w')}>"
+        "<w:tr>"
+        "<w:tc><w:p><w:r><w:t>Outer A</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Outer B</w:t></w:r></w:p>"
+        f"{nested_table}</w:tc>"
+        "</w:tr>"
+        f"{_row_xml(['Row2 A', 'Row2 B'])}"
+        "</w:tbl>",
+    )
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(nested_doc), source=_source())
+
+    assert "Outer A" in parsed.text
+    assert "Inner1 / Inner2" in parsed.text
+    assert "Row2 A" in parsed.text
+
+    span_doc = Document()
+    _append_body_xml(
+        span_doc,
+        f"<w:tbl {nsdecls('w')}>"
+        '<w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr>'
+        "<w:p><w:r><w:t>Merged</w:t></w:r></w:p></w:tc></w:tr>"
+        f"{_row_xml(['A', 'B'])}"
+        "</w:tbl>",
+    )
+    span_parsed = await parser.parse(doc_to_bytes(span_doc), source=_source())
+    assert "| Merged | Merged |" in span_parsed.text
+    assert "| A | B |" in span_parsed.text
+
+    header_doc = Document()
+    _append_body_xml(
+        header_doc,
+        f"<w:tbl {nsdecls('w')}>"
+        f"{_row_xml(['A1', 'B1'], header=True)}"
+        f"{_row_xml(['A2', 'B2'], header=True)}"
+        f"{_row_xml(['C', 'D'])}"
+        "</w:tbl>",
+    )
+    header_parsed = await parser.parse(doc_to_bytes(header_doc), source=_source())
+    assert "| A1 A2 | B1 B2 |" in header_parsed.text
+    assert "| C | D |" in header_parsed.text
 
 
 @pytest.mark.asyncio
