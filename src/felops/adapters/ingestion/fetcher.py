@@ -18,6 +18,7 @@ from felops.domain.ingestion import IngestionError, IngestionErrorCode, SourceTy
 
 DEFAULT_MAX_INGESTION_BYTES = 1_048_576
 DEFAULT_MAX_PDF_BYTES = 20 * 1024 * 1024
+DEFAULT_MAX_DOCX_BYTES = 20 * 1024 * 1024
 _SPECIAL_BLOCKED = tuple(
     ipaddress.ip_network(network)
     for network in (
@@ -33,7 +34,7 @@ _SPECIAL_BLOCKED = tuple(
         "2002::/16",
     )
 )
-_SUPPORTED_SOURCE_TYPES = frozenset({SourceType.TXT, SourceType.PDF})
+_SUPPORTED_SOURCE_TYPES = frozenset({SourceType.TXT, SourceType.PDF, SourceType.DOCX})
 _TEXT_SUFFIXES = {".txt", ".text", ".md", ".csv", ".tsv", ".log"}
 _TEXT_EXPLICIT_TYPES = frozenset(
     {"application/json", "application/xml", "application/xhtml+xml"}
@@ -43,6 +44,20 @@ _PDF_CONTENT_TYPES = {"application/pdf"}
 _OCTET_CONTENT_TYPES = {"application/octet-stream", "binary/octet-stream"}
 _PDF_MAGIC = b"%PDF-"
 _PDF_MAGIC_WINDOW = 1024
+_DOCX_SUFFIXES = {".docx"}
+_DOCX_CONTENT_TYPES = {
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
+# Some object stores label DOCX uploads as generic ZIP archives.
+_ZIP_CONTENT_TYPES = {"application/zip", "application/x-zip-compressed"}
+_ZIP_MAGIC = b"PK\x03\x04"
+_BINARY_CONTENT_TYPES = frozenset(_PDF_CONTENT_TYPES | _DOCX_CONTENT_TYPES)
+
+# (magic bytes, search window from offset 0, label) for binary source types.
+_MAGIC_RULES: dict[SourceType, tuple[bytes, int, str]] = {
+    SourceType.PDF: (_PDF_MAGIC, _PDF_MAGIC_WINDOW, "PDF"),
+    SourceType.DOCX: (_ZIP_MAGIC, len(_ZIP_MAGIC), "DOCX"),
+}
 
 Resolver = Callable[..., Any]
 
@@ -55,7 +70,7 @@ def _prohibited(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     )
 
 
-def _has_pdf_disposition(content_disposition: str) -> bool:
+def _has_disposition_suffix(content_disposition: str, suffixes: set[str]) -> bool:
     for part in content_disposition.split(";")[1:]:
         key, sep, value = part.strip().partition("=")
         if not sep:
@@ -66,10 +81,10 @@ def _has_pdf_disposition(content_disposition: str) -> bool:
             if "''" in cleaned:
                 cleaned = cleaned.split("''", 1)[1]
             cleaned = unquote(cleaned)
-            if PurePosixPath(cleaned).suffix.lower() in _PDF_SUFFIXES:
+            if PurePosixPath(cleaned).suffix.lower() in suffixes:
                 return True
         elif key_lower == "filename":
-            if PurePosixPath(cleaned).suffix.lower() in _PDF_SUFFIXES:
+            if PurePosixPath(cleaned).suffix.lower() in suffixes:
                 return True
     return False
 
@@ -89,6 +104,7 @@ class HttpSourceFetcher:
         resolver: Resolver | None = None,
         max_pdf_bytes: int = DEFAULT_MAX_PDF_BYTES,
         total_timeout_seconds: float | None = None,
+        max_docx_bytes: int = DEFAULT_MAX_DOCX_BYTES,
     ) -> None:
         if (
             isinstance(timeout_seconds, bool)
@@ -107,12 +123,13 @@ class HttpSourceFetcher:
             or resolved_total <= 0
         ):
             raise ValueError("total_timeout_seconds must be a positive finite number")
-        if max_bytes <= 0 or max_pdf_bytes <= 0:
-            raise ValueError("max_bytes and max_pdf_bytes must be positive")
+        if max_bytes <= 0 or max_pdf_bytes <= 0 or max_docx_bytes <= 0:
+            raise ValueError("max_bytes, max_pdf_bytes, and max_docx_bytes must be positive")
         self.timeout_seconds = timeout_seconds
         self.total_timeout_seconds = resolved_total
         self.max_bytes = max_bytes
         self.max_pdf_bytes = max_pdf_bytes
+        self.max_docx_bytes = max_docx_bytes
         self.allowed_hosts = (
             {h.lower().rstrip(".") for h in allowed_hosts}
             if allowed_hosts is not None
@@ -196,7 +213,7 @@ class HttpSourceFetcher:
             if content_type in _OCTET_CONTENT_TYPES:
                 pdf_hint = (
                     path_suffix in _PDF_SUFFIXES
-                    or _has_pdf_disposition(content_disposition)
+                    or _has_disposition_suffix(content_disposition, _PDF_SUFFIXES)
                 )
                 return self.max_pdf_bytes, pdf_hint
             if content_type.startswith("text/") or content_type in _TEXT_EXPLICIT_TYPES:
@@ -208,6 +225,25 @@ class HttpSourceFetcher:
             if not accepted:
                 raise self._fail("Response is not a PDF content type")
             return self.max_pdf_bytes, True
+
+        if source_type is SourceType.DOCX:
+            if content_type in _OCTET_CONTENT_TYPES or content_type in _ZIP_CONTENT_TYPES:
+                docx_hint = (
+                    path_suffix in _DOCX_SUFFIXES
+                    or _has_disposition_suffix(content_disposition, _DOCX_SUFFIXES)
+                )
+                if content_type in _ZIP_CONTENT_TYPES and not docx_hint:
+                    raise self._fail("Response is not a DOCX content type")
+                return self.max_docx_bytes, docx_hint
+            if content_type.startswith("text/") or content_type in _TEXT_EXPLICIT_TYPES:
+                raise self._fail("Response is not a DOCX content type")
+            accepted = (
+                content_type in _DOCX_CONTENT_TYPES
+                or content_type in self.allowed_content_types
+            )
+            if not accepted:
+                raise self._fail("Response is not a DOCX content type")
+            return self.max_docx_bytes, True
 
         if source_type is not SourceType.TXT:
             raise IngestionError(
@@ -223,7 +259,7 @@ class HttpSourceFetcher:
                 or content_type in _TEXT_EXPLICIT_TYPES
                 or (
                     content_type in self.allowed_content_types
-                    and content_type not in _PDF_CONTENT_TYPES
+                    and content_type not in _BINARY_CONTENT_TYPES
                 )
             )
         if content_type == "text/html" or not accepted:
@@ -311,10 +347,11 @@ class HttpSourceFetcher:
         response: httpx.Response,
         source_type: SourceType,
         max_limit: int,
-        pdf_hint_present: bool,
+        type_hint_present: bool,
     ) -> bytes:
         body = bytearray()
-        pdf_magic_checked = source_type is not SourceType.PDF
+        magic_rule = _MAGIC_RULES.get(source_type)
+        magic_checked = magic_rule is None
         chunk_iter = (
             response.aiter_bytes()
             if hasattr(response, "_content")
@@ -326,26 +363,27 @@ class HttpSourceFetcher:
                     IngestionErrorCode.VALIDATION_ERROR, "Response exceeds maximum size"
                 )
             body.extend(chunk)
-            if not pdf_magic_checked:
-                if _PDF_MAGIC in body[:_PDF_MAGIC_WINDOW]:
-                    pdf_magic_checked = True
-                elif len(body) >= _PDF_MAGIC_WINDOW:
-                    if pdf_hint_present:
-                        raise IngestionError(
-                            IngestionErrorCode.PARSE_FAILED,
-                            "Response is not a valid PDF",
-                            retryable=False,
-                        )
-                    raise self._fail("Response is not a PDF content type")
-        if not pdf_magic_checked:
-            if pdf_hint_present:
-                raise IngestionError(
-                    IngestionErrorCode.PARSE_FAILED,
-                    "Response is not a valid PDF",
-                    retryable=False,
-                )
-            raise self._fail("Response is not a PDF content type")
+            if not magic_checked:
+                assert magic_rule is not None
+                magic, window, label = magic_rule
+                if magic in body[:window]:
+                    magic_checked = True
+                elif len(body) >= window:
+                    raise self._magic_failure(label, hint_present=type_hint_present)
+        if not magic_checked:
+            assert magic_rule is not None
+            raise self._magic_failure(magic_rule[2], hint_present=type_hint_present)
         return bytes(body)
+
+    @classmethod
+    def _magic_failure(cls, label: str, *, hint_present: bool) -> IngestionError:
+        if hint_present:
+            return IngestionError(
+                IngestionErrorCode.PARSE_FAILED,
+                f"Response is not a valid {label}",
+                retryable=False,
+            )
+        return cls._fail(f"Response is not a {label} content type")
 
     async def fetch(
         self,
@@ -398,7 +436,7 @@ class HttpSourceFetcher:
                                 "Compressed responses are not supported",
                                 retryable=False,
                             )
-                        max_limit, pdf_hint_present = self._validate_response_headers(
+                        max_limit, type_hint_present = self._validate_response_headers(
                             raw_content_type=response.headers.get("content-type", ""),
                             path_suffix=path_suffix,
                             source_type=source_type,
@@ -412,7 +450,7 @@ class HttpSourceFetcher:
                             response=response,
                             source_type=source_type,
                             max_limit=max_limit,
-                            pdf_hint_present=pdf_hint_present,
+                            type_hint_present=type_hint_present,
                         )
                 finally:
                     if response is not None:
@@ -440,6 +478,7 @@ HttpTextFetcher = HttpSourceFetcher
 
 __all__ = [
     "DEFAULT_MAX_INGESTION_BYTES",
+    "DEFAULT_MAX_DOCX_BYTES",
     "DEFAULT_MAX_PDF_BYTES",
     "HttpSourceFetcher",
     "HttpTextFetcher",

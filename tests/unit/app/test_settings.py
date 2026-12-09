@@ -361,7 +361,9 @@ def test_ingestion_pdf_vision_and_image_store_settings(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("INGESTION__FETCH__MAX_PDF_BYTES", "10485760")
+    monkeypatch.setenv("INGESTION__FETCH__MAX_DOCX_BYTES", "8388608")
     monkeypatch.setenv("INGESTION__PDF__MAX_PAGES", "25")
+    monkeypatch.setenv("INGESTION__DOCX__MAX_IMAGES_PER_DOC", "12")
     monkeypatch.setenv("INGESTION__VISION__PROVIDER", "gemini")
     monkeypatch.setenv("INGESTION__VISION__MODEL", "gemini-2.5-flash-lite")
     monkeypatch.setenv("INGESTION__VISION__API_KEY", "vision-secret")
@@ -369,7 +371,10 @@ def test_ingestion_pdf_vision_and_image_store_settings(
 
     settings = Settings(_env_file=None)
     assert settings.ingestion.fetch.max_pdf_bytes == 10_485_760
+    assert settings.ingestion.fetch.max_docx_bytes == 8_388_608
     assert settings.ingestion.pdf.max_pages == 25
+    assert settings.ingestion.docx.max_images_per_doc == 12
+    assert settings.ingestion.docx.to_docx_parser_config().max_images_per_doc == 12
     assert settings.ingestion.image_store.resolve_root() == (tmp_path / "imgs").resolve()
 
     vision_cfg = settings.ingestion.vision.to_vision_config()

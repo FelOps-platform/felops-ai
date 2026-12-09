@@ -278,7 +278,7 @@ class LiteLLMVisionClient:
             "Arabic RTL reading order cleanly. Output ONLY the Markdown content with no outer "
             "code fences, preamble, or commentary. If the page is blank, return an empty string."
         )
-        user_prompt = "Convert this PDF page image to clean Markdown."
+        user_prompt = "Convert this document page image to clean Markdown."
         if language_hint == "ar":
             user_prompt += (
                 " The page contains Arabic text: preserve right-to-left logical word order "

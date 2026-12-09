@@ -46,8 +46,9 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   prompts root exists, LiteLLM when a real key and provider are set, TEI embeddings and Qdrant when
   their URLs are set, `BackendConnector` when `BACKEND__URL` and `AUTH__AI_IDENTITY_TOKEN` are set,
   a dense retriever over embeddings/vector store, and an ingestion pipeline (`HttpSourceFetcher`,
-  `LightweightPdfParser` over `pdfplumber` + `pypdfium2` with `LocalFileImageStore` and optional
-  `LiteLLMVisionClient`, plus fixed-size chunker; DOCX and web URL parsers remain unbuilt), and
+  `LightweightPdfParser` over `pdfplumber` + `pypdfium2` and `LightweightDocxParser` over
+  `python-docx` + `lxml`, with `LocalFileImageStore` and optional `LiteLLMVisionClient`, plus
+  fixed-size chunker; web URL parser remains unbuilt), and
   `ToolRegistry` + `PolicyEngine` + `Executor` into `build_graph()` when `BACKEND__URL`
   (which requires a valid `AUTH__AI_IDENTITY_TOKEN` at startup) and the seed catalog
   (`tools.catalog_path` copied in [`Dockerfile`](../docker/Dockerfile)) are present. When
@@ -55,7 +56,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **Settings** ([`settings.py`](../src/felops/app/settings.py)): priority is constructor arguments,
   environment (nested with `__`), the root `.env`, then [`config/default.yaml`](../config/default.yaml)
   ([#145](https://github.com/FelOps-platform/felops-ai/pull/145)). Groups: `embedding`, `vector`,
-  `ingestion` (`fetch`, `pdf`, `vision`, `image_store`), `llm`, `prompts`, `tools`, `auth`, `backend`.
+  `ingestion` (`fetch`, `pdf`, `docx`, `vision`, `image_store`), `llm`, `prompts`, `tools`, `auth`, `backend`.
   `docker/.env` is read only by Compose and the [`Makefile`](../Makefile), never by the app.
 - **Prompts** ([`file_store.py`](../src/felops/adapters/prompts/file_store.py)): files under
   [`prompts/`](../prompts/) keyed by `sub_agent_id`, falling back to `prompts/platform/`; the version
@@ -154,7 +155,7 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 2.4 | Graph v2 | In review ([brief](work/2.4-graph-v2/brief.md)) | [#26](https://github.com/FelOps-platform/felops-ai/issues/26) | [#155](https://github.com/FelOps-platform/felops-ai/pull/155) |
 | 2.5 | Per-request `agent_config`, minimal `config:validate` | Not started | [#27](https://github.com/FelOps-platform/felops-ai/issues/27) | – |
 | 2.6 | `retrieval.completed` and `tool.*` events | Not started | [#28](https://github.com/FelOps-platform/felops-ai/issues/28) | – |
-| 2.7 | PDF and DOCX parsers | In progress (Part 1: PDF; DOCX deferred) | [#29](https://github.com/FelOps-platform/felops-ai/issues/29) | [#152](https://github.com/FelOps-platform/felops-ai/pull/152) |
+| 2.7 | PDF and DOCX parsers | Done (Part 1: PDF; Part 2: DOCX) | [#29](https://github.com/FelOps-platform/felops-ai/issues/29) | [#152](https://github.com/FelOps-platform/felops-ai/pull/152) |
 | 2.8 | Web URL parser | Not started | [#30](https://github.com/FelOps-platform/felops-ai/issues/30) | – |
 | 2.9 | Retrieval eval seed | Not started | [#31](https://github.com/FelOps-platform/felops-ai/issues/31) | – |
 | 2.10 | Catalog sync | Not started | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | – |

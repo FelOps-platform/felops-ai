@@ -35,6 +35,7 @@ ingestion:
     timeout_seconds: 15.0
     max_bytes: 1048576
     max_pdf_bytes: 20971520
+    max_docx_bytes: 20971520
     require_https: true
   pdf:
     max_pages: 50
@@ -49,6 +50,16 @@ ingestion:
     min_image_px: 64
     min_image_area_ratio: 0.01
     max_images_per_page: 5
+    max_images_per_doc: 20
+  docx:
+    max_extracted_chars: 2000000
+    max_uncompressed_bytes: 104857600
+    max_zip_entries: 2000
+    max_compression_ratio: 100.0
+    min_text_chars: 40
+    min_image_px: 64
+    max_image_px: 2048
+    max_image_pixels: 50000000
     max_images_per_doc: 20
   vision:
     timeout: 45.0

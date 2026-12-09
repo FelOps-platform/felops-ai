@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from felops.adapters.ingestion._markdown import format_gfm_table
 from felops.domain.ingestion import PageRoute
 
 logger = logging.getLogger(__name__)
@@ -18,7 +19,6 @@ _CID_RE = re.compile(r"\(cid:\d+\)")
 _BULLET_RE = re.compile(r"^(?:[•▪◦●‣⁃]\s*|[\-*]\s+)(.+)$")
 _NUMBERED_RE = re.compile(r"^\d+[.)]\s+.+$")
 _SENTENCE_END_RE = re.compile(r"[.?!:;,]$")
-_MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _MAX_TABLE_FIND_EDGES = 2000
 
 BBox = tuple[float, float, float, float]
@@ -166,34 +166,6 @@ def compute_body_font_size(pages: Sequence[Any], routes: Sequence[PageRoute]) ->
     if not counts:
         return 11.0
     return float(counts.most_common(1)[0][0])
-
-
-def _clean_cell(value: str | None) -> str:
-    if value is None:
-        return ""
-    collapsed = " ".join(str(value).split())
-    return re.sub(r"(\\*)\|", lambda m: m.group(1) * 2 + r"\|", collapsed)
-
-
-def format_gfm_table(rows: Sequence[Sequence[str | None]]) -> str | None:
-    """Format extracted table rows as a GitHub-Flavored Markdown pipe table."""
-    cleaned_rows = [[_clean_cell(cell) for cell in row] for row in rows]
-    non_empty_rows = [row for row in cleaned_rows if any(cell for cell in row)]
-    if len(non_empty_rows) < 2:
-        return None
-    ncols = max(len(row) for row in non_empty_rows)
-    if ncols < 2:
-        return None
-
-    header = non_empty_rows[0] + [""] * (ncols - len(non_empty_rows[0]))
-    lines = [
-        "| " + " | ".join(header) + " |",
-        "| " + " | ".join("---" for _ in range(ncols)) + " |",
-    ]
-    for row in non_empty_rows[1:]:
-        padded = row + [""] * (ncols - len(row))
-        lines.append("| " + " | ".join(padded) + " |")
-    return "\n".join(lines)
 
 
 def extract_tables_and_bboxes(page: Any) -> tuple[list[PageElement], list[BBox]]:
@@ -453,18 +425,3 @@ def extract_text_blocks(
         idx += 1
 
     return elements
-
-
-def sanitize_markdown(text: str) -> str:
-    """Normalize line endings and strip disallowed PDF control characters."""
-    cleaned = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x0c", "\n").replace(
-        "\x0b", "\n"
-    )
-    kept_chars = []
-    for ch in cleaned:
-        cp = ord(ch)
-        if ch == "\x00" or (cp < 0x20 and ch not in "\n\t") or cp == 0x7F or 0x80 <= cp <= 0x9F:
-            continue
-        kept_chars.append(ch)
-    collapsed = "\n".join(line.rstrip() for line in "".join(kept_chars).split("\n"))
-    return _MULTI_NEWLINE_RE.sub("\n\n", collapsed).strip()

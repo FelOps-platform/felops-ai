@@ -250,6 +250,15 @@ def test_get_file_serves_en_and_ar_pdf_fixtures_as_application_pdf(client: TestC
         assert resp.content.startswith(b"%PDF-")
 
 
+def test_get_file_serves_en_and_ar_docx_fixtures_with_docx_media_type(client: TestClient) -> None:
+    expected_ct = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    for path in ("/files/en/sample-policy.docx", "/files/ar/sample-policy.ar.docx"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == expected_ct
+        assert resp.content.startswith(b"PK\x03\x04")
+
+
 def test_get_file_serves_docx_and_binary_files_without_utf8_decoding(tmp_path: Path) -> None:
     kb_dir = tmp_path / "kb"
     (kb_dir / "en").mkdir(parents=True)

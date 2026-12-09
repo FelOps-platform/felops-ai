@@ -1,6 +1,6 @@
 # Implementation plan: Document parsers — PDF (Part 1) & DOCX (Part 2) (Task 2.7)
 
-- **Status:** In Progress (Part 1: PDF ready for review in #152; Part 2: DOCX pending)
+- **Status:** Done (Part 1: PDF merged in #152; Part 2: DOCX completed on `ahmedhasan/task-2.7/29-docx-parser`)
 - **Created:** 2026-12-07 · **Task:** 2.7 · **Brief:** [brief.md](brief.md) · **Issue:** [#29](https://github.com/FelOps-platform/felops-ai/issues/29)
 
 ## 1. Goal & key decisions
@@ -152,11 +152,11 @@ flowchart TD
 - **Verification:** End-to-end API test (`POST /workspaces/{id}/knowledge-sources` with `type: "pdf"` → `GET` returns `{status, chunks, error}` with `status: "ready"` and `chunks >= 1`), full CI suite (`uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live"`, Compose config check, `bash bin/check-agent-workflow.sh`).
 - **Session notes:** Verified with `uv run ruff check .`, `uv run lint-imports` (5 kept), Compose config check, `bash bin/check-agent-workflow.sh`, and `uv run pytest -m "not live"`.
 
-### Slice 5 — Part 2: DOCX parser (Pending)
+### Slice 5 — Part 2: DOCX parser (`ahmedhasan/task-2.7/29-docx-parser`)
 
-- [ ] **Pending** · **Depends on:** Slice 4 · **Satisfies:** DOCX ingestion scope of Task 2.7 (Issue `#29`)
-- **Scope:** Implement DOCX `DocumentParser` adapter (using `ParsedDocument.page_count = None`), wire `SourceType.DOCX` into `IngestionPipeline` and `app/container.py`, and add mock-backend/fixture DOCX coverage and offline tests.
-- **Areas:** `src/felops/adapters/ingestion/`, `src/felops/app/container.py`, `mocks/mock_backend/`, `fixtures/kb/`, `tests/`.
+- [x] **Done** · **Depends on:** Slice 4 · **Satisfies:** DOCX ingestion scope of Task 2.7 (Issue `#29`)
+- **Scope:** Implement `LightweightDocxParser` (`python-docx` + `lxml`, style/outlineLvl headings, numbering lists, GFM tables with merged-cell repetition, direct Arabic extraction, embedded image extraction/dedupe/store + Vision description, image-only OCR mode, zip-bomb/XXE/linked-image guards), extend `HttpSourceFetcher` for `SourceType.DOCX`, add `ingestion.docx` + `max_docx_bytes` settings, wire into `app/container.py`, and add EN/AR `.docx` fixtures and offline + live tests.
+- **Areas:** `src/felops/adapters/ingestion/docx_parser.py`, `src/felops/adapters/ingestion/_docx_layout.py`, `src/felops/adapters/ingestion/_docx_config.py`, `src/felops/adapters/ingestion/_markdown.py`, `src/felops/adapters/ingestion/fetcher.py`, `src/felops/app/settings.py`, `src/felops/app/container.py`, `config/default.yaml`, `fixtures/kb/`, `tests/`.
 - **Verification:** Offline unit and API integration tests for DOCX ingestion plus full CI checks (`uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live"`, Compose config check, `bash bin/check-agent-workflow.sh`).
 
 ## 5. Risks, deploy order & rollback

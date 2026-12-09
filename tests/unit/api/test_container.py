@@ -30,6 +30,7 @@ from felops.api.deps import (
 from felops.api.main import app
 from felops.app.container import Container, _resolve_vision_client, init_container
 from felops.app.settings import (
+    IngestionDocxSettings,
     IngestionFetchSettings,
     IngestionImageStoreSettings,
     IngestionPdfSettings,
@@ -323,8 +324,15 @@ def test_init_container_wires_ingestion_with_configured_fetch_settings(
     assert fetcher.allowed_content_types == {"application/pdf", "text/markdown"}
     assert fetcher.require_https is False
     assert fetcher.max_pdf_bytes == 20_971_520
+    assert fetcher.max_docx_bytes == 20_971_520
     pdf_parser = container.ingestion.parsers[SourceType.PDF]
     assert isinstance(pdf_parser, LightweightPdfParser)
+    from felops.adapters.ingestion.docx_parser import LightweightDocxParser
+
+    docx_parser = container.ingestion.parsers[SourceType.DOCX]
+    assert isinstance(docx_parser, LightweightDocxParser)
+    assert docx_parser._vision_client is None
+    assert docx_parser._image_store is pdf_parser._image_store
     assert pdf_parser._vision_client is None
     assert isinstance(pdf_parser._image_store, LocalFileImageStore)
     assert container.ingestion._image_store is pdf_parser._image_store
@@ -341,7 +349,7 @@ def test_init_container_wires_pdf_parser_with_vision_when_configured(
     settings = Settings(
         _env_file=None,
         ingestion=IngestionSettings(
-            fetch=IngestionFetchSettings(max_pdf_bytes=12_345_678),
+            fetch=IngestionFetchSettings(max_pdf_bytes=12_345_678, max_docx_bytes=12_345_678),
             vision=IngestionVisionSettings(
                 provider="gemini",
                 model="gemini-2.5-flash-lite",
@@ -572,6 +580,7 @@ def test_init_container_forwards_vision_image_store_and_max_extracted_chars(
         _env_file=None,
         ingestion=IngestionSettings(
             pdf=IngestionPdfSettings(max_extracted_chars=123_456),
+            docx=IngestionDocxSettings(max_extracted_chars=123_456),
         ),
     )
 

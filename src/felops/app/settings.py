@@ -35,6 +35,7 @@ from felops.ports.llm import ProviderCaps
 if TYPE_CHECKING:
     from felops.adapters.connector import BackendConnectorConfig
     from felops.adapters.embedding import TeiConfig
+    from felops.adapters.ingestion._docx_config import DocxParserConfig
     from felops.adapters.ingestion._pdf_config import PdfParserConfig
     from felops.adapters.vector import QdrantConfig
 
@@ -147,6 +148,7 @@ class IngestionFetchSettings(BaseModel):
     timeout_seconds: float = Field(default=15.0, gt=0, allow_inf_nan=False)
     max_bytes: int = Field(default=1_048_576, gt=0)
     max_pdf_bytes: int = Field(default=20_971_520, gt=0)
+    max_docx_bytes: int = Field(default=20_971_520, gt=0)
     require_https: bool = True
     allowed_hosts: list[str] = Field(default_factory=list)
     allow_private_hosts: list[str] = Field(default_factory=list)
@@ -195,6 +197,36 @@ class IngestionPdfSettings(BaseModel):
             min_image_px=self.min_image_px,
             min_image_area_ratio=self.min_image_area_ratio,
             max_images_per_page=self.max_images_per_page,
+            max_images_per_doc=self.max_images_per_doc,
+        )
+
+
+class IngestionDocxSettings(BaseModel):
+    """Lightweight CPU DOCX parser limits (zip-bomb guards, image filters and caps)."""
+
+    max_extracted_chars: int = Field(default=2_000_000, gt=0)
+    max_uncompressed_bytes: int = Field(default=104_857_600, gt=0)
+    max_zip_entries: int = Field(default=2000, gt=0)
+    max_compression_ratio: float = Field(default=100.0, gt=1.0, allow_inf_nan=False)
+    min_text_chars: int = Field(default=40, ge=0)
+    min_image_px: int = Field(default=64, ge=1)
+    max_image_px: int = Field(default=2048, ge=64)
+    max_image_pixels: int = Field(default=50_000_000, gt=0)
+    max_images_per_doc: int = Field(default=20, ge=0)
+
+    def to_docx_parser_config(self) -> DocxParserConfig:
+        """Build ``DocxParserConfig`` from merged YAML + env settings."""
+        from felops.adapters.ingestion._docx_config import DocxParserConfig
+
+        return DocxParserConfig(
+            max_extracted_chars=self.max_extracted_chars,
+            max_uncompressed_bytes=self.max_uncompressed_bytes,
+            max_zip_entries=self.max_zip_entries,
+            max_compression_ratio=self.max_compression_ratio,
+            min_text_chars=self.min_text_chars,
+            min_image_px=self.min_image_px,
+            max_image_px=self.max_image_px,
+            max_image_pixels=self.max_image_pixels,
             max_images_per_doc=self.max_images_per_doc,
         )
 
@@ -308,6 +340,7 @@ class IngestionSettings(BaseModel):
 
     fetch: IngestionFetchSettings = Field(default_factory=IngestionFetchSettings)
     pdf: IngestionPdfSettings = Field(default_factory=IngestionPdfSettings)
+    docx: IngestionDocxSettings = Field(default_factory=IngestionDocxSettings)
     vision: IngestionVisionSettings = Field(default_factory=IngestionVisionSettings)
     image_store: IngestionImageStoreSettings = Field(
         default_factory=IngestionImageStoreSettings

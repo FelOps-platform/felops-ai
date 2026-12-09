@@ -1,6 +1,6 @@
 # Feature brief: Document parsers — PDF (Part 1) & DOCX (Part 2) (Task 2.7)
 
-- **Status:** In Progress (Part 1: PDF ready for review in #152; Part 2: DOCX pending)
+- **Status:** Done (Part 1: PDF merged in #152; Part 2: DOCX completed on `ahmedhasan/task-2.7/29-docx-parser`)
 - **Created:** 2026-12-07 · **Plan:** [plan.md](plan.md) · **Issue:** [#29](https://github.com/FelOps-platform/felops-ai/issues/29)
 
 ## Context & goal

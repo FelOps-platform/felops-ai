@@ -939,7 +939,7 @@ async def test_http_source_fetcher_enforces_total_timeout_on_slowloris_stream():
     assert err.value.retryable is True
 
 
-@pytest.mark.parametrize("kind", [SourceType.DOCX, SourceType.URL, SourceType.TEXT])
+@pytest.mark.parametrize("kind", [SourceType.URL, SourceType.TEXT])
 async def test_http_source_fetcher_rejects_unsupported_source_type_before_network(kind):
     called = False
 
@@ -1051,6 +1051,70 @@ async def test_http_source_fetcher_supports_opaque_s3_octet_stream_pdfs_and_magi
             )
         assert err.value.code is expected_code
         assert chunks_read == 1
+
+
+@pytest.mark.asyncio
+async def test_http_source_fetcher_supports_docx_and_enforces_limits():
+    docx_ct = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    docx_payload = b"PK\x03\x04fake-docx-payload"
+
+    for content_type, path in (
+        (docx_ct, "/objects/abc"),
+        ("application/octet-stream", "/policy.docx"),
+        ("application/zip", "/policy.docx"),
+    ):
+        fetcher = HttpSourceFetcher(
+            transport=httpx.MockTransport(
+                lambda request, ct=content_type: httpx.Response(
+                    200, headers={"content-type": ct}, content=docx_payload
+                )
+            ),
+            resolver=_public_resolver,
+        )
+        fetched = await fetcher.fetch(
+            f"https://s3.example.com{path}", source_type=SourceType.DOCX
+        )
+        assert fetched == docx_payload
+
+    # application/zip without .docx suffix is rejected
+    zip_fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, headers={"content-type": "application/zip"}, content=docx_payload
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as err:
+        await zip_fetcher.fetch("https://s3.example.com/archive.zip", source_type=SourceType.DOCX)
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+
+    # PDF payload cross-rejected when fetching DOCX
+    pdf_for_docx = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, headers={"content-type": "application/pdf"}, content=b"%PDF-1.4"
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as err2:
+        await pdf_for_docx.fetch("https://s3.example.com/doc.pdf", source_type=SourceType.DOCX)
+    assert err2.value.code is IngestionErrorCode.FETCH_FAILED
+
+    # max_docx_bytes enforced
+    capped = HttpSourceFetcher(
+        max_docx_bytes=10,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, headers={"content-type": docx_ct}, content=docx_payload
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as cap_err:
+        await capped.fetch("https://s3.example.com/doc.docx", source_type=SourceType.DOCX)
+    assert cap_err.value.code is IngestionErrorCode.VALIDATION_ERROR
 
 
 async def test_http_source_fetcher_rejects_honest_oversized_content_length_before_streaming():

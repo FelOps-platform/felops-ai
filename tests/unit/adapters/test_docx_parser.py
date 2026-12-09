@@ -1,0 +1,407 @@
+"""Unit tests for the lightweight CPU DOCX parser and XML layout extractor."""
+
+from __future__ import annotations
+
+import io
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+from docx import Document
+from docx.oxml import parse_xml
+from docx.oxml.ns import nsdecls
+from docx.shared import Inches, Pt
+from tests.support.docx_builder import (
+    add_content_control_paragraph,
+    add_external_hyperlink,
+    doc_to_bytes,
+    make_jpeg_bytes,
+    make_png_bytes,
+)
+
+from felops.adapters.ingestion._docx_layout import LINKED_IMAGE_PLACEHOLDER, is_xml_entity_safe
+from felops.adapters.ingestion.docx_parser import DocxParserConfig, LightweightDocxParser
+from felops.adapters.ingestion.image_store import LocalFileImageStore
+from felops.domain.ingestion import (
+    IngestionError,
+    IngestionErrorCode,
+    IngestionSource,
+    SourceType,
+)
+
+
+def _source(source_id: str = "src-docx-1", workspace_id: str = "ws-1") -> IngestionSource:
+    return IngestionSource(
+        workspace_id=workspace_id,
+        agent_id="agent-1",
+        source_id=source_id,
+        type=SourceType.DOCX,
+        name="policy.docx",
+        ref="https://files.example.com/policy.docx",
+    )
+
+
+class _FakeVisionClient:
+    def __init__(
+        self,
+        *,
+        description: str = "Workflow diagram showing refund steps",
+        ocr_text: str = "# Scanned Heading\n\nنص عربي مستخرج",
+        fail_on_call: int | None = None,
+    ) -> None:
+        self.description = description
+        self.ocr_text = ocr_text
+        self.fail_on_call = fail_on_call
+        self.describe_calls: list[dict[str, Any]] = []
+        self.ocr_calls: list[dict[str, Any]] = []
+        self._call_count = 0
+
+    async def describe_image(
+        self,
+        image_bytes: bytes,
+        *,
+        mime_type: str = "image/png",
+        context_hint: str | None = None,
+    ) -> str:
+        self._call_count += 1
+        if self.fail_on_call is not None and self._call_count >= self.fail_on_call:
+            raise IngestionError(
+                IngestionErrorCode.PARSE_FAILED,
+                "Simulated vision failure",
+                retryable=True,
+            )
+        self.describe_calls.append(
+            {"size": len(image_bytes), "mime_type": mime_type, "context_hint": context_hint}
+        )
+        return self.description
+
+    async def ocr_page_to_markdown(
+        self,
+        page_image_bytes: bytes,
+        *,
+        mime_type: str = "image/png",
+        language_hint: str | None = None,
+    ) -> str:
+        self._call_count += 1
+        if self.fail_on_call is not None and self._call_count >= self.fail_on_call:
+            raise IngestionError(
+                IngestionErrorCode.PARSE_FAILED,
+                "Simulated OCR failure",
+                retryable=True,
+            )
+        self.ocr_calls.append(
+            {
+                "size": len(page_image_bytes),
+                "mime_type": mime_type,
+                "language_hint": language_hint,
+            }
+        )
+        return self.ocr_text
+
+
+@pytest.mark.asyncio
+async def test_parses_headings_lists_and_toc_skipped():
+    doc = Document()
+    doc.add_heading("Company Handbook", level=0)
+    doc.add_paragraph("TOC entry", style="TOC 1") if "TOC 1" in doc.styles else None
+    doc.add_heading("Refund Policy", level=1)
+    doc.add_paragraph("Standard policy body paragraph.")
+    doc.add_heading("Requirements", level=2)
+    doc.add_paragraph("First bullet item", style="List Bullet")
+    doc.add_paragraph("Second bullet item", style="List Bullet")
+    doc.add_paragraph("First step", style="List Number")
+    doc.add_paragraph("Second step", style="List Number")
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+
+    assert parsed.page_count is None
+    assert parsed.page_routes == ()
+    assert "# Company Handbook" in parsed.text
+    assert "# Refund Policy" in parsed.text
+    assert "## Requirements" in parsed.text
+    assert "- First bullet item" in parsed.text
+    assert "- Second bullet item" in parsed.text
+    assert "1. First step" in parsed.text
+    assert "1. Second step" in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_fallback_headings_only_when_no_styled_headings():
+    doc = Document()
+    body = doc.add_paragraph(
+        "This is a regular long body paragraph with enough text to set modal size."
+    )
+    body.runs[0].font.size = Pt(11)
+    big_heading = doc.add_paragraph("Section Overview")
+    big_heading.runs[0].font.size = Pt(18)
+    bold_sub = doc.add_paragraph("Important Note")
+    bold_sub.runs[0].bold = True
+    bold_sub.runs[0].font.size = Pt(11)
+    sentence = doc.add_paragraph("This bold line ends with a period.")
+    sentence.runs[0].bold = True
+    sentence.runs[0].font.size = Pt(11)
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+
+    assert "## Section Overview" in parsed.text
+    assert "### Important Note" in parsed.text
+    assert "### This bold line ends with a period." not in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_outline_lvl_and_toc_style_handling():
+    doc = Document()
+    outline_p = parse_xml(
+        f"<w:p {nsdecls('w')}>"
+        '<w:pPr><w:outlineLvl w:val="1"/></w:pPr>'
+        "<w:r><w:t>Outline Heading Two</w:t></w:r>"
+        "</w:p>"
+    )
+    doc.element.body.append(outline_p)
+    # Add a custom TOC style paragraph
+    toc_style = doc.styles.add_style("TOC 1", 1)
+    assert toc_style is not None
+    doc.add_paragraph("Ignored Table of Contents Entry", style="TOC 1")
+    doc.add_paragraph("Actual body text.")
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+
+    assert "## Outline Heading Two" in parsed.text
+    assert "Ignored Table of Contents Entry" not in parsed.text
+    assert "Actual body text." in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_tables_gfm_merged_cells_and_layout_table():
+    doc = Document()
+    # 1-column layout table -> emitted as paragraphs, not GFM table
+    layout_tbl = doc.add_table(rows=2, cols=1)
+    layout_tbl.cell(0, 0).text = "Banner Title"
+    layout_tbl.cell(1, 0).text = "Banner Subtitle"
+
+    # Multi-column table with vertical merge and pipe escaping
+    tbl = doc.add_table(rows=3, cols=3)
+    tbl.cell(0, 0).text = "Region"
+    tbl.cell(0, 1).text = "Rule"
+    tbl.cell(0, 2).text = "Fee"
+    tbl.cell(1, 0).text = "EU"
+    tbl.cell(1, 1).text = "Standard | Express"
+    tbl.cell(1, 2).text = "Free"
+    tbl.cell(2, 0).merge(tbl.cell(1, 0))
+    tbl.cell(2, 1).text = "Returns"
+    tbl.cell(2, 2).text = "5 EUR"
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+
+    assert "Banner Title" in parsed.text
+    assert "Banner Subtitle" in parsed.text
+    assert "| Banner Title |" not in parsed.text
+    assert "| Region | Rule | Fee |" in parsed.text
+    assert "| EU | Standard \\| Express | Free |" in parsed.text
+    assert "| EU | Returns | 5 EUR |" in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_arabic_extracted_directly_without_vision_ocr():
+    doc = Document()
+    doc.add_heading("سياسة الضمان", level=1)
+    doc.add_paragraph("يشمل الضمان جميع الأعطال المصنعية لمدة عامين.")
+    tbl = doc.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).text = "الفئة"
+    tbl.cell(0, 1).text = "المدة"
+    tbl.cell(1, 0).text = "الإلكترونيات"
+    tbl.cell(1, 1).text = "سنتان"
+
+    vision = _FakeVisionClient()
+    parser = LightweightDocxParser(vision_client=vision)
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+
+    assert "# سياسة الضمان" in parsed.text
+    assert "يشمل الضمان جميع الأعطال المصنعية لمدة عامين." in parsed.text
+    assert "| الفئة | المدة |" in parsed.text
+    assert "| الإلكترونيات | سنتان |" in parsed.text
+    assert vision.ocr_calls == []
+    assert vision.describe_calls == []
+
+
+@pytest.mark.asyncio
+async def test_sdt_alternate_content_tracked_changes_and_hyperlinks():
+    doc = Document()
+    add_content_control_paragraph(doc, "Wrapped Cover Title", style="Heading1")
+
+    p = doc.add_paragraph()
+    add_external_hyperlink(p, "Support Portal", "https://support.example.com")
+
+    # Tracked insertion + deletion, and mc:AlternateContent (Choice kept, Fallback skipped)
+    tracked_xml = parse_xml(
+        f"<w:p {nsdecls('w')} "
+        'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+        "<w:r><w:t>Keep </w:t></w:r>"
+        "<w:ins><w:r><w:t>Inserted</w:t></w:r></w:ins>"
+        "<w:del><w:r><w:delText>Deleted</w:delText></w:r></w:del>"
+        "<mc:AlternateContent>"
+        '<mc:Choice Requires="wps"><w:r><w:t> ChoiceText</w:t></w:r></mc:Choice>'
+        "<mc:Fallback><w:r><w:t> FallbackDuplicate</w:t></w:r></mc:Fallback>"
+        "</mc:AlternateContent>"
+        "</w:p>"
+    )
+    doc.element.body.append(tracked_xml)
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+
+    assert "# Wrapped Cover Title" in parsed.text
+    assert "[Support Portal](https://support.example.com)" in parsed.text
+    assert "Keep Inserted ChoiceText" in parsed.text
+    assert "Deleted" not in parsed.text
+    assert "FallbackDuplicate" not in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_images_extracted_stored_deduped_and_described_inline(tmp_path: Path):
+    doc = Document()
+    doc.add_heading("Escalation Guide", level=1)
+    doc.add_paragraph("Follow the diagram below carefully:")
+    png_bytes = make_png_bytes(160, 100, label="Flow")
+    doc.add_picture(io.BytesIO(png_bytes), width=Inches(2.0))
+    doc.add_paragraph("Repeated logo below:")
+    doc.add_picture(io.BytesIO(png_bytes), width=Inches(2.0))
+    # Tiny decorative icon (< 64px) should be skipped
+    tiny_bytes = make_png_bytes(24, 24)
+    doc.add_picture(io.BytesIO(tiny_bytes), width=Inches(0.3))
+    # JPEG should keep image/jpeg
+    jpg_bytes = make_jpeg_bytes(140, 90)
+    doc.add_picture(io.BytesIO(jpg_bytes), width=Inches(1.5))
+
+    store = LocalFileImageStore(tmp_path)
+    vision = _FakeVisionClient(description="Escalation flowchart")
+    parser = LightweightDocxParser(vision_client=vision, image_store=store)
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+
+    # 2 unique images (deduped PNG + JPEG); tiny image skipped
+    assert len(parsed.images) == 2
+    assert parsed.images[0].mime_type == "image/png"
+    assert parsed.images[1].mime_type == "image/jpeg"
+    assert len(vision.describe_calls) == 2
+    assert "Escalation Guide" in (vision.describe_calls[0]["context_hint"] or "")
+    assert "> Image description: Escalation flowchart" in parsed.text
+    assert (tmp_path / "ws-1" / "src-docx-1" / "img1.png").is_file()
+    assert (tmp_path / "ws-1" / "src-docx-1" / "img2.jpg").is_file()
+
+
+@pytest.mark.asyncio
+async def test_vision_unconfigured_inserts_placeholder_and_succeeds(tmp_path: Path):
+    doc = Document()
+    doc.add_paragraph("Document with sufficient text before an embedded image.")
+    doc.add_picture(io.BytesIO(make_png_bytes(160, 100)), width=Inches(2.0))
+
+    store = LocalFileImageStore(tmp_path)
+    parser = LightweightDocxParser(vision_client=None, image_store=store)
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+
+    assert "[Image omitted: vision model not configured]" in parsed.text
+    assert len(parsed.images) == 1
+
+
+@pytest.mark.asyncio
+async def test_image_only_docx_uses_ocr_and_requires_vision(tmp_path: Path):
+    doc = Document()
+    doc.add_picture(io.BytesIO(make_png_bytes(200, 120)), width=Inches(3.0))
+    raw = doc_to_bytes(doc)
+
+    store = LocalFileImageStore(tmp_path)
+    no_vision = LightweightDocxParser(vision_client=None, image_store=store)
+    with pytest.raises(IngestionError) as exc_info:
+        await no_vision.parse(raw, source=_source())
+    assert exc_info.value.code is IngestionErrorCode.PARSE_FAILED
+
+    vision = _FakeVisionClient(ocr_text="# OCR Title\n\nExtracted scan text")
+    with_vision = LightweightDocxParser(vision_client=vision, image_store=store)
+    parsed = await with_vision.parse(raw, source=_source())
+    assert len(vision.ocr_calls) == 1
+    assert "# OCR Title" in parsed.text
+    assert "Extracted scan text" in parsed.text
+
+
+@pytest.mark.asyncio
+async def test_linked_external_image_never_fetched():
+    doc = Document()
+    doc.add_paragraph("Document with external linked image:")
+    p = doc.add_paragraph()
+    r_id = doc.part.relate_to(
+        "http://169.254.169.254/latest/meta-data/",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+        is_external=True,
+    )
+    drawing_xml = parse_xml(
+        f"<w:drawing {nsdecls('w', 'wp', 'a', 'r')}>"
+        "<wp:inline><a:graphic><a:graphicData>"
+        f'<a:blip r:link="{r_id}"/>'
+        "</a:graphicData></a:graphic></wp:inline>"
+        "</w:drawing>"
+    )
+    p._p.append(drawing_xml)
+
+    parser = LightweightDocxParser()
+    parsed = await parser.parse(doc_to_bytes(doc), source=_source())
+    assert LINKED_IMAGE_PLACEHOLDER in parsed.text
+    assert parsed.images == ()
+
+
+@pytest.mark.asyncio
+async def test_mid_parse_vision_failure_leaves_no_orphaned_images(tmp_path: Path):
+    doc = Document()
+    doc.add_paragraph("Body text with enough characters to avoid image-only mode.")
+    doc.add_picture(io.BytesIO(make_png_bytes(160, 100, color=(10, 20, 30))), width=Inches(2.0))
+    doc.add_picture(io.BytesIO(make_png_bytes(160, 100, color=(40, 50, 60))), width=Inches(2.0))
+
+    store = LocalFileImageStore(tmp_path)
+    vision = _FakeVisionClient(fail_on_call=2)
+    parser = LightweightDocxParser(vision_client=vision, image_store=store)
+
+    with pytest.raises(IngestionError):
+        await parser.parse(doc_to_bytes(doc), source=_source())
+
+    assert not (tmp_path / "ws-1" / "src-docx-1").exists()
+
+
+@pytest.mark.asyncio
+async def test_invalid_inputs_and_zip_bomb_guards():
+    parser = LightweightDocxParser()
+
+    # Non-ZIP bytes
+    with pytest.raises(IngestionError) as exc_info:
+        await parser.parse(b"not a docx file", source=_source())
+    assert exc_info.value.code is IngestionErrorCode.PARSE_FAILED
+
+    # OLE legacy .doc / encrypted header
+    ole = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 32
+    with pytest.raises(IngestionError) as exc_info:
+        await parser.parse(ole, source=_source())
+    assert exc_info.value.code is IngestionErrorCode.PARSE_FAILED
+
+    # Empty DOCX
+    empty_doc = Document()
+    with pytest.raises(IngestionError) as exc_info:
+        await parser.parse(doc_to_bytes(empty_doc), source=_source())
+    assert exc_info.value.code is IngestionErrorCode.EMPTY_CONTENT
+
+    # Zip bomb: compression ratio exceeded
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", "<w:document/>")
+        zf.writestr("word/bomb.txt", b"A" * 200_000)
+    tight_parser = LightweightDocxParser(config=DocxParserConfig(max_compression_ratio=5.0))
+    with pytest.raises(IngestionError) as exc_info:
+        await tight_parser.parse(buf.getvalue(), source=_source())
+    assert exc_info.value.code is IngestionErrorCode.VALIDATION_ERROR
+
+
+def test_xxe_entities_are_not_expanded():
+    xxe = b'<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root>&xxe;</root>'
+    assert is_xml_entity_safe(xxe) is True

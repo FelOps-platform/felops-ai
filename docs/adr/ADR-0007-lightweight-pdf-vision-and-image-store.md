@@ -69,7 +69,7 @@ At the same time, extracting significant embedded images from digital PDFs requi
 
 ## Follow-ups
 
-- [ ] Complete Task `2.7` Part 2: add DOCX parser behind `DocumentParser` (Issue `#29`).
+- [x] Complete Task `2.7` Part 2: add DOCX parser behind `DocumentParser` (Issue `#29`).
 - [ ] Complete Task `3.11`: wire `ImageStore.delete_source` into source deletion, agent purge, and retry flows.
 - [ ] Swap `LocalFileImageStore` for object storage (cloud S3 / self-hosted MinIO) or Postgres behind `ImageStore` before multi-replica deployment.
 - [ ] Enforce workspace `ModelPolicy` (`local-only` data residency) on ingestion Vision calls or route `local-only` workspaces to a self-hosted VLM via `INGESTION__VISION__API_BASE`.
