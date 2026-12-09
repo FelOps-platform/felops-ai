@@ -67,7 +67,7 @@
 | 2.4 | Graph v2: reasoner → tool\_selector → policy\_check → executor → responder | §6.3 | A | 4 | 2.1–2.3 | Order answer |
 | 2.5 | Per-request `agent_config` (parse, recompute E, keep the run's copy), `config:validate` minimal | §7.1, §4.1 | D | 4 | 2.1 | Same message with two configs gives two E |
 | 2.6 | Events: `retrieval.completed`, `tool.*` with agent and sub-agent ids | §7.2 | D | 2 | 2.2 | Envelope complete |
-| 2.7 | Parsers: PDF (lightweight CPU + Vision OCR, Part 1) and DOCX (Part 2); swappable behind `DocumentParser` ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)) | §8.5 | B | 4 | 1.3 | Both ingest |
+| 2.7 | Parsers: PDF (lightweight CPU + Vision OCR, Part 1) and DOCX (`python-docx` + `lxml` + Vision OCR/captions, Part 2); swappable behind `DocumentParser` ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)) | §8.5 | B | 4 | 1.3 | Both ingest |
 | 2.8 | Parser: web URL (trafilatura) | §8.5 | B | 2 | 1.3 | URL ingests |
 | 2.9 | Retrieval eval seed: Recall@k, MRR on 20 Q&A | §4 Evaluation | B | 2 | 1.4 | Baseline number saved |
 | 2.10 | Catalog sync: `PUT /catalog` (apply updates directly), `GET /catalog` at startup, test that every `P` id exists in the catalog | §7.1, §4.3 | D | 3 | 2.1 | Catalog initialized at startup; push updates local store |
