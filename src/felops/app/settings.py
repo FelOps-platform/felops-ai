@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from felops.adapters.embedding import TeiConfig
     from felops.adapters.ingestion._docx_config import DocxParserConfig
     from felops.adapters.ingestion._pdf_config import PdfParserConfig
+    from felops.adapters.ingestion._url_config import UrlParserConfig
     from felops.adapters.vector import QdrantConfig
 
 
@@ -149,10 +150,16 @@ class IngestionFetchSettings(BaseModel):
     max_bytes: int = Field(default=1_048_576, gt=0)
     max_pdf_bytes: int = Field(default=20_971_520, gt=0)
     max_docx_bytes: int = Field(default=20_971_520, gt=0)
+    max_url_bytes: int = Field(default=5_242_880, gt=0)
     require_https: bool = True
+    url_require_https: bool | None = None
     allowed_hosts: list[str] = Field(default_factory=list)
+    url_allowed_hosts: list[str] = Field(default_factory=list)
     allow_private_hosts: list[str] = Field(default_factory=list)
+    url_allow_private_hosts: list[str] = Field(default_factory=list)
     allowed_content_types: list[str] = Field(default_factory=list)
+    url_max_redirects: int = Field(default=5, ge=0, le=10)
+    url_user_agent: NonBlankStr = "FelOpsBot/1.0"
 
 
 class IngestionPdfSettings(BaseModel):
@@ -236,6 +243,45 @@ class IngestionDocxSettings(BaseModel):
             max_image_px=self.max_image_px,
             max_image_pixels=self.max_image_pixels,
             max_images_per_doc=self.max_images_per_doc,
+        )
+
+
+class IngestionUrlSettings(BaseModel):
+    """Lightweight CPU web URL HTML extraction limits and options."""
+
+    max_extracted_chars: int = Field(default=2_000_000, gt=0)
+    max_html_elements: int = Field(default=200_000, gt=0)
+    include_tables: bool = True
+    include_links: bool = False
+    include_images: bool = False
+    include_comments: bool = False
+    favor_recall: bool = False
+    favor_precision: bool = False
+    prepend_title: bool = True
+
+    @model_validator(mode="after")
+    def _validate_extraction_bias(self) -> IngestionUrlSettings:
+        if self.favor_recall and self.favor_precision:
+            raise ValueError(
+                "ingestion.url.favor_recall and ingestion.url.favor_precision "
+                "cannot both be true"
+            )
+        return self
+
+    def to_url_parser_config(self) -> UrlParserConfig:
+        """Build ``UrlParserConfig`` from merged YAML + env settings."""
+        from felops.adapters.ingestion._url_config import UrlParserConfig
+
+        return UrlParserConfig(
+            max_extracted_chars=self.max_extracted_chars,
+            max_html_elements=self.max_html_elements,
+            include_tables=self.include_tables,
+            include_links=self.include_links,
+            include_images=self.include_images,
+            include_comments=self.include_comments,
+            favor_recall=self.favor_recall,
+            favor_precision=self.favor_precision,
+            prepend_title=self.prepend_title,
         )
 
 
@@ -349,6 +395,7 @@ class IngestionSettings(BaseModel):
     fetch: IngestionFetchSettings = Field(default_factory=IngestionFetchSettings)
     pdf: IngestionPdfSettings = Field(default_factory=IngestionPdfSettings)
     docx: IngestionDocxSettings = Field(default_factory=IngestionDocxSettings)
+    url: IngestionUrlSettings = Field(default_factory=IngestionUrlSettings)
     vision: IngestionVisionSettings = Field(default_factory=IngestionVisionSettings)
     image_store: IngestionImageStoreSettings = Field(
         default_factory=IngestionImageStoreSettings

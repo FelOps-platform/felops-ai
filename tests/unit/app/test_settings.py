@@ -15,6 +15,7 @@ from felops.app.settings import (
     IngestionFetchSettings,
     IngestionImageStoreSettings,
     IngestionPdfSettings,
+    IngestionUrlSettings,
     IngestionVisionSettings,
     Settings,
     VisionConfig,
@@ -76,6 +77,12 @@ def test_loads_defaults_from_default_yaml() -> None:
 
     assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
     assert settings.ingestion.fetch.max_docx_bytes == 20_971_520
+    assert settings.ingestion.fetch.max_url_bytes == 5_242_880
+    assert settings.ingestion.fetch.url_require_https is None
+    assert settings.ingestion.fetch.url_allowed_hosts == []
+    assert settings.ingestion.fetch.url_allow_private_hosts == []
+    assert settings.ingestion.fetch.url_max_redirects == 5
+    assert settings.ingestion.fetch.url_user_agent == "FelOpsBot/1.0"
     assert settings.ingestion.pdf.max_pages == 50
     assert settings.ingestion.pdf.max_extracted_chars == 2_000_000
     assert settings.ingestion.pdf.render_dpi == 150
@@ -88,6 +95,15 @@ def test_loads_defaults_from_default_yaml() -> None:
     assert settings.ingestion.docx.max_image_px == 2048
     assert settings.ingestion.docx.max_image_pixels == 50_000_000
     assert settings.ingestion.docx.max_images_per_doc == 20
+    assert settings.ingestion.url.max_extracted_chars == 2_000_000
+    assert settings.ingestion.url.max_html_elements == 200_000
+    assert settings.ingestion.url.include_tables is True
+    assert settings.ingestion.url.include_links is False
+    assert settings.ingestion.url.include_images is False
+    assert settings.ingestion.url.include_comments is False
+    assert settings.ingestion.url.favor_recall is False
+    assert settings.ingestion.url.favor_precision is False
+    assert settings.ingestion.url.prepend_title is True
     assert settings.ingestion.vision.api_key is None
     assert settings.ingestion.vision.timeout == 45.0
     assert settings.ingestion.vision.max_concurrency == 3
@@ -219,6 +235,12 @@ def test_empty_env_preserves_yaml_defaults_and_whitespace_normalizes_to_none(
 
     assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
     assert settings.ingestion.fetch.max_docx_bytes == 20_971_520
+    assert settings.ingestion.fetch.max_url_bytes == 5_242_880
+    assert settings.ingestion.fetch.url_require_https is None
+    assert settings.ingestion.fetch.url_allowed_hosts == []
+    assert settings.ingestion.fetch.url_allow_private_hosts == []
+    assert settings.ingestion.fetch.url_max_redirects == 5
+    assert settings.ingestion.fetch.url_user_agent == "FelOpsBot/1.0"
     assert settings.ingestion.pdf.max_pages == 50
     assert settings.ingestion.pdf.max_extracted_chars == 2_000_000
     assert settings.ingestion.pdf.render_dpi == 150
@@ -231,6 +253,15 @@ def test_empty_env_preserves_yaml_defaults_and_whitespace_normalizes_to_none(
     assert settings.ingestion.docx.max_image_px == 2048
     assert settings.ingestion.docx.max_image_pixels == 50_000_000
     assert settings.ingestion.docx.max_images_per_doc == 20
+    assert settings.ingestion.url.max_extracted_chars == 2_000_000
+    assert settings.ingestion.url.max_html_elements == 200_000
+    assert settings.ingestion.url.include_tables is True
+    assert settings.ingestion.url.include_links is False
+    assert settings.ingestion.url.include_images is False
+    assert settings.ingestion.url.include_comments is False
+    assert settings.ingestion.url.favor_recall is False
+    assert settings.ingestion.url.favor_precision is False
+    assert settings.ingestion.url.prepend_title is True
     assert settings.ingestion.vision.api_key is None
     assert settings.ingestion.vision.timeout == 45.0
     assert settings.ingestion.vision.max_concurrency == 3
@@ -301,6 +332,12 @@ def test_legacy_flat_env_names_are_ignored(monkeypatch: pytest.MonkeyPatch) -> N
 
     assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
     assert settings.ingestion.fetch.max_docx_bytes == 20_971_520
+    assert settings.ingestion.fetch.max_url_bytes == 5_242_880
+    assert settings.ingestion.fetch.url_require_https is None
+    assert settings.ingestion.fetch.url_allowed_hosts == []
+    assert settings.ingestion.fetch.url_allow_private_hosts == []
+    assert settings.ingestion.fetch.url_max_redirects == 5
+    assert settings.ingestion.fetch.url_user_agent == "FelOpsBot/1.0"
     assert settings.ingestion.pdf.max_pages == 50
     assert settings.ingestion.pdf.max_extracted_chars == 2_000_000
     assert settings.ingestion.pdf.render_dpi == 150
@@ -313,6 +350,15 @@ def test_legacy_flat_env_names_are_ignored(monkeypatch: pytest.MonkeyPatch) -> N
     assert settings.ingestion.docx.max_image_px == 2048
     assert settings.ingestion.docx.max_image_pixels == 50_000_000
     assert settings.ingestion.docx.max_images_per_doc == 20
+    assert settings.ingestion.url.max_extracted_chars == 2_000_000
+    assert settings.ingestion.url.max_html_elements == 200_000
+    assert settings.ingestion.url.include_tables is True
+    assert settings.ingestion.url.include_links is False
+    assert settings.ingestion.url.include_images is False
+    assert settings.ingestion.url.include_comments is False
+    assert settings.ingestion.url.favor_recall is False
+    assert settings.ingestion.url.favor_precision is False
+    assert settings.ingestion.url.prepend_title is True
     assert settings.ingestion.vision.api_key is None
     assert settings.ingestion.vision.timeout == 45.0
     assert settings.ingestion.vision.max_concurrency == 3
@@ -630,3 +676,58 @@ def test_tools_settings_defaults_and_env_overrides(
     overridden = Settings(_env_file=None)
     assert overridden.tools.resolve_catalog_path() == custom_catalog.resolve()
     assert overridden.tools.max_steps == 4
+
+
+def test_ingestion_url_settings_env_overrides_and_round_trip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from felops.adapters.ingestion._url_config import UrlParserConfig
+
+    monkeypatch.setenv("INGESTION__FETCH__MAX_URL_BYTES", "1048576")
+    monkeypatch.setenv("INGESTION__FETCH__URL_REQUIRE_HTTPS", "false")
+    monkeypatch.setenv("INGESTION__FETCH__URL_ALLOWED_HOSTS", '["docs.example"]')
+    monkeypatch.setenv("INGESTION__FETCH__URL_ALLOW_PRIVATE_HOSTS", '["mock-backend"]')
+    monkeypatch.setenv("INGESTION__FETCH__URL_MAX_REDIRECTS", "3")
+    monkeypatch.setenv("INGESTION__FETCH__URL_USER_AGENT", "TestCrawler/1.0")
+    monkeypatch.setenv("INGESTION__URL__MAX_EXTRACTED_CHARS", "500000")
+    monkeypatch.setenv("INGESTION__URL__MAX_HTML_ELEMENTS", "50000")
+    monkeypatch.setenv("INGESTION__URL__INCLUDE_TABLES", "false")
+    monkeypatch.setenv("INGESTION__URL__INCLUDE_LINKS", "true")
+    monkeypatch.setenv("INGESTION__URL__INCLUDE_IMAGES", "true")
+    monkeypatch.setenv("INGESTION__URL__INCLUDE_COMMENTS", "true")
+    monkeypatch.setenv("INGESTION__URL__FAVOR_RECALL", "true")
+    monkeypatch.setenv("INGESTION__URL__PREPEND_TITLE", "false")
+
+    settings = Settings(_env_file=None)
+    assert settings.ingestion.fetch.max_url_bytes == 1_048_576
+    assert settings.ingestion.fetch.url_require_https is False
+    assert settings.ingestion.fetch.url_allowed_hosts == ["docs.example"]
+    assert settings.ingestion.fetch.url_allow_private_hosts == ["mock-backend"]
+    assert settings.ingestion.fetch.url_max_redirects == 3
+    assert settings.ingestion.fetch.url_user_agent == "TestCrawler/1.0"
+
+    cfg = settings.ingestion.url.to_url_parser_config()
+    assert cfg == UrlParserConfig(
+        max_extracted_chars=500_000,
+        max_html_elements=50_000,
+        include_tables=False,
+        include_links=True,
+        include_images=True,
+        include_comments=True,
+        favor_recall=True,
+        favor_precision=False,
+        prepend_title=False,
+    )
+
+    with pytest.raises(ValidationError, match="favor_recall"):
+        IngestionUrlSettings(favor_recall=True, favor_precision=True)
+    with pytest.raises(ValidationError):
+        IngestionFetchSettings(url_max_redirects=11)
+    with pytest.raises(ValidationError):
+        IngestionFetchSettings(url_user_agent="   ")
+    with pytest.raises(ValueError, match="max_extracted_chars"):
+        UrlParserConfig(max_extracted_chars=True)
+    with pytest.raises(ValueError, match="max_html_elements"):
+        UrlParserConfig(max_html_elements=0)
+    with pytest.raises(ValueError, match="favor_recall"):
+        UrlParserConfig(favor_recall=True, favor_precision=True)
