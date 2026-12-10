@@ -569,6 +569,54 @@ def test_get_connector_uninitialized_raises():
         get_connector(req)
 
 
+def test_init_container_wires_tool_registry_from_repo_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from felops.services.tool_registry import ToolRegistry
+
+    repo_root = Path(__file__).resolve().parents[3]
+    monkeypatch.chdir(repo_root)
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+    assert isinstance(container.tool_registry, ToolRegistry)
+    assert container.message_service._tool_registry is container.tool_registry
+    assert container.tool_registry.get("lookup_order") is not None
+
+
+def test_init_container_returns_none_tool_registry_when_subagents_dir_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    settings = Settings(
+        _env_file=None,
+        tools={
+            "subagents_dir": str(tmp_path / "missing"),
+            "catalog_path": str(tmp_path / "none.json"),
+        },
+    )
+    container = init_container(settings=settings)
+    assert container.tool_registry is None
+
+
+def test_get_tool_registry_dependency() -> None:
+    from fastapi import HTTPException
+
+    from felops.api.deps import get_tool_registry
+
+    with pytest.raises(RuntimeError, match="Container has not been initialized"):
+        get_tool_registry(Request({"type": "http", "app": FastAPI()}))
+
+    missing_app = FastAPI()
+    missing_app.state.container = SimpleNamespace(tool_registry=None)
+    with pytest.raises(HTTPException) as exc_info:
+        get_tool_registry(Request({"type": "http", "app": missing_app}))
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "tool_registry_not_configured"
+
+    sentinel = object()
+    ready_app = FastAPI()
+    ready_app.state.container = SimpleNamespace(tool_registry=sentinel)
+    assert get_tool_registry(Request({"type": "http", "app": ready_app})) is sentinel
+
+
 def test_resolve_vision_client_returns_none_when_unset_and_fails_fast_on_placeholder() -> None:
     unset = Settings(_env_file=None)
     assert _resolve_vision_client(unset, None) is None
@@ -982,6 +1030,7 @@ def test_init_container_forwards_explicit_tool_overrides(
     )
 
     assert container.tool_registry is reg
+    assert container.message_service._tool_registry is reg
     assert container.policy_evaluator is pol
     assert container.executor is exe
     assert captured["tool_registry"] is reg

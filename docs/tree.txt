@@ -43,7 +43,7 @@ felops-ai/
 │   ├── project-context.md          # verified technical state on dev
 │   └── tree.txt                    # repository structure map (this file)
 │
-├── tests/                          # unit (adapters incl. test_docx_parser_security.py, api, app, domain, mocks, orchestrator, ports/test_ingestion_ports.py, services), integration, support/docx_builder.py, fakes
+├── tests/                          # unit (adapters incl. test_docx_parser_security.py, api incl. test_agents.py, app, domain, mocks, orchestrator, ports/test_ingestion_ports.py, services), integration, support/docx_builder.py, fakes
 │
 └── src/felops/
     ├── domain/                     # shared language, pure logic (§4.1 inv.7). No I/O. Anyone may import.
@@ -89,11 +89,11 @@ felops-ai/
     │   ├── executor.py             # P2·2.2 — Executor v0 (Connector + ToolRegistry + tool.* events)
     │   ├── ingestion/              # P1·1.3, #152 — pipeline.py (IngestionPipeline), text.py (normalization & hashing)
     │   ├── knowledge_sources.py    # P1·1.9 — InMemorySourceStore, KnowledgeSourceService
-    │   ├── message_service.py      # P1·1.7, P2·2.6 — async message job runner, custom TraceEvent envelope dispatch & Idempotency-Key ledger
+    │   ├── message_service.py      # P1·1.7, P2·2.5, P2·2.6 — async message job runner, agent_config snapshot + effective_tools recompute, TraceEvent dispatch & Idempotency-Key ledger
     │   ├── model_gateway.py        # P0 — one provider, direct (plan §5 map) · v1 P5 · tiers P8
     │   ├── policy.py               # P2·2.3 / P3·3.3 — PolicyEngine v1 (allowlist + requires_approval, §4 Policy)
     │   ├── retrieval/              # P1·1.4 — dense.py (DenseRetriever)
-    │   └── tool_registry.py        # P2·2.1 — ToolRegistry (catalog copy, predefined P, effective_for)
+    │   └── tool_registry.py        # P2·2.1, P2·2.5 — ToolRegistry (catalog copy, predefined P, effective_for, recompute)
     │   # grows: planner, verifier P3 · memory, conversation, guardrails P4 · subagents P9
     │
     ├── orchestrator/               # LangGraph (§6). Imports ports + domain ONLY — enforced.
@@ -118,9 +118,9 @@ felops-ai/
     │
     ├── api/                        # thin FastAPI transport (§7). No logic.
     │   ├── main.py                 # P0 — app factory, lifespan, /health
-    │   ├── deps.py                 # P0 — get_workspace_context, verify_backend_identity (§2.3)
+    │   ├── deps.py                 # P0, P2·2.5 — get_workspace_context, verify_backend_identity, get_tool_registry (§2.3)
     │   ├── knowledge_sources.py    # P1·1.9, #151 — POST/GET /workspaces/{workspace_id}/knowledge-sources
-    │   ├── routes/                 # events.py (SSE P1·1.8), messages.py (202+job_id P1·1.7)
-    │   └── schemas/                # messages.py — §7.1 Pydantic request/response models
+    │   ├── routes/                 # agents.py (config:validate P2·2.5), events.py (SSE P1·1.8), messages.py (202+job_id P1·1.7)
+    │   └── schemas/                # agents.py, messages.py — §7.1 Pydantic request/response models
     │
     └── observability/              # reserved for §3 tracing & structured logging

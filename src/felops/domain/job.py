@@ -15,6 +15,8 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
+from felops.domain.agent import AgentConfig
+
 
 class JobStatus(StrEnum):
     """Job lifecycle states (§2.2)."""
@@ -81,6 +83,8 @@ class Job(BaseModel):
     locale: str = "en"
     # Stored on Job in P1 just to be ready for P4 / downstream attribution; unused in P1.
     sender: JobSender | None = None
+    # Run-scoped snapshot of agent_config kept on the job row for recovery (§2.2, §4.3).
+    agent_config: AgentConfig | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     finished_at: datetime | None = None
     error: str | None = None

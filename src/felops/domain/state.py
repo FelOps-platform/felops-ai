@@ -145,6 +145,10 @@ class AgentState(BaseModel):
     conversation_id: str = ""
     preview: bool = False
     agent_config: AgentConfig | None = None
+    # Derived turn-ingress cache overwritten on every entry point; not authoritative.
+    # Consumers must still call ToolRegistry.effective_for(agent_ref, state.agent_config)
+    # (§4.1 inv. 6), and approval resume (task 3.4) must overwrite both fields.
+    effective_tools: dict[str, list[str]] = Field(default_factory=dict)
 
     # Conversation  LangGraph's add_messages deduplicates by message .id
     messages: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)

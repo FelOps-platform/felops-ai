@@ -102,7 +102,7 @@ class AgentInstructions(BaseModel):
 class AgentToolConfig(BaseModel):
     """Tool selection S with per-tool user approval toggle."""
 
-    tool_id: str = Field(min_length=1)
+    tool_id: _NonEmptyStr
     requires_approval: bool = False
 
 
@@ -134,7 +134,7 @@ class StrictAgentInstructions(BaseModel):
 class StrictAgentToolConfig(BaseModel):
     """Request-facing tool entry requiring its approval setting."""
 
-    tool_id: str = Field(min_length=1)
+    tool_id: _NonEmptyStr
     requires_approval: bool
 
 
@@ -154,6 +154,18 @@ class StrictAgentConfig(BaseModel):
     def _reject_blank_name(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("agent_config.name must not be blank")
+        return value
+
+    @field_validator("tools")
+    @classmethod
+    def _reject_duplicate_tools(
+        cls, value: list[StrictAgentToolConfig]
+    ) -> list[StrictAgentToolConfig]:
+        seen: set[str] = set()
+        for entry in value:
+            if entry.tool_id in seen:
+                raise ValueError(f"duplicate tool_id in agent_config.tools: {entry.tool_id}")
+            seen.add(entry.tool_id)
         return value
 
     @field_validator("sub_agents")

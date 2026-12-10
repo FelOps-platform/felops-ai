@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
@@ -26,7 +26,12 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
 
-from felops.domain.agent import AgentRef, SubAgentSpec
+from felops.domain.agent import (
+    DEFAULT_AUDIENCE,
+    DEFAULT_SUB_AGENT_ID,
+    AgentRef,
+    SubAgentSpec,
+)
 from felops.domain.state import AgentConfig, ToolCall
 from felops.domain.tools import CatalogSnapshot, ToolSpec, effective_tools
 
@@ -171,6 +176,29 @@ class ToolRegistry:
         selected = {tool.tool_id for tool in agent_config.tools}
         candidates = effective_tools(subagent.predefined_tool_ids, selected)
         return frozenset(tool_id for tool_id in candidates if self._is_usable(tool_id))
+
+    def recompute(
+        self,
+        agent_config: AgentConfig,
+        *,
+        agent_id: str = "config",
+        audience: Literal["external", "internal"] = DEFAULT_AUDIENCE,
+    ) -> dict[str, frozenset[str]]:
+        """Derive ``E_s = P_s ∩ S`` for each sub-agent in *agent_config* (§4.1)."""
+        sub_agents = agent_config.sub_agents or [DEFAULT_SUB_AGENT_ID]
+        result: dict[str, frozenset[str]] = {}
+        for sub_agent_id in sub_agents:
+            normalized = sub_agent_id.strip()
+            if not normalized:
+                result[sub_agent_id] = frozenset()
+                continue
+            ref = AgentRef(
+                agent_id=agent_id,
+                sub_agent_id=normalized,
+                audience=audience,
+            )
+            result[ref.sub_agent_id] = self.effective_for(ref, agent_config)
+        return result
 
     def _is_usable(self, tool_id: str) -> bool:
         spec = self._catalog.get(tool_id)
