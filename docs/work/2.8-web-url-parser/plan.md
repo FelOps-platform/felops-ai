@@ -105,11 +105,12 @@ flowchart TD
 
 ### Slice 2 — `TrafilaturaUrlParser` adapter & dependency pin (`ahmedhasan/task-2.8/implement-web-URL-trafilatura`)
 
-- [ ] **Pending** · **Depends on:** Slice 1 · **Satisfies:** `AC-1 (partial)`, `AC-5`, `AC-6`
+- [x] **Done** · **Depends on:** Slice 1 · **Satisfies:** `AC-1 (partial)`, `AC-5`, `AC-6`
 - **Scope:** Pin `trafilatura==2.4.0` in `pyproject.toml`, update `uv.lock`, and forbid `trafilatura`/`courlan`/`htmldate` outside `adapters/` in `import-linter`; implement `TrafilaturaUrlParser` behind `DocumentParser` with off-loop `asyncio.to_thread`, DOM cap, boilerplate-stripped EN/AR Markdown extraction, optional `# <title>` prepend, shared `sanitize_markdown`, and lazy exports in `adapters/ingestion/__init__.py`.
 - **Exports / reuses:** `TrafilaturaUrlParser` wired into `app/container.py` in Slice 3.
 - **Areas:** `pyproject.toml`, `uv.lock`, `src/felops/adapters/ingestion/url_parser.py`, `src/felops/adapters/ingestion/__init__.py`, `tests/unit/adapters/test_url_parser.py`.
 - **Verification:** Offline unit & security tests covering EN & AR HTML (headings, lists, GFM tables, boilerplate removal), non-UTF-8 `windows-1256` Arabic HTML, `# <title>` prepend vs existing `<h1>`, `include_links`/`include_images` toggles, XXE/DTD & billion-laughs safety, non-HTML binary → `parse_failed`, SPA/empty HTML → `empty_content`, DOM cap & char cap → `validation_error`, deterministic content hashes across workspaces (`deduplicate=False`), and off-loop execution; `ruff`, `lint-imports`, `pytest -m "not live"`.
+- **Session notes:** Pinned `trafilatura==2.4.0` (Apache-2.0), updated `uv.lock`, implemented `TrafilaturaUrlParser` and lazy exports, and verified `uv run ruff check .`, `uv run lint-imports` (5 kept), `uv run pytest -m "not live"` (1816 passed, 33 skipped, 16 deselected), and `bash bin/check-agent-workflow.sh`.
 
 ### Slice 3 — Container wiring, fixtures, mock backend, E2E tests & living docs (`ahmedhasan/task-2.8/implement-web-URL-trafilatura`)
 

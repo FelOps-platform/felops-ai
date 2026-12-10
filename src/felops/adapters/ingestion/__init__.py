@@ -11,11 +11,14 @@ from felops.adapters.ingestion.image_store import LocalFileImageStore
 if TYPE_CHECKING:
     from felops.adapters.ingestion._docx_config import DocxParserConfig
     from felops.adapters.ingestion._pdf_config import PdfParserConfig
+    from felops.adapters.ingestion._url_config import UrlParserConfig
     from felops.adapters.ingestion.docx_parser import LightweightDocxParser
     from felops.adapters.ingestion.pdf_parser import LightweightPdfParser
+    from felops.adapters.ingestion.url_parser import TrafilaturaUrlParser
 
 _LAZY_PDF_EXPORTS = frozenset({"LightweightPdfParser", "PdfParserConfig"})
 _LAZY_DOCX_EXPORTS = frozenset({"DocxParserConfig", "LightweightDocxParser"})
+_LAZY_URL_EXPORTS = frozenset({"TrafilaturaUrlParser", "UrlParserConfig"})
 
 __all__ = [
     "DocxParserConfig",
@@ -26,11 +29,13 @@ __all__ = [
     "LightweightPdfParser",
     "LocalFileImageStore",
     "PdfParserConfig",
+    "TrafilaturaUrlParser",
+    "UrlParserConfig",
 ]
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily load heavy PDF/DOCX dependencies only when parser symbols are requested."""
+    """Lazily load heavy PDF/DOCX/URL dependencies only when parser symbols are requested."""
     if name == "PdfParserConfig":
         from felops.adapters.ingestion._pdf_config import PdfParserConfig
 
@@ -39,6 +44,10 @@ def __getattr__(name: str) -> Any:
         from felops.adapters.ingestion._docx_config import DocxParserConfig
 
         return DocxParserConfig
+    if name == "UrlParserConfig":
+        from felops.adapters.ingestion._url_config import UrlParserConfig
+
+        return UrlParserConfig
     if name in _LAZY_PDF_EXPORTS:
         from felops.adapters.ingestion import pdf_parser
 
@@ -47,6 +56,10 @@ def __getattr__(name: str) -> Any:
         from felops.adapters.ingestion import docx_parser
 
         return getattr(docx_parser, name)
+    if name in _LAZY_URL_EXPORTS:
+        from felops.adapters.ingestion import url_parser
+
+        return getattr(url_parser, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
