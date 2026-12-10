@@ -23,3 +23,4 @@ Start from docs/templates/ADR-template.md or use the adr-writer skill.
 | [ADR-0004](ADR-0004-backend-owns-verification.md) | The Backend verifies tool execution; no AI-side verifier | Accepted | 2026-11-16 (on or before) |
 | [ADR-0005](ADR-0005-backend-catalog-and-effective-tools.md) | Backend-owned catalog, local snapshot, effective tools as a pure function | Accepted | 2026-11-16 (on or before) |
 | [ADR-0006](ADR-0006-file-backed-prompts.md) | File-backed prompts keyed by sub_agent_id | Accepted | 2026-12-04 |
+| [ADR-0007](ADR-0007-lightweight-pdf-vision-and-image-store.md) | Lightweight CPU PDF/DOCX parsers, external Vision OCR, and interim ImageStore | Accepted | 2026-12-08 |

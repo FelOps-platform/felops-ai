@@ -23,6 +23,7 @@ from tests.unit.ports.test_connector_contract import (
 )
 
 from felops.adapters.connector import BackendConnector, BackendConnectorConfig
+from felops.domain.state import ToolCall
 from felops.domain.tools import (
     CatalogSnapshot,
     ExecutionScope,
@@ -248,15 +249,16 @@ async def test_uses_catalog_connector_id_rather_than_model_invented_connector() 
         spec = catalog.get("lookup_order")
         assert spec is not None
 
-        class ProposedCall:
-            call_id = "call_99"
-            tool_id = "lookup_order"
-            connector_id = "invented-connector"
-            arguments = {"order_number": "#1042"}
-            idem_key = "idem-catalog-1"
+        proposed = ToolCall(
+            call_id="call_99",
+            tool_id="lookup_order",
+            connector_id="invented-connector",
+            arguments={"order_number": "#1042"},
+            idem_key="idem-catalog-1",
+        )
 
         request = ToolCallRequest.from_spec(
-            spec, ExecutionScope(agent_id="12", conversation_id="456"), ProposedCall()
+            spec, ExecutionScope(agent_id="12", conversation_id="456"), proposed
         )
         result = await adapter.call(request, _WS1)
     finally:

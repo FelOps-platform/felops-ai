@@ -229,6 +229,21 @@ class CatalogSnapshot(BaseModel, frozen=True):
         return next((tool for tool in self.tools if tool.tool_id == tool_id), None)
 
 
+class ToolOutcome(BaseModel, frozen=True):
+    """Result of one executor run, including retry metadata (§4 Executor).
+
+    ``side_effect_class`` makes the read/write split explicit for callers and
+    events; ``attempts`` records how many connector calls were made with the
+    same ``idem_key`` (0 for a pre-flight rejection or preview write mock).
+    """
+
+    call_id: str
+    tool_id: str
+    side_effect_class: SideEffectClass
+    attempts: int = Field(ge=0)
+    result: ToolResult
+
+
 class ExecutionScope(BaseModel, frozen=True):
     """Run-scoped caller identity passed to tool execution and connectors."""
 
@@ -276,16 +291,17 @@ class ToolCallRequest(BaseModel, frozen=True):
         return self
 
     @classmethod
-    def from_spec(cls, spec: ToolSpec, scope: ExecutionScope, call: Any) -> ToolCallRequest:
+    def from_spec(
+        cls, spec: ToolSpec, scope: ExecutionScope, call: ToolCall
+    ) -> ToolCallRequest:
         """Bind a proposed call to its validated catalog ``ToolSpec``.
 
         Upstream deprecation filtering belongs to ``ToolRegistry`` (task 2.1);
         the Backend also enforces ``tool_deprecated`` at execution time.
         """
-        call_tool_id = getattr(call, "tool_id", spec.tool_id)
-        if call_tool_id != spec.tool_id:
+        if call.tool_id != spec.tool_id:
             raise ValueError(
-                f"tool_id mismatch: call has {call_tool_id!r}, spec has {spec.tool_id!r}"
+                f"tool_id mismatch: call has {call.tool_id!r}, spec has {spec.tool_id!r}"
             )
         return cls(
             agent_id=scope.agent_id,
@@ -316,6 +332,18 @@ def mock_preview_write(spec: ToolSpec, arguments: Mapping[str, Any] | None = Non
         },
         error=None,
     )
+
+
+class ProposedToolCall(BaseModel, frozen=True):
+    """Unvalidated tool invocation proposed by the reasoner before ``tool_selector``.
+
+    ``tool_selector`` validates it against the effective set and the catalog schema
+    and only then binds it to a ``ToolCall`` carrying ``params_hash`` and ``idem_key``.
+    """
+
+    call_id: _NonEmptyStr = Field(default_factory=lambda: f"call_{uuid.uuid4().hex[:12]}")
+    tool_id: _NonEmptyStr
+    arguments: dict[str, Any] = Field(default_factory=dict)
 
 
 class ToolCall(BaseModel):

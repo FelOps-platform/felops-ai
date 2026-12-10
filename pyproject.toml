@@ -18,6 +18,11 @@ dependencies = [
     "jsonschema==4.26.0",
     "litellm==1.106.4",
     "qdrant-client==1.18.0",
+    "pdfplumber==0.11.11",
+    "pypdfium2==5.15.2",
+    "pillow==13.0.0",
+    "python-docx==1.2.0",
+    "lxml==6.2.1",
 ]
 
 [project.optional-dependencies]
@@ -67,7 +72,16 @@ layers = [
 name = "Services do not import adapters"
 type = "forbidden"
 source_modules = ["felops.services"]
-forbidden_modules = ["felops.adapters", "httpx"]
+forbidden_modules = [
+    "felops.adapters",
+    "httpx",
+    "pdfplumber",
+    "pypdfium2",
+    "pdfminer",
+    "PIL",
+    "docx",
+    "lxml",
+]
 
 [[tool.importlinter.contracts]]
 name = "Orchestrator depends only on ports and domain"
@@ -83,6 +97,12 @@ forbidden_modules = [
     "uvicorn",
     "httpx",
     "litellm",
+    "pdfplumber",
+    "pypdfium2",
+    "pdfminer",
+    "PIL",
+    "docx",
+    "lxml",
 ]
 
 [[tool.importlinter.contracts]]
@@ -94,6 +114,12 @@ forbidden_modules = [
     "fastapi",
     "uvicorn",
     "litellm",
+    "pdfplumber",
+    "pypdfium2",
+    "pdfminer",
+    "PIL",
+    "docx",
+    "lxml",
 ]
 
 [[tool.importlinter.contracts]]
@@ -107,4 +133,10 @@ forbidden_modules = [
     "litellm",
     "langchain_core",
     "langgraph",
+    "pdfplumber",
+    "pypdfium2",
+    "pdfminer",
+    "PIL",
+    "docx",
+    "lxml",
 ]

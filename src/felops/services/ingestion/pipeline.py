@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 import math
+from collections.abc import Mapping
 
 from felops.domain.ingestion import (
     Document,
+    ExtractedImageRef,
     IngestionError,
     IngestionErrorCode,
     IngestionResult,
@@ -17,7 +21,13 @@ from felops.domain.ingestion import (
 from felops.domain.retrieval_types import Filter, VectorItem
 from felops.domain.workspace import NameSpace
 from felops.ports.embedding import EmbeddingError, EmbeddingModel
-from felops.ports.ingestion import Chunker, TextFetcher
+from felops.ports.ingestion import (
+    Chunker,
+    DocumentParser,
+    ImageStore,
+    SourceFetcher,
+    TextFetcher,
+)
 from felops.ports.vector import VectorStore, VectorStoreError
 from felops.services.ingestion.text import (
     MAX_INGESTION_BYTES,
@@ -27,6 +37,30 @@ from felops.services.ingestion.text import (
 )
 
 logger = logging.getLogger(__name__)
+DEFAULT_MAX_EXTRACTED_CHARS = 2_000_000
+DEFAULT_MAX_BINARY_BYTES = 20 * 1024 * 1024
+_LARGE_TEXT_OFFLOAD_THRESHOLD = 100_000
+
+
+def _supports_source_type(fetcher: object) -> bool:
+    if not isinstance(fetcher, SourceFetcher):
+        return False
+    try:
+        params = inspect.signature(fetcher.fetch).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get("source_type")
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _normalize_and_hash(text: str, *, max_chars: int) -> tuple[str, str]:
+    normalized = normalize_and_validate_text(text, max_chars=max_chars)
+    return normalized, compute_content_hash(normalized)
 
 
 class IngestionPipeline:
@@ -37,19 +71,60 @@ class IngestionPipeline:
         *,
         chunker: Chunker,
         text_fetcher: TextFetcher | None = None,
+        source_fetcher: SourceFetcher | None = None,
+        parsers: Mapping[SourceType, DocumentParser] | None = None,
+        image_store: ImageStore | None = None,
         embed_batch_size: int = 64,
         upsert_batch_size: int = 128,
         max_bytes: int = MAX_INGESTION_BYTES,
+        max_binary_bytes: int = DEFAULT_MAX_BINARY_BYTES,
+        max_extracted_chars: int | None = None,
+        max_binary_bytes_by_type: Mapping[SourceType, int] | None = None,
+        max_extracted_chars_by_type: Mapping[SourceType, int] | None = None,
     ) -> None:
         if embed_batch_size <= 0 or upsert_batch_size <= 0:
             raise ValueError("batch sizes must be positive")
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        if max_binary_bytes <= 0:
+            raise ValueError("max_binary_bytes must be positive")
+        if max_extracted_chars is not None and max_extracted_chars <= 0:
+            raise ValueError("max_extracted_chars must be positive")
+        if max_binary_bytes_by_type is not None:
+            for limit in max_binary_bytes_by_type.values():
+                if isinstance(limit, bool) or limit <= 0:
+                    raise ValueError("max_binary_bytes_by_type values must be positive")
+        if max_extracted_chars_by_type is not None:
+            for limit in max_extracted_chars_by_type.values():
+                if isinstance(limit, bool) or limit <= 0:
+                    raise ValueError("max_extracted_chars_by_type values must be positive")
         self.embedding_model = embedding_model
         self.vector_store = vector_store
-        self.text_fetcher = text_fetcher
+        self.text_fetcher = text_fetcher if text_fetcher is not None else source_fetcher
+        if source_fetcher is not None:
+            self.source_fetcher: SourceFetcher | None = source_fetcher
+        elif _supports_source_type(text_fetcher):
+            self.source_fetcher = text_fetcher  # type: ignore[assignment]
+        else:
+            self.source_fetcher = None
+        self.parsers = dict(parsers or {})
+        self._image_store = image_store
         self.chunker = chunker
         self.embed_batch_size = embed_batch_size
         self.upsert_batch_size = upsert_batch_size
         self.max_bytes = max_bytes
+        self.max_binary_bytes = max_binary_bytes
+        self.max_extracted_chars = (
+            max_extracted_chars
+            if max_extracted_chars is not None
+            else max(max_bytes, DEFAULT_MAX_EXTRACTED_CHARS)
+        )
+        self.max_binary_bytes_by_type: dict[SourceType, int] = dict(
+            max_binary_bytes_by_type or {}
+        )
+        self.max_extracted_chars_by_type: dict[SourceType, int] = dict(
+            max_extracted_chars_by_type or {}
+        )
 
     @staticmethod
     def _failed(
@@ -68,29 +143,108 @@ class IngestionPipeline:
             content_hash=content_hash,
         )
 
+    async def _cleanup_parsed_images(
+        self,
+        source: IngestionSource,
+        parsed_images: tuple[ExtractedImageRef, ...],
+    ) -> None:
+        if self._image_store is None or not parsed_images:
+            return
+        try:
+            await asyncio.shield(
+                self._image_store.delete_source(
+                    workspace_id=source.workspace_id,
+                    source_id=source.source_id,
+                )
+            )
+        except Exception:
+            logger.warning(
+                "Failed to clean up extracted images for source %s",
+                source.source_id,
+                exc_info=True,
+            )
+        except BaseException:
+            pass
+
+    async def _extract_raw_content(
+        self, source: IngestionSource
+    ) -> tuple[str, int, tuple[ExtractedImageRef, ...]]:
+        if source.type is SourceType.TEXT:
+            if len(source.ref.encode("utf-8")) > self.max_bytes:
+                raise IngestionError(
+                    IngestionErrorCode.VALIDATION_ERROR,
+                    f"Input exceeds the maximum size of {self.max_bytes} bytes",
+                )
+            return source.ref, self.max_bytes, ()
+
+        if source.type is SourceType.TXT:
+            if self.text_fetcher is None:
+                raise IngestionError(
+                    IngestionErrorCode.FETCH_FAILED,
+                    "No text fetcher is configured",
+                )
+            try:
+                if _supports_source_type(self.text_fetcher):
+                    raw = await self.text_fetcher.fetch(  # type: ignore[call-arg]
+                        source.ref, source_type=SourceType.TXT
+                    )
+                else:
+                    raw = await self.text_fetcher.fetch(source.ref)
+            except OSError as exc:
+                raise IngestionError(
+                    IngestionErrorCode.FETCH_FAILED,
+                    str(exc) or "Source fetch failed",
+                    retryable=True,
+                ) from exc
+            raw_text = decode_utf8_strict(raw, max_bytes=self.max_bytes)
+            return raw_text, self.max_bytes, ()
+
+        parser = self.parsers.get(source.type)
+        if parser is None:
+            raise IngestionError(IngestionErrorCode.UNSUPPORTED_TYPE, "Unsupported source type")
+        if self.source_fetcher is None:
+            raise IngestionError(
+                IngestionErrorCode.FETCH_FAILED,
+                "No source fetcher is configured",
+            )
+        try:
+            raw = await self.source_fetcher.fetch(source.ref, source_type=source.type)
+        except OSError as exc:
+            raise IngestionError(
+                IngestionErrorCode.FETCH_FAILED,
+                str(exc) or "Source fetch failed",
+                retryable=True,
+            ) from exc
+        binary_limit = self.max_binary_bytes_by_type.get(source.type, self.max_binary_bytes)
+        if len(raw) > binary_limit:
+            raise IngestionError(
+                IngestionErrorCode.VALIDATION_ERROR,
+                f"Input exceeds the maximum size of {binary_limit} bytes",
+            )
+        try:
+            parsed = await parser.parse(raw, source=source)
+        except OSError as exc:
+            raise IngestionError(
+                IngestionErrorCode.PARSE_FAILED,
+                str(exc) or "Document parsing failed",
+                retryable=True,
+            ) from exc
+        chars_limit = self.max_extracted_chars_by_type.get(
+            source.type, self.max_extracted_chars
+        )
+        return parsed.text, chars_limit, parsed.images
+
     async def ingest(self, source: IngestionSource) -> IngestionResult:
         content_hash: str | None = None
+        parsed_images: tuple[ExtractedImageRef, ...] = ()
         try:
-            if source.type is SourceType.TEXT:
-                if len(source.ref.encode("utf-8")) > self.max_bytes:
-                    raise IngestionError(
-                        IngestionErrorCode.VALIDATION_ERROR,
-                        f"Input exceeds the maximum size of {self.max_bytes} bytes",
-                    )
-                raw_text = source.ref
-            elif source.type is SourceType.TXT:
-                if self.text_fetcher is None:
-                    raise IngestionError(
-                        IngestionErrorCode.FETCH_FAILED,
-                        "No text fetcher is configured",
-                    )
-                raw = await self.text_fetcher.fetch(source.ref)
-                raw_text = decode_utf8_strict(raw, max_bytes=self.max_bytes)
+            raw_text, max_chars, parsed_images = await self._extract_raw_content(source)
+            if len(raw_text) > _LARGE_TEXT_OFFLOAD_THRESHOLD:
+                normalized, content_hash = await asyncio.to_thread(
+                    _normalize_and_hash, raw_text, max_chars=max_chars
+                )
             else:
-                raise IngestionError(IngestionErrorCode.UNSUPPORTED_TYPE, "Unsupported source type")
-
-            normalized = normalize_and_validate_text(raw_text, max_chars=self.max_bytes)
-            content_hash = compute_content_hash(normalized)
+                normalized, content_hash = _normalize_and_hash(raw_text, max_chars=max_chars)
             try:
                 document = Document(
                     source_id=source.source_id,
@@ -105,9 +259,17 @@ class IngestionPipeline:
                     str(exc),
                     retryable=False,
                 ) from exc
-            chunks = self.chunker.chunk(
-                document.text, source=source, content_hash=document.content_hash
-            )
+            if len(document.text) > _LARGE_TEXT_OFFLOAD_THRESHOLD:
+                chunks = await asyncio.to_thread(
+                    self.chunker.chunk,
+                    document.text,
+                    source=source,
+                    content_hash=document.content_hash,
+                )
+            else:
+                chunks = self.chunker.chunk(
+                    document.text, source=source, content_hash=document.content_hash
+                )
             if not chunks:
                 raise IngestionError(IngestionErrorCode.EMPTY_CONTENT, "Input text is empty")
             vectors = []
@@ -205,6 +367,7 @@ class IngestionPipeline:
                 content_hash=content_hash,
             )
         except IngestionError as exc:
+            await self._cleanup_parsed_images(source, parsed_images)
             return self._failed(
                 source,
                 exc.code,
@@ -212,5 +375,9 @@ class IngestionPipeline:
                 content_hash=content_hash,
             )
         except Exception:
+            await self._cleanup_parsed_images(source, parsed_images)
             logger.exception("Unexpected error while ingesting source %s", source.source_id)
+            raise
+        except BaseException:
+            await self._cleanup_parsed_images(source, parsed_images)
             raise

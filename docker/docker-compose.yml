@@ -99,6 +99,9 @@ services:
       - INGESTION__FETCH__REQUIRE_HTTPS=false
       - 'INGESTION__FETCH__ALLOWED_HOSTS=["mock-backend"]'
       - 'INGESTION__FETCH__ALLOW_PRIVATE_HOSTS=["mock-backend"]'
+      - INGESTION__IMAGE_STORE__ROOT=/data/ingested_images
+    volumes:
+      - ingested_assets:/data/ingested_images
     ports:
       - "8000:8000"
     depends_on:
@@ -154,3 +157,4 @@ volumes:
   pgdata:
   qdrantdata:
   teidata:
+  ingested_assets:

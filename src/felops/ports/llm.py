@@ -15,9 +15,12 @@ class LLMError(Exception):
     fallback (permanent) without knowing the vendor.
     """
  
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(
+        self, message: str, *, retryable: bool = False, code: str | None = None
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.code = code
  
  
 @dataclass(frozen=True, slots=True)

@@ -287,8 +287,29 @@ class MessageService:
                         )
                         or final_published
                     )
-                elif mode == "custom" and channel != "whatsapp":
-                    if isinstance(payload, dict) and isinstance(payload.get("text"), str):
+                elif mode == "custom":
+                    if isinstance(payload, TraceEvent):
+                        # Live node events (tool.*) take the same path as trace events.
+                        final_published = (
+                            self._emit_trace_event(
+                                job,
+                                channel,
+                                payload,
+                                sub_agent_id,
+                                streamed=streamed,
+                            )
+                            or final_published
+                        )
+                        if (
+                            payload.event_type == EventType.MESSAGE_DELTA.value
+                            and channel != "whatsapp"
+                        ):
+                            streamed = True
+                    elif (
+                        channel != "whatsapp"
+                        and isinstance(payload, dict)
+                        and isinstance(payload.get("text"), str)
+                    ):
                         self._publish(
                             job,
                             EventType.MESSAGE_DELTA,
@@ -371,6 +392,9 @@ class MessageService:
             event_type = EventType(trace_event.event_type)
         except ValueError:
             logger.warning("Unknown trace event type %r; skipping.", trace_event.event_type)
+            return False
+
+        if event_type is EventType.MESSAGE_DELTA and channel == "whatsapp":
             return False
 
         data = dict(trace_event.data)

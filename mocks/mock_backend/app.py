@@ -7,6 +7,7 @@ import hmac
 import http.client
 import itertools
 import json
+import mimetypes
 import os
 import threading
 import urllib.error
@@ -19,7 +20,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Security
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -28,6 +29,11 @@ _LOCAL_FIXTURES = Path(__file__).parent / "fixtures"
 _DEFAULT_CATALOG_PATH = _REPO_ROOT / "fixtures" / "catalog" / "catalog.json"
 _DEFAULT_KB_DIR = _REPO_ROOT / "fixtures" / "kb"
 _ALLOWED_LOCALES = frozenset({"en", "ar"})
+_TEXT_FILE_SUFFIXES = frozenset({".txt", ".md", ".csv"})
+_BINARY_MEDIA_TYPES = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
 _SUMMARY_FIELDS = ("tool_id", "connector_id", "version", "deprecated")
 _CONTRACT_EVENT_TYPES = frozenset(
     {"job.completed", "approval.required", "ingestion.status", "usage.recorded"}
@@ -209,7 +215,7 @@ def _build_file_entry(doc: dict[str, Any], locale: str, base_url: str) -> dict[s
         "locale": locale,
         "title": doc[f"title_{locale}"],
         "name": filename,
-        "type": "txt",
+        "type": rel_path.suffix.lstrip(".").lower() or "txt",
         "ref": f"{base_url}/files/{locale}/{filename}",
     }
 
@@ -296,11 +302,19 @@ class _MockBackendState:
             raise HTTPException(status_code=404, detail=f"unknown file: {locale}/{filename}")
         return candidate
 
-    def read_kb_file(self, locale: str, filename: str) -> PlainTextResponse:
+    def read_kb_file(self, locale: str, filename: str) -> Response:
         path = self._resolve_kb_path(locale, filename)
-        return PlainTextResponse(
-            path.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8"
+        suffix = path.suffix.lower()
+        if suffix in _TEXT_FILE_SUFFIXES:
+            return PlainTextResponse(
+                path.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8"
+            )
+        media_type = (
+            _BINARY_MEDIA_TYPES.get(suffix)
+            or mimetypes.guess_type(path.name)[0]
+            or "application/octet-stream"
         )
+        return Response(content=path.read_bytes(), media_type=media_type)
 
     def receive_webhook(self, event: WebhookEvent) -> dict[str, bool]:
         if event.type not in _CONTRACT_EVENT_TYPES:
@@ -463,9 +477,25 @@ def _failed_execution(
     }
 
 
+def _normalize_argument(key: str, value: Any) -> Any:
+    # The catalog documents order_number as accepted with or without one leading '#'.
+    if key == "order_number" and isinstance(value, str):
+        return value.removeprefix("#")
+    return value
+
+
+def _arguments_match(expected: Any, actual: Mapping[str, Any]) -> bool:
+    if not isinstance(expected, Mapping) or set(expected) != set(actual):
+        return False
+    return all(
+        _normalize_argument(key, expected[key]) == _normalize_argument(key, actual[key])
+        for key in expected
+    )
+
+
 def _success_result(body: ToolCallBody, examples: Mapping[str, Any]) -> dict[str, Any]:
     example = examples.get(body.toolId)
-    if isinstance(example, Mapping) and example.get("arguments") == body.arguments:
+    if isinstance(example, Mapping) and _arguments_match(example.get("arguments"), body.arguments):
         result = example.get("result")
         if isinstance(result, Mapping) and isinstance(result.get("data"), Mapping):
             return copy.deepcopy(dict(result["data"]))
@@ -522,7 +552,7 @@ def list_files(
 
 def get_file(
     locale: str, filename: str, state: _MockBackendState = Depends(_get_state)
-) -> PlainTextResponse:
+) -> Response:
     return state.read_kb_file(locale, filename)
 
 
@@ -567,9 +597,7 @@ def _register_fixture_routes(app: FastAPI) -> None:
 
 def _register_file_routes(app: FastAPI) -> None:
     app.add_api_route("/files", list_files, methods=["GET"])
-    app.add_api_route(
-        "/files/{locale}/{filename}", get_file, methods=["GET"], response_class=PlainTextResponse
-    )
+    app.add_api_route("/files/{locale}/{filename}", get_file, methods=["GET"])
 
 
 def _register_webhook_routes(app: FastAPI) -> None:

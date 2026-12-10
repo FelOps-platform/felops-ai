@@ -1,5 +1,8 @@
 """Unit tests for app/container.py and api/deps.py dependencies."""
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +16,12 @@ from langgraph.graph.state import CompiledStateGraph
 import felops.app.container as container_module
 from felops.adapters.connector import BackendConnector
 from felops.adapters.embedding import TeiEmbeddingModel
+from felops.adapters.ingestion import (
+    FixedSizeChunker,
+    LightweightDocxParser,
+    LightweightPdfParser,
+    LocalFileImageStore,
+)
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
 from felops.api.deps import (
@@ -24,53 +33,53 @@ from felops.api.deps import (
     get_vector_store,
 )
 from felops.api.main import app
-from felops.app.container import Container, init_container
-from felops.app.settings import IngestionFetchSettings, IngestionSettings, Settings
+from felops.app.container import Container, _resolve_vision_client, init_container
+from felops.app.settings import (
+    IngestionDocxSettings,
+    IngestionFetchSettings,
+    IngestionImageStoreSettings,
+    IngestionPdfSettings,
+    IngestionSettings,
+    IngestionVisionSettings,
+    Settings,
+)
+from felops.domain.ingestion import (
+    ChunkingConfig,
+    IngestionErrorCode,
+    IngestionSource,
+    IngestionStatus,
+    ParsedDocument,
+    SourceType,
+)
 from felops.orchestrator.graph import make_thread_config
 from felops.ports.prompts import PromptScope
 from felops.services.event_bus import EventBus
+from felops.services.executor import Executor
 from felops.services.ingestion import IngestionPipeline
 from felops.services.message_service import MessageService
+from felops.services.policy import PolicyEngine
 from felops.services.retrieval.dense import DenseRetriever
+from felops.services.tool_registry import ToolRegistry
+
+_ENV_PREFIXES = (
+    "EMBEDDING__",
+    "VECTOR__",
+    "INGESTION__",
+    "LLM__",
+    "PROMPTS__",
+    "AUTH__",
+    "BACKEND__",
+    "TOOLS__",
+)
 
 
 @pytest.fixture(autouse=True)
 def _isolate_developer_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
-    for key in (
-        "FELOPS_CONFIG_PATH",
-        "EMBEDDING__URL",
-        "EMBEDDING__MODEL_ID",
-        "EMBEDDING__DIM",
-        "EMBEDDING__BATCH_SIZE",
-        "EMBEDDING__TIMEOUT",
-        "EMBEDDING__TRUNCATE",
-        "VECTOR__URL",
-        "VECTOR__API_KEY",
-        "VECTOR__COLLECTION_NAME",
-        "VECTOR__TIMEOUT",
-        "INGESTION__FETCH__TIMEOUT_SECONDS",
-        "INGESTION__FETCH__MAX_BYTES",
-        "INGESTION__FETCH__REQUIRE_HTTPS",
-        "INGESTION__FETCH__ALLOWED_HOSTS",
-        "INGESTION__FETCH__ALLOW_PRIVATE_HOSTS",
-        "INGESTION__FETCH__ALLOWED_CONTENT_TYPES",
-        "LLM__API_KEY",
-        "LLM__PROVIDER",
-        "LLM__MODEL",
-        "LLM__TIMEOUT",
-        "LLM__TOOLS",
-        "LLM__JSON_MODE",
-        "LLM__MAX_CTX",
-        "PROMPTS__ROOT",
-        "AUTH__BACKEND_IDENTITY_TOKEN",
-        "AUTH__AI_IDENTITY_TOKEN",
-        "BACKEND__URL",
-        "BACKEND__TIMEOUT",
-        "BACKEND__MAX_RUNNING_POLLS",
-        "BACKEND__RUNNING_POLL_INTERVAL",
-    ):
-        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("FELOPS_CONFIG_PATH", raising=False)
+    for key in list(os.environ):
+        if key.startswith(_ENV_PREFIXES):
+            monkeypatch.delenv(key, raising=False)
 
 
 def _capture_graph_build(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
@@ -326,6 +335,61 @@ def test_init_container_wires_ingestion_with_configured_fetch_settings(
     assert fetcher.allow_private_hosts == {"docs.example"}
     assert fetcher.allowed_content_types == {"application/pdf", "text/markdown"}
     assert fetcher.require_https is False
+    assert fetcher.max_pdf_bytes == 20_971_520
+    assert fetcher.max_docx_bytes == 20_971_520
+    pdf_parser = container.ingestion.parsers[SourceType.PDF]
+    assert isinstance(pdf_parser, LightweightPdfParser)
+    from felops.adapters.ingestion.docx_parser import LightweightDocxParser
+
+    docx_parser = container.ingestion.parsers[SourceType.DOCX]
+    assert isinstance(docx_parser, LightweightDocxParser)
+    assert docx_parser._vision_client is None
+    assert docx_parser._image_store is pdf_parser._image_store
+    assert pdf_parser._vision_client is None
+    assert isinstance(pdf_parser._image_store, LocalFileImageStore)
+    assert container.ingestion._image_store is pdf_parser._image_store
+    assert container.ingestion.max_binary_bytes == 20_971_520
+
+
+def test_init_container_wires_pdf_parser_with_vision_when_configured(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from felops.adapters.ingestion.vision import LiteLLMVisionClient
+
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    settings = Settings(
+        _env_file=None,
+        ingestion=IngestionSettings(
+            fetch=IngestionFetchSettings(max_pdf_bytes=12_345_678, max_docx_bytes=12_345_678),
+            vision=IngestionVisionSettings(
+                provider="gemini",
+                model="gemini-2.5-flash-lite",
+                api_key="vision-secret",
+                max_concurrency=4,
+            ),
+            image_store=IngestionImageStoreSettings(root=str(tmp_path / "imgs")),
+        ),
+    )
+
+    container = init_container(settings=settings)
+    assert container.ingestion is not None
+    assert container.ingestion.source_fetcher.max_pdf_bytes == 12_345_678
+    assert container.ingestion.source_fetcher.max_docx_bytes == 12_345_678
+    assert container.ingestion.max_binary_bytes == 12_345_678
+    pdf_parser = container.ingestion.parsers[SourceType.PDF]
+    assert isinstance(pdf_parser, LightweightPdfParser)
+    assert isinstance(pdf_parser._vision_client, LiteLLMVisionClient)
+    assert pdf_parser._vision_client.model == "gemini-2.5-flash-lite"
+    assert isinstance(pdf_parser._image_store, LocalFileImageStore)
+    assert pdf_parser._image_store.root == (tmp_path / "imgs").resolve()
+    docx_parser = container.ingestion.parsers[SourceType.DOCX]
+    assert isinstance(docx_parser, LightweightDocxParser)
+    assert isinstance(docx_parser._vision_client, LiteLLMVisionClient)
+    assert docx_parser._vision_client is pdf_parser._vision_client
+    assert docx_parser._vision_client.model == "gemini-2.5-flash-lite"
+    assert isinstance(docx_parser._image_store, LocalFileImageStore)
+    assert docx_parser._image_store.root == (tmp_path / "imgs").resolve()
 
 
 def test_init_container_wires_tei_when_embedding_url_set(monkeypatch: pytest.MonkeyPatch):
@@ -530,3 +594,424 @@ def test_init_container_returns_none_tool_registry_when_subagents_dir_missing(
     )
     container = init_container(settings=settings)
     assert container.tool_registry is None
+
+
+def test_resolve_vision_client_returns_none_when_unset_and_fails_fast_on_placeholder() -> None:
+    unset = Settings(_env_file=None)
+    assert _resolve_vision_client(unset, None) is None
+
+    placeholder = Settings(
+        _env_file=None,
+        ingestion=IngestionSettings(
+            vision=IngestionVisionSettings(
+                provider="gemini",
+                model="gemini-2.5-flash-lite",
+                api_key="changeme",
+            )
+        ),
+    )
+    with pytest.raises(ValueError, match="INGESTION__VISION__API_KEY"):
+        _resolve_vision_client(placeholder, None)
+    with pytest.raises(ValueError, match="INGESTION__VISION__API_KEY"):
+        init_container(settings=placeholder)
+
+
+def test_init_container_forwards_vision_image_store_and_max_extracted_chars(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    explicit_vision = object()
+    explicit_image_store = LocalFileImageStore(tmp_path / "explicit-imgs")
+    settings = Settings(
+        _env_file=None,
+        ingestion=IngestionSettings(
+            pdf=IngestionPdfSettings(max_extracted_chars=123_456),
+            docx=IngestionDocxSettings(max_extracted_chars=123_456),
+        ),
+    )
+
+    container = init_container(
+        settings=settings,
+        vision_client=explicit_vision,  # type: ignore[arg-type]
+        image_store=explicit_image_store,
+    )
+    assert container.ingestion is not None
+    assert container.ingestion.max_extracted_chars == 123_456
+    assert container.ingestion.max_extracted_chars_by_type == {
+        SourceType.PDF: 123_456,
+        SourceType.DOCX: 123_456,
+    }
+    pdf_parser = container.ingestion.parsers[SourceType.PDF]
+    assert isinstance(pdf_parser, LightweightPdfParser)
+    assert pdf_parser._vision_client is explicit_vision
+    assert pdf_parser._image_store is explicit_image_store
+    docx_parser = container.ingestion.parsers[SourceType.DOCX]
+    assert isinstance(docx_parser, LightweightDocxParser)
+    assert docx_parser._vision_client is explicit_vision
+    assert docx_parser._image_store is explicit_image_store
+    assert docx_parser._config.max_extracted_chars == 123_456
+
+
+def test_init_container_keeps_asymmetric_pdf_and_docx_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    settings = Settings(
+        _env_file=None,
+        ingestion=IngestionSettings(
+            fetch=IngestionFetchSettings(max_pdf_bytes=1_000_000, max_docx_bytes=5_000_000),
+            pdf=IngestionPdfSettings(max_extracted_chars=500_000),
+            docx=IngestionDocxSettings(max_extracted_chars=1_500_000),
+        ),
+    )
+
+    container = init_container(settings=settings)
+    assert container.ingestion is not None
+    assert container.ingestion.max_binary_bytes == 5_000_000
+    assert container.ingestion.max_binary_bytes_by_type == {
+        SourceType.PDF: 1_000_000,
+        SourceType.DOCX: 5_000_000,
+    }
+    assert container.ingestion.max_extracted_chars == 1_500_000
+    assert container.ingestion.max_extracted_chars_by_type == {
+        SourceType.PDF: 500_000,
+        SourceType.DOCX: 1_500_000,
+    }
+    assert container.ingestion.source_fetcher.max_pdf_bytes == 1_000_000
+    assert container.ingestion.source_fetcher.max_docx_bytes == 5_000_000
+    assert container.ingestion.parsers[SourceType.PDF]._config.max_extracted_chars == 500_000
+    assert container.ingestion.parsers[SourceType.DOCX]._config.max_extracted_chars == 1_500_000
+
+
+@pytest.mark.asyncio
+async def test_ingestion_pipeline_enforces_per_type_limits_and_validates_positive_bounds() -> None:
+    from tests.fakes.retrieval import FakeEmbeddingModel, FakeVectorStore
+
+    class _StubFetcher:
+        def __init__(self, payloads: dict[SourceType, bytes]) -> None:
+            self.payloads = payloads
+
+        async def fetch(self, ref: str, *, source_type: SourceType = SourceType.TXT) -> bytes:
+            return self.payloads[source_type]
+
+    class _StubParser:
+        def __init__(self, texts: dict[SourceType, str]) -> None:
+            self.texts = texts
+
+        async def parse(self, raw: bytes, *, source: IngestionSource) -> ParsedDocument:
+            return ParsedDocument(text=self.texts[source.type])
+
+    chunker = FixedSizeChunker(ChunkingConfig(chunk_size=100, chunk_overlap=0))
+    with pytest.raises(ValueError, match="max_binary_bytes_by_type"):
+        IngestionPipeline(
+            FakeEmbeddingModel(),
+            FakeVectorStore(),
+            chunker=chunker,
+            max_binary_bytes_by_type={SourceType.DOCX: 0},
+        )
+    with pytest.raises(ValueError, match="max_extracted_chars_by_type"):
+        IngestionPipeline(
+            FakeEmbeddingModel(),
+            FakeVectorStore(),
+            chunker=chunker,
+            max_extracted_chars_by_type={SourceType.PDF: 0},
+        )
+
+    pipeline = IngestionPipeline(
+        FakeEmbeddingModel(),
+        FakeVectorStore(),
+        chunker=chunker,
+        source_fetcher=_StubFetcher(
+            {
+                SourceType.PDF: b"x" * 20,
+                SourceType.DOCX: b"y" * 20,
+            }
+        ),
+        parsers={
+            SourceType.PDF: _StubParser({SourceType.PDF: "ok"}),
+            SourceType.DOCX: _StubParser({SourceType.DOCX: "ok"}),
+        },
+        max_binary_bytes=100,
+        max_binary_bytes_by_type={SourceType.PDF: 10, SourceType.DOCX: 50},
+        max_extracted_chars=100,
+        max_extracted_chars_by_type={SourceType.PDF: 5, SourceType.DOCX: 50},
+    )
+
+    pdf_too_big = await pipeline.ingest(
+        IngestionSource(
+            workspace_id="ws-1",
+            agent_id="1",
+            source_id="1",
+            type=SourceType.PDF,
+            name="a.pdf",
+            ref="https://example.com/a.pdf",
+        )
+    )
+    assert pdf_too_big.status is IngestionStatus.FAILED
+    assert pdf_too_big.error is IngestionErrorCode.VALIDATION_ERROR
+
+    docx_within_binary = await pipeline.ingest(
+        IngestionSource(
+            workspace_id="ws-1",
+            agent_id="1",
+            source_id="2",
+            type=SourceType.DOCX,
+            name="a.docx",
+            ref="https://example.com/a.docx",
+        )
+    )
+    assert docx_within_binary.status is IngestionStatus.READY
+
+    char_pipeline = IngestionPipeline(
+        FakeEmbeddingModel(),
+        FakeVectorStore(),
+        chunker=chunker,
+        source_fetcher=_StubFetcher(
+            {
+                SourceType.PDF: b"x" * 5,
+                SourceType.DOCX: b"y" * 5,
+            }
+        ),
+        parsers={
+            SourceType.PDF: _StubParser({SourceType.PDF: "1234567890"}),
+            SourceType.DOCX: _StubParser({SourceType.DOCX: "1234567890"}),
+        },
+        max_binary_bytes=100,
+        max_binary_bytes_by_type={SourceType.PDF: 50, SourceType.DOCX: 50},
+        max_extracted_chars=100,
+        max_extracted_chars_by_type={SourceType.PDF: 5, SourceType.DOCX: 50},
+    )
+
+    pdf_too_long = await char_pipeline.ingest(
+        IngestionSource(
+            workspace_id="ws-1",
+            agent_id="1",
+            source_id="3",
+            type=SourceType.PDF,
+            name="b.pdf",
+            ref="https://example.com/b.pdf",
+        )
+    )
+    assert pdf_too_long.status is IngestionStatus.FAILED
+    assert pdf_too_long.error is IngestionErrorCode.VALIDATION_ERROR
+
+    docx_within_chars = await char_pipeline.ingest(
+        IngestionSource(
+            workspace_id="ws-1",
+            agent_id="1",
+            source_id="4",
+            type=SourceType.DOCX,
+            name="b.docx",
+            ref="https://example.com/b.docx",
+        )
+    )
+    assert docx_within_chars.status is IngestionStatus.READY
+
+
+@pytest.mark.parametrize(
+    ("setup_fn", "error_pattern"),
+    [
+        (
+            lambda: Settings(_env_file=None, backend={"url": "http://mock-backend:8080"}),
+            "AUTH__AI_IDENTITY_TOKEN",
+        ),
+        (
+            lambda: Settings(
+                _env_file=None,
+                ingestion=IngestionSettings(
+                    vision=IngestionVisionSettings(
+                        provider="gemini",
+                        model="gemini-2.5-flash-lite",
+                        api_key="changeme",
+                    )
+                ),
+            ),
+            "INGESTION__VISION__API_KEY",
+        ),
+        (
+            lambda: Settings(
+                _env_file=None,
+                ingestion=IngestionSettings(
+                    fetch=IngestionFetchSettings(
+                        allowed_hosts=["docs.example"],
+                        allow_private_hosts=["evil.internal"],
+                    )
+                ),
+            ),
+            "allow_private_hosts",
+        ),
+    ],
+)
+def test_init_container_validates_all_configs_before_instantiating_clients(
+    monkeypatch: pytest.MonkeyPatch,
+    setup_fn: object,
+    error_pattern: str,
+) -> None:
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    instantiated: list[str] = []
+
+    def _fail_tei(*args: object, **kwargs: object) -> object:
+        instantiated.append("tei")
+        raise AssertionError("TeiEmbeddingModel should not be instantiated")
+
+    def _fail_qdrant(*args: object, **kwargs: object) -> object:
+        instantiated.append("qdrant")
+        raise AssertionError("QdrantVectorStore should not be instantiated")
+
+    def _fail_connector(*args: object, **kwargs: object) -> object:
+        instantiated.append("connector")
+        raise AssertionError("BackendConnector should not be instantiated")
+
+    monkeypatch.setattr(container_module, "TeiEmbeddingModel", _fail_tei)
+    monkeypatch.setattr(container_module, "QdrantVectorStore", _fail_qdrant)
+    monkeypatch.setattr(container_module, "BackendConnector", _fail_connector)
+
+    settings = setup_fn()  # type: ignore[operator]
+    with pytest.raises(ValueError, match=error_pattern):
+        init_container(settings=settings)
+    assert instantiated == []
+
+
+def test_init_container_rejects_malformed_catalog_before_instantiating_clients(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bad_catalog = tmp_path / "bad_catalog.json"
+    bad_catalog.write_text('{"tools": [{"tool_id": "only_one_field"}]}', encoding="utf-8")
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(bad_catalog))
+
+    instantiated: list[str] = []
+    monkeypatch.setattr(
+        container_module, "TeiEmbeddingModel", lambda *a, **kw: instantiated.append("tei")
+    )
+    monkeypatch.setattr(
+        container_module, "QdrantVectorStore", lambda *a, **kw: instantiated.append("qdrant")
+    )
+    monkeypatch.setattr(
+        container_module, "BackendConnector", lambda *a, **kw: instantiated.append("connector")
+    )
+
+    with pytest.raises(ValueError, match="missing required field"):
+        init_container(settings=Settings(_env_file=None))
+    assert instantiated == []
+
+
+def test_importing_container_does_not_load_pdf_vendor_libraries() -> None:
+    script = (
+        "import sys\n"
+        "import felops.app.settings\n"
+        "import felops.app.container\n"
+        "import felops.adapters.ingestion\n"
+        "settings = felops.app.settings.Settings(_env_file=None)\n"
+        "cfg = settings.ingestion.docx.to_docx_parser_config()\n"
+        "from felops.adapters.ingestion import DocxParserConfig\n"
+        "assert cfg.__class__ is DocxParserConfig\n"
+        "vendors = ('pdfplumber', 'pypdfium2', 'pdfminer', 'docx', 'lxml')\n"
+        "loaded = [m for m in vendors if m in sys.modules]\n"
+        "assert not loaded, f'unexpected vendor imports: {loaded}'\n"
+        "assert DocxParserConfig.__name__ == 'DocxParserConfig'\n"
+        "from felops.adapters.ingestion import (\n"
+        "    LightweightDocxParser,\n"
+        "    LightweightPdfParser,\n"
+        "    PdfParserConfig,\n"
+        ")\n"
+        "assert LightweightDocxParser.__name__ == 'LightweightDocxParser'\n"
+        "assert LightweightPdfParser.__name__ == 'LightweightPdfParser'\n"
+        "assert PdfParserConfig.__name__ == 'PdfParserConfig'\n"
+        "assert 'LightweightPdfParser' in dir(felops.adapters.ingestion)\n"
+        "assert 'LightweightDocxParser' in dir(felops.adapters.ingestion)\n"
+        "try:\n"
+        "    getattr(felops.adapters.ingestion, 'NoSuchExport')\n"
+        "except AttributeError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('expected AttributeError for unknown attribute')\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
+
+
+def test_init_container_wires_tool_pipeline_when_backend_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(root / "fixtures/catalog/catalog.json"))
+    monkeypatch.setenv("TOOLS__SUBAGENTS_DIR", str(root / "config/subagents"))
+    monkeypatch.setenv("TOOLS__MAX_STEPS", "3")
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+
+    assert isinstance(container.tool_registry, ToolRegistry)
+    assert isinstance(container.policy_evaluator, PolicyEngine)
+    assert isinstance(container.executor, Executor)
+    assert captured["tool_registry"] is container.tool_registry
+    assert captured["policy_evaluator"] is container.policy_evaluator
+    assert captured["tool_executor"] is container.executor
+    assert captured["max_tool_steps"] == 3
+
+
+def test_init_container_keeps_tools_unwired_on_graph_without_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(root / "fixtures/catalog/catalog.json"))
+    monkeypatch.setenv("TOOLS__SUBAGENTS_DIR", str(root / "config/subagents"))
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+
+    assert isinstance(container.tool_registry, ToolRegistry)
+    assert container.executor is None
+    assert captured["tool_registry"] is None
+    assert captured["policy_evaluator"] is None
+    assert captured["tool_executor"] is None
+
+
+def test_init_container_degrades_gracefully_when_seed_catalog_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(tmp_path / "missing-catalog.json"))
+    captured = _capture_graph_build(monkeypatch)
+
+    with caplog.at_level("WARNING", logger="felops.app.container"):
+        container = init_container(settings=_unconfigured_settings(monkeypatch))
+
+    assert container.tool_registry is None
+    assert container.policy_evaluator is None
+    assert container.executor is None
+    assert captured["tool_registry"] is None
+    assert "Tool registry disabled: missing seed files" in caplog.text
+
+
+def test_init_container_forwards_explicit_tool_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _capture_graph_build(monkeypatch)
+    reg = object()
+    pol = object()
+    exe = object()
+
+    container = init_container(
+        settings=_unconfigured_settings(monkeypatch),
+        tool_registry=reg,  # type: ignore[arg-type]
+        policy_evaluator=pol,  # type: ignore[arg-type]
+        tool_executor=exe,  # type: ignore[arg-type]
+    )
+
+    assert container.tool_registry is reg
+    assert container.message_service._tool_registry is reg
+    assert container.policy_evaluator is pol
+    assert container.executor is exe
+    assert captured["tool_registry"] is reg
+    assert captured["policy_evaluator"] is pol
+    assert captured["tool_executor"] is exe

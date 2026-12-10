@@ -21,10 +21,49 @@ prompts:
   root: prompts
 
 tools:
-  subagents_dir: config/subagents
   catalog_path: fixtures/catalog/catalog.json
+  subagents_dir: config/subagents
+  max_steps: 1
 
 backend:
   timeout: 10.0
   max_running_polls: 5
   running_poll_interval: 0.5
+
+ingestion:
+  fetch:
+    timeout_seconds: 15.0
+    max_bytes: 1048576
+    max_pdf_bytes: 20971520
+    max_docx_bytes: 20971520
+    require_https: true
+  pdf:
+    max_pages: 50
+    max_extracted_chars: 2000000
+    render_dpi: 150
+    min_digital_chars: 40
+    arabic_char_ratio: 0.10
+    arabic_min_chars: 15
+    garbled_char_ratio: 0.15
+    scan_image_area_ratio: 0.85
+    scan_max_chars: 80
+    min_image_px: 64
+    min_image_area_ratio: 0.01
+    max_images_per_page: 5
+    max_images_per_doc: 20
+  docx:
+    max_extracted_chars: 2000000
+    max_uncompressed_bytes: 104857600
+    max_zip_entries: 2000
+    max_compression_ratio: 100.0
+    min_text_chars: 40
+    min_image_px: 64
+    max_image_px: 2048
+    max_image_pixels: 50000000
+    max_images_per_doc: 20
+  vision:
+    timeout: 45.0
+    max_tokens: 2048
+    max_concurrency: 3
+  image_store:
+    root: data/ingested_images

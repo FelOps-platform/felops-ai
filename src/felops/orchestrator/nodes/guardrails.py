@@ -35,6 +35,13 @@ def _reset_transient_state() -> dict[str, Any]:
         "citations": [],
         "confidence": 0.0,
         "handoff": None,
+        # Graph v2 per-turn tool pipeline channels.
+        "proposed_tool_call": None,
+        "selected_tool_call": None,
+        "policy_decision": None,
+        "tool_selection_error": None,
+        "turn_tool_calls": [],
+        "needs_clarification": False,
     }
 
 

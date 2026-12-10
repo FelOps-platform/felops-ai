@@ -26,7 +26,7 @@ CAPS = ProviderCaps(tools=True, json_mode=True, max_ctx=131_072)
 
 def _provider(**kw: Any) -> LiteLLMProvider:
     kw.setdefault("capabilities", CAPS)
-    return LiteLLMProvider(provider="groq", default_model="llama-3.3-70b-versatile", **kw)
+    return LiteLLMProvider(provider="groq", default_model="openai/gpt-oss-20b", **kw)
 
 
 def _req(**kw: Any) -> LLMRequest:
@@ -35,7 +35,7 @@ def _req(**kw: Any) -> LLMRequest:
 
 def _resp(content: Any = "hello", *, finish: Any = "stop", tool_calls: Any = None, **kw: Any) -> NS:
     return NS(
-        model=kw.get("model", "llama-3.3-70b-versatile"),
+        model=kw.get("model", "openai/gpt-oss-20b"),
         choices=[NS(finish_reason=finish, message=NS(content=content, tool_calls=tool_calls))],
         usage=kw.get("usage", NS(prompt_tokens=7, completion_tokens=3)),
     )
@@ -101,7 +101,7 @@ def test_complete_maps_request_and_response(monkeypatch: pytest.MonkeyPatch) -> 
             metadata={"workspace_id": "w1"},
         ),
     )
-    assert seen["model"] == "groq/llama-3.3-70b-versatile"
+    assert seen["model"] == "groq/openai/gpt-oss-20b"
     assert seen["messages"][0] == {"role": "system", "content": "be brief"}
     assert seen["temperature"] == 0.0
     assert seen["timeout"] == 12.5
@@ -122,7 +122,7 @@ def test_complete_maps_request_and_response(monkeypatch: pytest.MonkeyPatch) -> 
     assert seen["_skip_mcp_handler"] is True
     assert (seen["api_key"], seen["api_base"]) == ("k", "http://x")
     assert (out.text, out.finish_reason, out.usage.total_tokens) == ("hello", "stop", 10)
-    assert out.model == "llama-3.3-70b-versatile"
+    assert out.model == "openai/gpt-oss-20b"
 
 
 def test_optional_fields_are_omitted_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -155,10 +155,10 @@ def test_request_model_overrides_default_without_double_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen = _patch(monkeypatch, _resp())
-    _complete(_provider(), _req(model="llama-3.1-8b-instant"))
-    assert seen["model"] == "groq/llama-3.1-8b-instant"
-    _complete(_provider(), _req(model="groq/llama-3.1-8b-instant"))
-    assert seen["model"] == "groq/llama-3.1-8b-instant"
+    _complete(_provider(), _req(model="openai/gpt-oss-120b"))
+    assert seen["model"] == "groq/openai/gpt-oss-120b"
+    _complete(_provider(), _req(model="groq/openai/gpt-oss-120b"))
+    assert seen["model"] == "groq/openai/gpt-oss-120b"
 
 
 def test_no_model_is_a_permanent_llm_error() -> None:
@@ -336,14 +336,14 @@ def test_bad_usage_never_kills_a_good_response(monkeypatch: pytest.MonkeyPatch, 
 
 def test_model_falls_back_to_routed_id(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch(monkeypatch, _resp("ok", model=None))
-    assert _complete(_provider(), _req()).model == "groq/llama-3.3-70b-versatile"
+    assert _complete(_provider(), _req()).model == "groq/openai/gpt-oss-20b"
 
 
 def test_mapping_response_is_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch(
         monkeypatch,
         {
-            "model": "llama-3.3-70b-versatile",
+            "model": "openai/gpt-oss-20b",
             "choices": [
                 {
                     "finish_reason": "tool_calls",
@@ -697,3 +697,109 @@ def test_stream_sparse_and_non_int_tool_call_indices(monkeypatch: pytest.MonkeyP
         ("c", "three", {}),
         ("d", "four", {}),
     ]
+
+
+def test_tool_use_failed_sets_error_code_without_leaking_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bad_req = mod.litellm.exceptions.BadRequestError(
+        message='{"error": {"message": "attempted to call tool json", "code": "tool_use_failed"}}',
+        llm_provider="groq",
+        model="openai/gpt-oss-20b",
+    )
+
+    async def fail_complete(**_kwargs: Any) -> Any:
+        raise bad_req
+
+    monkeypatch.setattr(mod.litellm, "acompletion", fail_complete)
+    with pytest.raises(LLMError) as exc_info:
+        _complete(_provider(), _req())
+    assert exc_info.value.retryable is False
+    assert exc_info.value.code == "tool_use_failed"
+    assert "attempted to call tool" not in str(exc_info.value)
+
+    async def fail_stream(**_kwargs: Any) -> Any:
+        raise ValueError("invalid literal for int() with base 10: 'tool_use_failed'")
+
+    monkeypatch.setattr(mod.litellm, "acompletion", fail_stream)
+    with pytest.raises(LLMError) as stream_exc:
+        _stream()
+    assert stream_exc.value.retryable is False
+    assert stream_exc.value.code == "tool_use_failed"
+
+
+def test_json_validate_failed_sets_error_code_without_leaking_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bad_req = mod.litellm.exceptions.BadRequestError(
+        message='secret prompt leak {"error": {"code": "json_validate_failed"}}',
+        llm_provider="groq",
+        model="openai/gpt-oss-20b",
+    )
+
+    async def fail_complete(**_kwargs: Any) -> Any:
+        raise bad_req
+
+    monkeypatch.setattr(mod.litellm, "acompletion", fail_complete)
+    with pytest.raises(LLMError) as exc_info:
+        _complete(_provider(), _req(json_mode=True))
+    assert exc_info.value.retryable is False
+    assert exc_info.value.code == "json_validate_failed"
+    assert "secret prompt leak" not in str(exc_info.value)
+
+
+def test_error_code_respects_explicit_code_and_ignores_unanchored_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    explicit = mod.litellm.exceptions.BadRequestError(
+        message='{"error": {"code": "tool_use_failed"}}',
+        llm_provider="groq",
+        model="openai/gpt-oss-20b",
+    )
+    explicit.code = "context_length_exceeded"  # type: ignore[attr-defined]
+    _patch(monkeypatch, explicit)
+    with pytest.raises(LLMError) as exc_info:
+        _complete(_provider(), _req())
+    assert exc_info.value.code is None
+
+    unanchored = mod.litellm.exceptions.BadRequestError(
+        message="user echoed tool_use_failed in plain text",
+        llm_provider="groq",
+        model="openai/gpt-oss-20b",
+    )
+    _patch(monkeypatch, unanchored)
+    with pytest.raises(LLMError) as exc_info2:
+        _complete(_provider(), _req())
+    assert exc_info2.value.code is None
+
+
+@pytest.mark.parametrize(
+    "raw_args",
+    [
+        '{"amount": NaN}',
+        '{"amount": Infinity}',
+        '{"amount": 1e999}',
+        {"nested": [1.0, float("nan")]},
+    ],
+)
+def test_non_finite_tool_arguments_are_rejected(
+    monkeypatch: pytest.MonkeyPatch, raw_args: Any
+) -> None:
+    _patch(
+        monkeypatch,
+        _resp(None, finish="tool_calls", tool_calls=[_tc(args=raw_args)]),
+    )
+    with pytest.raises(LLMError) as exc_info:
+        _complete(_provider(), _req())
+    assert exc_info.value.retryable is True
+    assert "malformed tool arguments" in str(exc_info.value)
+
+
+def test_tool_schema_parameters_are_deep_copied_before_provider_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schema = {"type": "object", "properties": {"order": {"type": "string"}}}
+    seen = _patch(monkeypatch, _resp("ok"))
+    _complete(_provider(), _req(tools=(LLMToolSpec("lookup_order", "desc", schema),)))
+    seen["tools"][0]["function"]["parameters"]["properties"]["order"]["type"] = "integer"
+    assert schema["properties"]["order"]["type"] == "string"

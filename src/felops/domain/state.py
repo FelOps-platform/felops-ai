@@ -45,7 +45,9 @@ from felops.domain.agent import (
 from felops.domain.agent import (
     StrictAgentToolConfig as StrictAgentToolConfig,
 )
+from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.retrieval_types import RetrievedChunk
+from felops.domain.tools import ProposedToolCall
 from felops.domain.tools import ToolCall as ToolCall
 
 # Supporting value objects
@@ -173,8 +175,19 @@ class AgentState(BaseModel):
     citations: list[dict[str, Any]] = Field(default_factory=list)
 
     # Tool execution (Executor)
+    # tool_calls is the cross-turn history of executed calls on the thread.
     tool_calls: list[ToolCall] = Field(default_factory=list)
     pending_approvals: list[Approval] = Field(default_factory=list)
+
+    # Graph v2 per-turn tool pipeline channels (reset by guardrails_in each turn):
+    # reasoner -> proposed_tool_call -> tool_selector -> selected_tool_call
+    # -> policy_check -> policy_decision -> executor -> turn_tool_calls.
+    proposed_tool_call: ProposedToolCall | None = None
+    selected_tool_call: ToolCall | None = None
+    policy_decision: Decision | None = None
+    tool_selection_error: str | None = None
+    turn_tool_calls: list[ToolCall] = Field(default_factory=list)
+    needs_clarification: bool = False
 
     # Execution trace  operator.add appends TraceEvent items
     # TODO(P4): execution_trace grows unboundedly across conversation turns.
@@ -199,9 +212,12 @@ STATE_TYPES: tuple[type, ...] = (
     AgentToolConfig,
     AgentConfig,
     ToolCall,
+    ProposedToolCall,
+    Decision,
     Approval,
     TraceEvent,
     # StrEnums appearing in state channels
     ApprovalStatus,
     HandoffReason,
+    PolicyDecision,
 )

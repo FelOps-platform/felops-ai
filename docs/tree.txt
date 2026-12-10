@@ -1,91 +1,126 @@
 felops-ai/
-├── pyproject.toml            # P0·0.1 — deps, ruff, mypy, pytest, import-linter contracts
-├── Makefile                  # P0·0.2 — up, down, lint, test
-├── .env.example              # P0 — runtime secrets & URLs (__ nested keys)
-├── README.md                 # P0 — boot + demo steps
-├── .github/workflows/ci.yml  # P0·0.1 — lint, unit, contract · nightly e2e from P5
+├── pyproject.toml                  # P0·0.1 — deps, ruff, mypy, pytest, import-linter contracts
+├── Makefile                        # P0·0.2 — up, down, lint, test
+├── .env.example                    # P0 — runtime secrets & URLs (__ nested keys, incl. INGESTION__VISION__*)
+├── README.md                       # P0 — boot + demo steps
+├── .github/workflows/              # ci.yml (lint, unit, contract, compose) · agent-workflow.yml
+├── bin/                            # check-agent-workflow.sh, diff.sh
+├── .agents/                        # canonical agent harness: skills/, roles/, hooks/
 │
-├── docker/                   # container image, Compose stack, and Docker-only env
-│   ├── Dockerfile            # P0·0.2 — API service image
-│   ├── docker-compose.yml    # P0·0.2 — api, postgres, qdrant, tei, mock-backend
-│   └── .env.example          # Compose orchestration defaults (DB, TEI tags, profiles)
+├── docker/                         # container image, Compose stack, and Docker-only env
+│   ├── Dockerfile                  # P0·0.2 — API service image
+│   ├── docker-compose.yml          # P0·0.2, #152 — api, postgres, qdrant, tei, mock-backend, ingested_assets volume
+│   └── .env.example                # Compose orchestration defaults (DB, TEI tags, profiles)
 │
-├── config/                   # swap by config, not code (§5.2). Factory input.
-│   ├── default.yaml          # P0·0.7 — llm, vector, embedding, retrieval, memory keys
-│   └── subagents/            # SubAgentSpec manifests — P2 support, P9 billing, P10 sales
+├── config/                         # swap by config, not code (§5.2). Factory input.
+│   ├── default.yaml                # P0·0.7, #152, P2·2.4 — llm, vector, embedding, ingestion.*, tools.* keys
+│   └── subagents/                  # SubAgentSpec manifests (customer_support.json)
 │
-├── prompts/                  # file PromptStore source (§5.2, dev). Prompt edits without code.
-│   ├── platform/             # P0·0.7 default/router/responder · P1·1.6 wizard_block (§2.3 platform default)
-│   └── customer_support/     # P1·1.6 persona · P9/P10 new sub-agents
+├── prompts/                        # file PromptStore source (§5.2, #147). Git-versioned templates.
+│   ├── platform/                   # default.md, router.md, responder.md, wizard_block.md
+│   └── customer_support/           # P1·1.6 — persona.md
 │
-├── fixtures/                 # P0·0.10 — AR+EN docs, 20 Q&A, 6 action specs. Fixed seed data.
+├── fixtures/                       # P0·0.10, #152, #156 — catalog/catalog.json, kb/ (AR+EN .txt, .pdf & .docx), qa/qa_seed.jsonl
 │
-├── mocks/                    # our stubs for the backend team's side. Never blocked.
-│   └── mock_backend/         # P0·0.8, #148 — catalog, tools/call, webhook sink, files, config fixtures (§7.1)
+├── mocks/                          # our stubs for the backend team's side. Never blocked.
+│   └── mock_backend/               # P0·0.8, #148, #152, #156 — catalog, tools/call, webhook sink, .txt/.pdf/.docx files, config fixtures
 │
-├── scripts/                  # one-command demos and failure drills
-│   └── demo_p1.sh            # P1 — then seed/reset/kill P5
+├── scripts/                        # one-command demos and failure drills
+│   └── demo_p1.sh                  # P1 — end-to-end RAG demo
 │
-├── evals/                    # measured gate for every swap (§5). CI blocks regressions here.
+├── evals/                          # measured gate for every swap (§5). CI blocks regressions here.
 │
-├── console/                  # empty till P5·5.2 — the demo surface for the presentation
+├── console/                        # empty till P5·5.2 — the demo surface for the presentation
 │
-├── docs/                     # ADRs now · runbook + openapi snapshot P10
+├── docs/                           # architecture, contracts, ADRs, work records
+│   ├── adr/                        # ADR-0001..ADR-0007, README.md
+│   ├── new_version/                # ai_system_design_and_architecture.md, ai-service-contract.md, Execution Plan
+│   ├── templates/                  # ADR-template.md, feature-template.md, implementation-plan-template.md
+│   ├── work/                       # active multi-slice task records (README.md)
+│   │   ├── 2.4-graph-v2/           # brief.md, plan.md (Graph v2 tool-calling loop)
+│   │   ├── 2.6-events-retrieval-tool-envelope/  # plan.md (live tool.* streaming & full §7.2 envelopes)
+│   │   └── 2.7-document-parsers/   # brief.md, plan.md (Part 1 PDF #152, Part 2 DOCX #156)
+│   ├── project-context.md          # verified technical state on dev
+│   └── tree.txt                    # repository structure map (this file)
 │
-├── tests/                    # §5 enforcement lives here
+├── tests/                          # unit (adapters incl. test_docx_parser_security.py, api, app, domain, mocks, orchestrator, ports/test_ingestion_ports.py, services), integration, support/docx_builder.py, fakes
 │
 └── src/felops/
-    ├── domain/               # shared language, pure logic (§4.1 inv.7). No I/O. Anyone may import.
-    │   ├── workspace.py      # P0·0.3 — WorkspaceContext, NameSpace (§2.3)
-    │   ├── agent.py          # P0·0.3 — AgentRef, constant customer_support
-    │   ├── state.py          # P0·0.3 — AgentState (§6.1)
-    │   ├── events.py         # P0·0.3 — event envelope (§7.2)
-    │   └── policy.py         # P2·2.3 — PolicyDecision, Decision (§4 Policy)
-    │   # grows: jobs P3 · model_policy P9 (tools.py covers P1 + #148 ToolCallRequest)
+    ├── domain/                     # shared language, pure logic (§4.1 inv.7). No I/O. Anyone may import.
+    │   ├── _freeze.py              # immutable snapshot helpers
+    │   ├── agent.py                # P0·0.3 — AgentRef, AgentConfig, constant customer_support
+    │   ├── events.py               # P0·0.3 — event envelope (§7.2)
+    │   ├── ingestion.py            # P1·1.3, #152 — SourceType, PageRoute, ExtractedImageRef, ParsedDocument, IngestionError
+    │   ├── job.py                  # job status models
+    │   ├── knowledge_source.py     # source record domain model
+    │   ├── memory.py               # memory scope and item types
+    │   ├── policy.py               # P2·2.3 — PolicyDecision, Decision (§4 Policy)
+    │   ├── retrieval_types.py      # Query, VectorItem, Filter, Hit, RetrievedChunk
+    │   ├── state.py                # P0·0.3 — AgentState (§6.1)
+    │   ├── tools.py                # P1·1.11, #148, P2·2.4 — effective_tools, ToolSpec, ProposedToolCall, ToolOutcome
+    │   └── workspace.py            # P0·0.3 — WorkspaceContext, NameSpace, IngressId (§2.3)
+    │   # grows: model_policy P9
     │
-    ├── ports/                # Protocols only (§5.1). The swap points. Import-linter anchor.
-    │   ├── llm.py            # P0·0.4 — LLMProvider
-    │   ├── prompts.py        # P0·0.4 — PromptStore
-    │   ├── vector.py         # P0·0.5 — VectorStore
-    │   ├── embedding.py      # P0·0.5 — EmbeddingModel
-    │   ├── connector.py      # P0·0.6, #148 — Connector (Backend REST call, idem_key required for all calls)
-    │   ├── memory.py         # P0·0.6 — MemoryStore
-    │   └── policy.py         # P2·2.3 — PolicyEvaluator (§4 Policy, §5.1)
-    │   # grows: retrieval, parsing P1 · repos P2 · guardrails P4 · rerank P8 · subagents P9 ·
-    │   # service Protocols (tool_registry, executor, planner, verifier, conversation) as each service lands
+    ├── ports/                      # Protocols only (§5.1). The swap points. Import-linter anchor.
+    │   ├── connector.py            # P0·0.6, #148 — Connector (Backend REST call, idem_key required)
+    │   ├── embedding.py            # P0·0.5 — EmbeddingModel, EmbeddingError
+    │   ├── ingestion.py            # P1·1.3, #152 — TextFetcher, SourceFetcher, DocumentParser, VisionClient, ImageStore, Chunker
+    │   ├── llm.py                  # P0·0.4 — LLMProvider
+    │   ├── memory.py               # P0·0.6 — MemoryStore
+    │   ├── policy.py               # P2·2.3 — PolicyEvaluator (§4 Policy, §5.1)
+    │   ├── prompts.py              # P0·0.4 — PromptStore
+    │   ├── retrieval.py            # P1·1.4 — RetrievalStrategy
+    │   ├── tools.py                # P2·2.4 — ToolRegistryPort, ToolExecutor, ToolEventSink
+    │   └── vector.py               # P0·0.5 — VectorStore
+    │   # grows: guardrails P4 · rerank P8 · subagents P9 · service Protocols (planner, verifier, conversation)
     │
-    ├── adapters/             # vendor SDKs live here only. Swap = new subfolder + config line.
-    │   ├── connector/        # P1·1.10, #148 — BackendConnector (REST /internal/.../tools/call)
-    │   ├── llm/              # P0·0.7 — litellm, fake (tests) · vllm P8
-    │   └── prompts/          # P0·0.7 — file_store · postgres_store P4
-    │   # grows: vector, embedding, connector, retrieval P1 · parsing P2 · chunking P3 ·
-    │   # persistence P2 · memory P4 · normalize P4 · rerank P8 · guardrails P9
+    ├── adapters/                   # vendor SDKs live here only. Swap = new subfolder + config line.
+    │   ├── connector/              # P1·1.10, #148 — backend.py (BackendConnector REST /internal/.../tools/call)
+    │   ├── embedding/              # P1·1.2 — tei.py (async TEI BGE-M3 client)
+    │   ├── ingestion/              # P1·1.3, #152, #156 — fetcher.py (HttpSourceFetcher), _markdown.py, _pdf_config.py, pdf_parser.py, _pdf_layout.py, _docx_config.py, docx_parser.py, _docx_layout.py, vision.py, image_store.py, chunker.py
+    │   ├── llm/                    # P0·0.7 — litellm.py, _common.py · vllm P8
+    │   ├── prompts/                # P0·0.7, #147 — file_store.py (ADR-0006)
+    │   └── vector/                 # P1·1.1 — qdrant.py (QdrantVectorStore)
+    │   # grows: url P2·2.8 · heading_chunker P3·3.12 · arabic_norm P4 · memory P4 · rerank P8 · guardrails P9
     │
-    ├── services/             # the §4 modules. One file each. Import ports + domain only.
-    │   │                     # services reach each other only through port Protocols, wired in the container.
-    │   ├── model_gateway.py  # P0 — one provider, direct (plan §5 map) · v1 P5 · tiers P8
-    │   └── policy.py         # P2·2.3 / P3·3.3 — PolicyEngine v1 (allowlist + requires_approval, §4 Policy)
-    │   # grows: ingestion P1 · tool_registry, executor P2 · planner, verifier P3 ·
-    │   # memory, conversation, guardrails, prompt_registry P4 · subagents P9
+    ├── services/                   # the §4 modules. Import ports + domain only.
+    │   │                           # services reach each other only through port Protocols, wired in the container.
+    │   ├── event_bus.py            # P1·1.8 — in-process per-conversation EventBus
+    │   ├── executor.py             # P2·2.2 — Executor v0 (Connector + ToolRegistry + tool.* events)
+    │   ├── ingestion/              # P1·1.3, #152 — pipeline.py (IngestionPipeline), text.py (normalization & hashing)
+    │   ├── knowledge_sources.py    # P1·1.9 — InMemorySourceStore, KnowledgeSourceService
+    │   ├── message_service.py      # P1·1.7, P2·2.6 — async message job runner, custom TraceEvent envelope dispatch & Idempotency-Key ledger
+    │   ├── model_gateway.py        # P0 — one provider, direct (plan §5 map) · v1 P5 · tiers P8
+    │   ├── policy.py               # P2·2.3 / P3·3.3 — PolicyEngine v1 (allowlist + requires_approval, §4 Policy)
+    │   ├── retrieval/              # P1·1.4 — dense.py (DenseRetriever)
+    │   └── tool_registry.py        # P2·2.1 — ToolRegistry (catalog copy, predefined P, effective_for)
+    │   # grows: planner, verifier P3 · memory, conversation, guardrails P4 · subagents P9
     │
-    ├── orchestrator/         # LangGraph (§6). Imports ports + domain ONLY — enforced.
-    │   ├── graph.py          # P0·0.9 — walking skeleton: router → responder, in-memory checkpoint
-    │   └── nodes/            # one file per §6.2 node
-    │       ├── router.py     # P0·0.9 — rules · LLM P4
-    │       └── responder.py  # P0·0.9
-    │   # grows: retriever, reasoner P1 · tool_selector, policy_check, executor P2 ·
-    │   # planner, approval_gate, verifier P3 · guardrails_out, memory_writer P4 ·
-    │   # sub_agent_selector P10 (§6.6 seam)
+    ├── orchestrator/               # LangGraph (§6). Imports ports + domain ONLY — enforced.
+    │   ├── graph.py                # P0·0.9, P1·1.5, P2·2.4 — Graph v2: + tool_selector → policy_check → executor
+    │   ├── stream_events.py        # P2·2.6 — guarded LangGraph custom-stream adapter (emit_to_stream)
+    │   └── nodes/                  # one file per §6.2 node
+    │       ├── _message_utils.py   # message extraction helpers
+    │       ├── executor.py         # P2·2.4, P2·2.6 — authorised tool execution + live tool.* stream events
+    │       ├── guardrails.py       # P1·1.5, P2·2.4 — input guardrails stub + per-turn channel reset
+    │       ├── policy_check.py     # P2·2.4 — PolicyEvaluator gate (ALLOW / REQUIRE_APPROVAL / DENY)
+    │       ├── reasoner.py         # P1·1.5, P2·2.4 — grounded RAG + tool-calling synthesis
+    │       ├── responder.py        # P0·0.9, P1·1.5, P2·2.4 — final response & handoff/policy formatting
+    │       ├── retriever.py        # P1·1.5 — namespace-scoped retrieval node
+    │       ├── router.py           # P0·0.9, P1·1.5 — rule-based router · LLM P4
+    │       └── tool_selector.py    # P2·2.4 — catalog binding, JSON Schema check, params_hash, idem_key
+    │   # grows: planner, approval_gate P3 · guardrails_out, memory_writer P4 · sub_agent_selector P10 (§6.6 seam)
     │
-    ├── app/                  # composition root (Factory §5.3). ONLY place importing adapters.
-    │   ├── container.py      # P0 — build from config, cache per config_version, inject into nodes
-    │   └── settings.py       # Pydantic settings merging config/default.yaml and __ env overrides
-    │   # grows: run_manager P1 (§2.2) · event_bus P1 · use_cases P1 · webhooks P3 · startup P5
+    ├── app/                        # composition root (Factory §5.3). ONLY place importing adapters.
+    │   ├── container.py            # P0, #152, P2·2.4 — wire graph, ingestion, connectors, and tools
+    │   └── settings.py             # Pydantic settings merging config/default.yaml, .env, and __ env overrides
+    │   # grows: webhooks P3 · startup P5
     │
-    ├── api/                  # thin FastAPI transport (§7). No logic.
-    │   ├── main.py           # P0 — app factory, lifespan
-    │   ├── deps.py           # P0 — get_workspace_context (§2.3, X-Workspace-Id)
-    │   ├── routes/           # P0 — messages.py (sync reply), health.py · real 202+job P1·1.7 · SSE P1·1.8
-    │   └── schemas/          # P0 — §7.1 Pydantic models
+    ├── api/                        # thin FastAPI transport (§7). No logic.
+    │   ├── main.py                 # P0 — app factory, lifespan, /health
+    │   ├── deps.py                 # P0 — get_workspace_context, verify_backend_identity (§2.3)
+    │   ├── knowledge_sources.py    # P1·1.9, #151 — POST/GET /workspaces/{workspace_id}/knowledge-sources
+    │   ├── routes/                 # events.py (SSE P1·1.8), messages.py (202+job_id P1·1.7)
+    │   └── schemas/                # messages.py — §7.1 Pydantic request/response models
     │
-    └── observability/
+    └── observability/              # reserved for §3 tracing & structured logging
