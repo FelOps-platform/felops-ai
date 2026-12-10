@@ -40,6 +40,7 @@ from felops.app.settings import (
     IngestionImageStoreSettings,
     IngestionPdfSettings,
     IngestionSettings,
+    IngestionUrlSettings,
     IngestionVisionSettings,
     Settings,
 )
@@ -337,12 +338,21 @@ def test_init_container_wires_ingestion_with_configured_fetch_settings(
     assert fetcher.require_https is False
     assert fetcher.max_pdf_bytes == 20_971_520
     assert fetcher.max_docx_bytes == 20_971_520
+    assert fetcher.max_url_bytes == 5_242_880
+    assert fetcher.url_allowed_hosts is None
+    assert fetcher.url_allow_private_hosts == set()
+    assert fetcher.url_require_https is None
+    assert fetcher.url_max_redirects == 5
+    assert fetcher.url_user_agent == "FelOpsBot/1.0"
     pdf_parser = container.ingestion.parsers[SourceType.PDF]
     assert isinstance(pdf_parser, LightweightPdfParser)
     from felops.adapters.ingestion.docx_parser import LightweightDocxParser
+    from felops.adapters.ingestion.url_parser import TrafilaturaUrlParser
 
     docx_parser = container.ingestion.parsers[SourceType.DOCX]
     assert isinstance(docx_parser, LightweightDocxParser)
+    url_parser = container.ingestion.parsers[SourceType.URL]
+    assert isinstance(url_parser, TrafilaturaUrlParser)
     assert docx_parser._vision_client is None
     assert docx_parser._image_store is pdf_parser._image_store
     assert pdf_parser._vision_client is None
@@ -601,6 +611,7 @@ def test_init_container_forwards_vision_image_store_and_max_extracted_chars(
         ingestion=IngestionSettings(
             pdf=IngestionPdfSettings(max_extracted_chars=123_456),
             docx=IngestionDocxSettings(max_extracted_chars=123_456),
+            url=IngestionUrlSettings(max_extracted_chars=123_456),
         ),
     )
 
@@ -614,6 +625,7 @@ def test_init_container_forwards_vision_image_store_and_max_extracted_chars(
     assert container.ingestion.max_extracted_chars_by_type == {
         SourceType.PDF: 123_456,
         SourceType.DOCX: 123_456,
+        SourceType.URL: 123_456,
     }
     pdf_parser = container.ingestion.parsers[SourceType.PDF]
     assert isinstance(pdf_parser, LightweightPdfParser)
@@ -624,9 +636,14 @@ def test_init_container_forwards_vision_image_store_and_max_extracted_chars(
     assert docx_parser._vision_client is explicit_vision
     assert docx_parser._image_store is explicit_image_store
     assert docx_parser._config.max_extracted_chars == 123_456
+    from felops.adapters.ingestion.url_parser import TrafilaturaUrlParser
+
+    url_parser = container.ingestion.parsers[SourceType.URL]
+    assert isinstance(url_parser, TrafilaturaUrlParser)
+    assert url_parser._config.max_extracted_chars == 123_456
 
 
-def test_init_container_keeps_asymmetric_pdf_and_docx_limits(
+def test_init_container_keeps_asymmetric_pdf_docx_and_url_limits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
@@ -634,9 +651,19 @@ def test_init_container_keeps_asymmetric_pdf_and_docx_limits(
     settings = Settings(
         _env_file=None,
         ingestion=IngestionSettings(
-            fetch=IngestionFetchSettings(max_pdf_bytes=1_000_000, max_docx_bytes=5_000_000),
+            fetch=IngestionFetchSettings(
+                max_pdf_bytes=1_000_000,
+                max_docx_bytes=5_000_000,
+                max_url_bytes=2_000_000,
+                url_allowed_hosts=["docs.example"],
+                url_allow_private_hosts=["docs.example"],
+                url_require_https=False,
+                url_max_redirects=2,
+                url_user_agent="CustomAgent/1.0",
+            ),
             pdf=IngestionPdfSettings(max_extracted_chars=500_000),
             docx=IngestionDocxSettings(max_extracted_chars=1_500_000),
+            url=IngestionUrlSettings(max_extracted_chars=800_000),
         ),
     )
 
@@ -646,16 +673,26 @@ def test_init_container_keeps_asymmetric_pdf_and_docx_limits(
     assert container.ingestion.max_binary_bytes_by_type == {
         SourceType.PDF: 1_000_000,
         SourceType.DOCX: 5_000_000,
+        SourceType.URL: 2_000_000,
     }
     assert container.ingestion.max_extracted_chars == 1_500_000
     assert container.ingestion.max_extracted_chars_by_type == {
         SourceType.PDF: 500_000,
         SourceType.DOCX: 1_500_000,
+        SourceType.URL: 800_000,
     }
-    assert container.ingestion.source_fetcher.max_pdf_bytes == 1_000_000
-    assert container.ingestion.source_fetcher.max_docx_bytes == 5_000_000
+    fetcher = container.ingestion.source_fetcher
+    assert fetcher.max_pdf_bytes == 1_000_000
+    assert fetcher.max_docx_bytes == 5_000_000
+    assert fetcher.max_url_bytes == 2_000_000
+    assert fetcher.url_allowed_hosts == {"docs.example"}
+    assert fetcher.url_allow_private_hosts == {"docs.example"}
+    assert fetcher.url_require_https is False
+    assert fetcher.url_max_redirects == 2
+    assert fetcher.url_user_agent == "CustomAgent/1.0"
     assert container.ingestion.parsers[SourceType.PDF]._config.max_extracted_chars == 500_000
     assert container.ingestion.parsers[SourceType.DOCX]._config.max_extracted_chars == 1_500_000
+    assert container.ingestion.parsers[SourceType.URL]._config.max_extracted_chars == 800_000
 
 
 @pytest.mark.asyncio
@@ -815,6 +852,18 @@ async def test_ingestion_pipeline_enforces_per_type_limits_and_validates_positiv
             ),
             "allow_private_hosts",
         ),
+        (
+            lambda: Settings(
+                _env_file=None,
+                ingestion=IngestionSettings(
+                    fetch=IngestionFetchSettings(
+                        url_allowed_hosts=["docs.example"],
+                        url_allow_private_hosts=["evil.internal"],
+                    )
+                ),
+            ),
+            "url_allow_private_hosts",
+        ),
     ],
 )
 def test_init_container_validates_all_configs_before_instantiating_clients(
@@ -883,22 +932,37 @@ def test_importing_container_does_not_load_pdf_vendor_libraries() -> None:
         "import felops.adapters.ingestion\n"
         "settings = felops.app.settings.Settings(_env_file=None)\n"
         "cfg = settings.ingestion.docx.to_docx_parser_config()\n"
-        "from felops.adapters.ingestion import DocxParserConfig\n"
+        "url_cfg = settings.ingestion.url.to_url_parser_config()\n"
+        "from felops.adapters.ingestion import DocxParserConfig, UrlParserConfig\n"
         "assert cfg.__class__ is DocxParserConfig\n"
-        "vendors = ('pdfplumber', 'pypdfium2', 'pdfminer', 'docx', 'lxml')\n"
+        "assert url_cfg.__class__ is UrlParserConfig\n"
+        "vendors = (\n"
+        "    'pdfplumber',\n"
+        "    'pypdfium2',\n"
+        "    'pdfminer',\n"
+        "    'docx',\n"
+        "    'lxml',\n"
+        "    'trafilatura',\n"
+        "    'courlan',\n"
+        "    'htmldate',\n"
+        ")\n"
         "loaded = [m for m in vendors if m in sys.modules]\n"
         "assert not loaded, f'unexpected vendor imports: {loaded}'\n"
         "assert DocxParserConfig.__name__ == 'DocxParserConfig'\n"
+        "assert UrlParserConfig.__name__ == 'UrlParserConfig'\n"
         "from felops.adapters.ingestion import (\n"
         "    LightweightDocxParser,\n"
         "    LightweightPdfParser,\n"
         "    PdfParserConfig,\n"
+        "    TrafilaturaUrlParser,\n"
         ")\n"
         "assert LightweightDocxParser.__name__ == 'LightweightDocxParser'\n"
         "assert LightweightPdfParser.__name__ == 'LightweightPdfParser'\n"
         "assert PdfParserConfig.__name__ == 'PdfParserConfig'\n"
+        "assert TrafilaturaUrlParser.__name__ == 'TrafilaturaUrlParser'\n"
         "assert 'LightweightPdfParser' in dir(felops.adapters.ingestion)\n"
         "assert 'LightweightDocxParser' in dir(felops.adapters.ingestion)\n"
+        "assert 'TrafilaturaUrlParser' in dir(felops.adapters.ingestion)\n"
         "try:\n"
         "    getattr(felops.adapters.ingestion, 'NoSuchExport')\n"
         "except AttributeError:\n"

@@ -259,6 +259,18 @@ def test_get_file_serves_en_and_ar_docx_fixtures_with_docx_media_type(client: Te
         assert resp.content.startswith(b"PK\x03\x04")
 
 
+def test_get_file_serves_en_and_ar_html_fixtures_as_utf8_html(client: TestClient) -> None:
+    en_resp = client.get("/files/en/sample-page.html")
+    assert en_resp.status_code == 200
+    assert en_resp.headers["content-type"] == "text/html; charset=utf-8"
+    assert "Returns &amp; Refunds Policy" in en_resp.text
+
+    ar_resp = client.get("/files/ar/sample-page.ar.html")
+    assert ar_resp.status_code == 200
+    assert ar_resp.headers["content-type"] == "text/html; charset=utf-8"
+    assert "سياسة الشحن والتوصيل" in ar_resp.text
+
+
 def test_get_file_serves_docx_and_binary_files_without_utf8_decoding(tmp_path: Path) -> None:
     kb_dir = tmp_path / "kb"
     (kb_dir / "en").mkdir(parents=True)

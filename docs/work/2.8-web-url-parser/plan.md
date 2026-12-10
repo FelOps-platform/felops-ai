@@ -1,6 +1,6 @@
 # Implementation plan: Web URL parser (trafilatura) (Task 2.8)
 
-- **Status:** In Progress
+- **Status:** Done
 - **Created:** 2026-12-10 · **Task:** 2.8 · **Brief:** [brief.md](brief.md) · **Issue:** [#30](https://github.com/FelOps-platform/felops-ai/issues/30)
 
 ## 1. Goal & key decisions
@@ -114,10 +114,11 @@ flowchart TD
 
 ### Slice 3 — Container wiring, fixtures, mock backend, E2E tests & living docs (`ahmedhasan/task-2.8/implement-web-URL-trafilatura`)
 
-- [ ] **Pending** · **Depends on:** Slice 2 · **Satisfies:** `AC-1`, `AC-7`
+- [x] **Done** · **Depends on:** Slice 2 · **Satisfies:** `AC-1`, `AC-7`
 - **Scope:** Wire `TrafilaturaUrlParser`, URL fetch settings, and per-type byte/char limits in `app/container.py` (with upfront config validation and deferred import); add EN & AR HTML KB fixtures and serve `.html` as `text/html; charset=utf-8` in `mocks/mock_backend/app.py`; add `INGESTION__FETCH__URL_ALLOW_PRIVATE_HOSTS=["mock-backend"]` to `docker/docker-compose.yml`; add E2E API integration tests and container lazy-import tests; update `docs/project-context.md`, Design §3/§5/§8.5, and this plan's status.
 - **Areas:** `src/felops/app/container.py`, `mocks/mock_backend/app.py`, `fixtures/kb/en/sample-page.html`, `fixtures/kb/ar/sample-page.ar.html`, `docker/docker-compose.yml`, `tests/integration/test_url_ingestion.py`, `tests/unit/api/test_container.py`, `tests/unit/mocks/test_mock_backend.py`, `docs/project-context.md`, `docs/new_version/ai_system_design_and_architecture.md`.
 - **Verification:** End-to-end API integration tests (`POST /workspaces/{id}/knowledge-sources` with `type: "url"` → `GET` returns `ready` with `chunks >= 1` for EN & AR pages, workspace isolation, redirect + gzip E2E, SSRF/non-HTML/SPA/corrupt/oversized failure paths), subprocess lazy-import check confirming `trafilatura`/`courlan`/`htmldate` stay unloaded until ingestion is enabled, full CI suite (`uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live"`, Compose config check, `bash bin/check-agent-workflow.sh`), and fresh-eyes review.
+- **Session notes:** Wired `TrafilaturaUrlParser` and URL fetch/limit settings in `app/container.py`, added EN/AR `.html` KB fixtures + `mock_backend` support + Compose URL private-host override, added E2E/container/mock tests, updated `docs/project-context.md` and Design §3/§5/§8.5, and verified all 5 CI checks (`ruff`, `lint-imports` 5 kept, `pytest -m "not live"` 1826 passed / 33 skipped / 16 deselected, Compose config check, `check-agent-workflow.sh`).
 
 ## 5. Risks, deploy order & rollback
 
