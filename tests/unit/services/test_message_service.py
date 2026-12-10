@@ -926,7 +926,7 @@ async def test_reply_longer_than_subscriber_queue_still_reaches_reader() -> None
 
 
 @pytest.mark.asyncio
-async def test_submit_recomputes_effective_tools_and_keeps_run_copy(tmp_path) -> None:
+async def test_submit_recomputes_effective_tools_and_keeps_run_copy() -> None:
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[3]

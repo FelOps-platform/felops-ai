@@ -242,3 +242,28 @@ def test_config_validate_checks_auth_before_body_validation(client: TestClient) 
         json={},
     )
     assert resp.status_code == 401
+
+
+def test_config_validate_minimal_omits_unknown_tools_from_effective_tools(
+    client: TestClient,
+) -> None:
+    resp = client.post(
+        "/workspaces/ws-1/agents/agent-1/config:validate",
+        headers=_headers(),
+        json={
+            "agent_config": _valid_agent_config(
+                tools=[
+                    {"tool_id": "lookup_order", "requires_approval": False},
+                    {"tool_id": "not_in_catalog", "requires_approval": False},
+                ]
+            )
+        },
+    )
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "valid": True,
+        "errors": [],
+        "warnings": [],
+        "effective_tools": {"customer_support": ["lookup_order"]},
+    }

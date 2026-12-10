@@ -134,16 +134,8 @@ class StrictAgentInstructions(BaseModel):
 class StrictAgentToolConfig(BaseModel):
     """Request-facing tool entry requiring its approval setting."""
 
-    tool_id: str = Field(min_length=1)
+    tool_id: _NonEmptyStr
     requires_approval: bool
-
-    @field_validator("tool_id")
-    @classmethod
-    def _reject_blank_tool_id(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("tool_id must not be blank")
-        return stripped
 
 
 class StrictAgentConfig(BaseModel):

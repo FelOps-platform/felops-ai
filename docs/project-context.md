@@ -112,7 +112,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   config check on pushes and pull requests to `dev` and `main`. CI sets no `LLM__API_KEY`, so the
   `live` tests skip ([`test_litellm_live.py`](../tests/unit/adapters/test_litellm_live.py)).
 
-## Execution Plan progress (GitHub, 9 December 2026)
+## Execution Plan progress (GitHub, 10 December 2026)
 
 Task names follow the Execution Plan at `ffa6fa3`. States come from GitHub issues and pull requests:
 Done is a closed issue with a merged PR; In review is an open PR; Not started is an open issue with
@@ -152,7 +152,7 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 1.11 | `effective_tools(P, S)` | Done | [#21](https://github.com/FelOps-platform/felops-ai/issues/21) | [#126](https://github.com/FelOps-platform/felops-ai/pull/126) |
 | 1.12 | Catalog entries | Done | [#22](https://github.com/FelOps-platform/felops-ai/issues/22) | [#128](https://github.com/FelOps-platform/felops-ai/pull/128) |
 
-**P2, Tool slice:** six done, one in review, three not started.
+**P2, Tool slice:** seven done, one in review, two not started.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
@@ -160,7 +160,7 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 2.2 | Executor v0 | Done | [#24](https://github.com/FelOps-platform/felops-ai/issues/24) | [#134](https://github.com/FelOps-platform/felops-ai/pull/134) |
 | 2.3 | Policy Engine v0 | Done | [#25](https://github.com/FelOps-platform/felops-ai/issues/25) | [#132](https://github.com/FelOps-platform/felops-ai/pull/132) |
 | 2.4 | Graph v2 | Done ([brief](work/2.4-graph-v2/brief.md)) | [#26](https://github.com/FelOps-platform/felops-ai/issues/26) | [#155](https://github.com/FelOps-platform/felops-ai/pull/155) |
-| 2.5 | Per-request `agent_config`, minimal `config:validate` | In review | [#27](https://github.com/FelOps-platform/felops-ai/issues/27) | [#153](https://github.com/FelOps-platform/felops-ai/pull/153) |
+| 2.5 | Per-request `agent_config`, minimal `config:validate` | Done | [#27](https://github.com/FelOps-platform/felops-ai/issues/27) | [#153](https://github.com/FelOps-platform/felops-ai/pull/153) |
 | 2.6 | `retrieval.completed` and `tool.*` events | Done ([plan](work/2.6-events-retrieval-tool-envelope/plan.md)) | [#28](https://github.com/FelOps-platform/felops-ai/issues/28) | [#154](https://github.com/FelOps-platform/felops-ai/pull/154) |
 | 2.7 | PDF and DOCX parsers | Done ([brief](work/2.7-document-parsers/brief.md)) | [#29](https://github.com/FelOps-platform/felops-ai/issues/29) | [#152](https://github.com/FelOps-platform/felops-ai/pull/152), [#156](https://github.com/FelOps-platform/felops-ai/pull/156) |
 | 2.8 | Web URL parser | In review | [#30](https://github.com/FelOps-platform/felops-ai/issues/30) | [#157](https://github.com/FelOps-platform/felops-ai/pull/157) |
@@ -190,7 +190,7 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## In flight
 
-- **Open Phase 2/3 PRs:** [#153](https://github.com/FelOps-platform/felops-ai/pull/153) (task 2.5 per-request `agent_config` & minimal `config:validate`), [#157](https://github.com/FelOps-platform/felops-ai/pull/157) (task 2.8 web URL parser), and [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (task 3.6 idempotency ledger); see the tables above.
+- **Open Phase 2/3 PRs:** [#157](https://github.com/FelOps-platform/felops-ai/pull/157) (task 2.8 web URL parser) and [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (task 3.6 idempotency ledger); see the tables above.
 - **[#38](https://github.com/FelOps-platform/felops-ai/issues/38)** (task 3.7): a 27 November comment marks the Verifier v0 scope superseded
   because verification moved to the Backend ([ADR-0004](adr/ADR-0004-backend-owns-verification.md)).
 
