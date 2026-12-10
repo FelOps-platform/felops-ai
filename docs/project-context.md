@@ -20,9 +20,9 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `POST /workspaces/{workspace_id}/conversations/{conversation_id}/messages` returns 202 with a
   `job_id`. `Idempotency-Key` is required (400 without it); a repeated key returns the same `job_id`;
   a second job on a busy conversation gets 409. Requests carry per-request `agent_config`
-  (`StrictAgentConfig`), and `MessageService` recomputes `effective_tools` via `ToolRegistry` and
-  passes both into `AgentState`. Jobs and the key ledger are in memory
-  ([`message_service.py`](../src/felops/services/message_service.py)).
+  (`StrictAgentConfig`), and `MessageService` stores an isolated `agent_config` copy on `Job` and
+  `AgentState` while recomputing `effective_tools` via `ToolRegistryPort.recompute`. Jobs and the key
+  ledger are in memory ([`message_service.py`](../src/felops/services/message_service.py)).
 - **Config validation** ([`routes/agents.py`](../src/felops/api/routes/agents.py)):
   `POST /workspaces/{workspace_id}/agents/{agent_id}/config:validate` validates `StrictAgentConfig`
   and returns `{valid: true, errors: [], warnings: [], effective_tools}` (minimal task 2.5 stub;

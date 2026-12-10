@@ -596,6 +596,27 @@ def test_init_container_returns_none_tool_registry_when_subagents_dir_missing(
     assert container.tool_registry is None
 
 
+def test_get_tool_registry_dependency() -> None:
+    from fastapi import HTTPException
+
+    from felops.api.deps import get_tool_registry
+
+    with pytest.raises(RuntimeError, match="Container has not been initialized"):
+        get_tool_registry(Request({"type": "http", "app": FastAPI()}))
+
+    missing_app = FastAPI()
+    missing_app.state.container = SimpleNamespace(tool_registry=None)
+    with pytest.raises(HTTPException) as exc_info:
+        get_tool_registry(Request({"type": "http", "app": missing_app}))
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "tool_registry_not_configured"
+
+    sentinel = object()
+    ready_app = FastAPI()
+    ready_app.state.container = SimpleNamespace(tool_registry=sentinel)
+    assert get_tool_registry(Request({"type": "http", "app": ready_app})) is sentinel
+
+
 def test_resolve_vision_client_returns_none_when_unset_and_fails_fast_on_placeholder() -> None:
     unset = Settings(_env_file=None)
     assert _resolve_vision_client(unset, None) is None

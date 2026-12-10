@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -174,3 +177,68 @@ def test_strict_agent_config_preserves_requires_approval() -> None:
         ("lookup_order", False),
         ("refund_order", True),
     ]
+
+
+def test_config_validate_strips_tool_id_whitespace_and_detects_padded_duplicates(
+    client: TestClient,
+) -> None:
+    padded_duplicate = client.post(
+        "/workspaces/ws-1/agents/agent-1/config:validate",
+        headers=_headers(),
+        json={
+            "agent_config": _valid_agent_config(
+                tools=[
+                    {"tool_id": "lookup_order", "requires_approval": False},
+                    {"tool_id": " lookup_order ", "requires_approval": True},
+                ]
+            )
+        },
+    )
+    assert padded_duplicate.status_code == 422
+    assert "duplicate tool_id" in str(padded_duplicate.json())
+
+    padded_single = client.post(
+        "/workspaces/ws-1/agents/agent-1/config:validate",
+        headers=_headers(),
+        json={
+            "agent_config": _valid_agent_config(
+                tools=[{"tool_id": " lookup_order ", "requires_approval": False}]
+            )
+        },
+    )
+    assert padded_single.status_code == 200
+    assert padded_single.json()["effective_tools"] == {
+        "customer_support": ["lookup_order"]
+    }
+
+
+def test_config_validate_accepts_mock_backend_draft_fixture_and_numeric_ids(
+    client: TestClient,
+) -> None:
+    root = Path(__file__).resolve().parents[3]
+    draft = json.loads(
+        (root / "mocks" / "mock_backend" / "fixtures" / "draft_config.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    resp = client.post(
+        "/workspaces/3/agents/12/config:validate",
+        headers=_headers(),
+        json={"agent_config": draft},
+    )
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "valid": True,
+        "errors": [],
+        "warnings": [],
+        "effective_tools": {"customer_support": ["lookup_order"]},
+    }
+
+
+def test_config_validate_checks_auth_before_body_validation(client: TestClient) -> None:
+    resp = client.post(
+        "/workspaces/ws-1/agents/agent-1/config:validate",
+        json={},
+    )
+    assert resp.status_code == 401

@@ -13,7 +13,6 @@ Responsibilities:
   7. Return the Job (caller extracts job_id for the 202 response).
 
 Future extension points (documented, not built):
-  - Task 2.5: agent_config parsing + ToolRegistry.recompute() after step 5.
   - Task 3.4: resume_job() function for approval decisions.
   - Task 3.5: replace in-memory dicts with Postgres-backed JobRepository.
   - Task 3.10: webhook call at step 6c.
@@ -40,8 +39,8 @@ from felops.domain.events import EventType
 from felops.domain.job import Job, JobSender, JobStatus, JobType
 from felops.domain.state import AgentConfig, TraceEvent
 from felops.domain.workspace import WorkspaceContext, make_thread_id, workspace_ctx_var
+from felops.ports.tools import ToolRegistryPort
 from felops.services.event_bus import EventBus
-from felops.services.tool_registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +115,7 @@ class MessageService:
         self,
         graph: CompiledStateGraph,
         event_bus: EventBus | None = None,
-        tool_registry: ToolRegistry | None = None,
+        tool_registry: ToolRegistryPort | None = None,
     ) -> None:
         self._graph = graph
         self._event_bus = event_bus if event_bus is not None else EventBus()
@@ -153,6 +152,9 @@ class MessageService:
             raise ConversationBusy(active)
 
         # 3. Build everything that can fail BEFORE touching any shared state.
+        #    Deep-copy agent_config onto both Job and turn_input so caller mutations
+        #    never alter the run's isolated snapshot (§2.2, §4.3).
+        run_config = command.agent_config.model_copy(deep=True)
         job = Job(
             job_type=JobType.INTERACTIVE,
             workspace_id=command.workspace.workspace_id,
@@ -161,6 +163,7 @@ class MessageService:
             idempotency_key=command.idempotency_key,
             locale=command.locale,
             sender=command.sender,
+            agent_config=run_config,
         )
         # Only this turn's fields: a full AgentState would overwrite checkpointed
         # channels (plan, tool_calls, pending_approvals, ...) on turn 2+.
@@ -168,7 +171,9 @@ class MessageService:
             {
                 sub_agent_id: sorted(tool_ids)
                 for sub_agent_id, tool_ids in self._tool_registry.recompute(
-                    command.agent_config
+                    run_config,
+                    agent_id=command.agent_id,
+                    audience=DEFAULT_AUDIENCE,
                 ).items()
             }
             if self._tool_registry is not None
@@ -181,7 +186,7 @@ class MessageService:
             "audience": DEFAULT_AUDIENCE,
             "channel": command.channel,
             "conversation_id": command.conversation_id,
-            "agent_config": command.agent_config,
+            "agent_config": run_config.model_copy(deep=True),
             "effective_tools": effective_tools,
             "messages": [HumanMessage(content=command.content)],
         }

@@ -954,14 +954,17 @@ async def test_submit_recomputes_effective_tools_and_keeps_run_copy(tmp_path) ->
         ],
     )
 
-    await _submit(
+    job_a = await _submit(
         service,
         graph,
         conversation_id="conv-a",
         idempotency_key="key-a",
         agent_config=config_a,
     )
-    await _submit(
+    # Mutating the caller's AgentConfig after submit must not alter the run's copy.
+    config_a.tools.append(AgentToolConfig(tool_id="create_case", requires_approval=False))
+
+    job_b = await _submit(
         service,
         graph,
         conversation_id="conv-b",
@@ -973,12 +976,21 @@ async def test_submit_recomputes_effective_tools_and_keeps_run_copy(tmp_path) ->
     state_a = graph.get_state({"configurable": {"thread_id": make_thread_id("ws-1", "conv-a")}})
     state_b = graph.get_state({"configurable": {"thread_id": make_thread_id("ws-1", "conv-b")}})
 
-    assert state_a.values["agent_config"] == config_a
+    assert job_a.agent_config is not None
+    assert [t.tool_id for t in job_a.agent_config.tools] == ["lookup_order"]
+    assert job_b.agent_config == config_b
+    assert [t.tool_id for t in state_a.values["agent_config"].tools] == ["lookup_order"]
     assert state_a.values["effective_tools"] == {"customer_support": ["lookup_order"]}
     assert state_b.values["agent_config"] == config_b
     assert state_b.values["effective_tools"] == {
         "customer_support": ["lookup_order", "refund_order"]
     }
+
+    config_only_lookup = AgentConfig(
+        name="Agent A",
+        instructions=AgentInstructions(role="Help customers."),
+        tools=[AgentToolConfig(tool_id="lookup_order", requires_approval=False)],
+    )
 
     # Editing agent_config applies from the next message on the same conversation.
     await _submit(
@@ -1002,13 +1014,102 @@ async def test_submit_recomputes_effective_tools_and_keeps_run_copy(tmp_path) ->
         graph,
         conversation_id="conv-a",
         idempotency_key="key-a-3",
-        agent_config=config_a,
+        agent_config=config_only_lookup,
     )
     await _drain_tasks(service)
 
     removed_a = graph.get_state({"configurable": {"thread_id": make_thread_id("ws-1", "conv-a")}})
-    assert removed_a.values["agent_config"] == config_a
+    assert removed_a.values["agent_config"] == config_only_lookup
     assert removed_a.values["effective_tools"] == {"customer_support": ["lookup_order"]}
+
+
+@pytest.mark.asyncio
+async def test_same_message_with_two_configs_executes_then_blocks_tool_on_graph_v2() -> None:
+    from pathlib import Path
+
+    from felops.domain.tools import ToolCallRequest, ToolResult
+    from felops.services.executor import Executor
+    from felops.services.policy import PolicyEngine
+    from tests.fakes.scripted_llm import ScriptedLLM, answer_step, tool_step
+
+    class _RecordingConnector:
+        def __init__(self) -> None:
+            self.calls: list[ToolCallRequest] = []
+
+        async def call(self, request: ToolCallRequest, ctx: WorkspaceContext) -> ToolResult:
+            self.calls.append(request)
+            return ToolResult(
+                status="succeeded",
+                data={"order_number": "#1042", "status": "shipped", "tracking_number": "TRK8812"},
+                error=None,
+            )
+
+    root = Path(__file__).resolve().parents[3]
+    registry = ToolRegistry.from_files(
+        root / "fixtures" / "catalog" / "catalog.json",
+        root / "config" / "subagents",
+    )
+    connector = _RecordingConnector()
+    llm = ScriptedLLM(
+        [
+            tool_step("lookup_order", {"order_number": "#1042"}),
+            answer_step("Order #1042 shipped via TRK8812."),
+            answer_step("Order lookup is disabled for this agent."),
+        ]
+    )
+    graph = build_graph(
+        llm=llm,
+        retriever=FakeRetriever(),
+        tool_registry=registry,
+        policy_evaluator=PolicyEngine(registry),
+        tool_executor=Executor(registry, connector),
+    )
+    service = MessageService(graph, tool_registry=registry)
+
+    enabled_cfg = AgentConfig(
+        name="Support",
+        instructions=AgentInstructions(role="Help customers."),
+        tools=[AgentToolConfig(tool_id="lookup_order", requires_approval=False)],
+    )
+    disabled_cfg = AgentConfig(
+        name="Support",
+        instructions=AgentInstructions(role="Help customers."),
+        tools=[],
+    )
+
+    await _submit(
+        service,
+        graph,
+        conversation_id="conv-enabled",
+        idempotency_key="idem-enabled",
+        content="Look up order #1042",
+        agent_config=enabled_cfg,
+    )
+    await _drain_tasks(service)
+
+    await _submit(
+        service,
+        graph,
+        conversation_id="conv-disabled",
+        idempotency_key="idem-disabled",
+        content="Look up order #1042",
+        agent_config=disabled_cfg,
+    )
+    await _drain_tasks(service)
+
+    assert len(connector.calls) == 1
+    assert connector.calls[0].tool_id == "lookup_order"
+    assert [t.name for t in (llm.requests[0].tools or ())] == ["lookup_order"]
+    assert not llm.requests[-1].tools
+
+    enabled_state = graph.get_state(
+        {"configurable": {"thread_id": make_thread_id("ws-1", "conv-enabled")}}
+    )
+    disabled_state = graph.get_state(
+        {"configurable": {"thread_id": make_thread_id("ws-1", "conv-disabled")}}
+    )
+    assert enabled_state.values["effective_tools"] == {"customer_support": ["lookup_order"]}
+    assert disabled_state.values["effective_tools"] == {"customer_support": []}
 
 
 @pytest.mark.asyncio

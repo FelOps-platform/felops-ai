@@ -387,6 +387,24 @@ def test_recompute_excludes_unknown_and_deprecated_tools() -> None:
             tool["deprecated"] = True
     registry = ToolRegistry(CatalogSnapshot.model_validate(payload), _manifest())
 
-    result = registry.recompute(_config("lookup_order", "refund_order", "unknown_tool"))
+    result = registry.recompute(
+        _config("lookup_order", "refund_order", "unknown_tool"),
+        agent_id="12",
+    )
 
     assert result == {"customer_support": frozenset({"lookup_order"})}
+
+
+def test_recompute_handles_blank_or_padded_subagent_ids_safely() -> None:
+    registry = _registry()
+    config = AgentConfig(
+        tools=[AgentToolConfig(tool_id="lookup_order")],
+        sub_agents=[" customer_support ", "   "],
+    )
+
+    result = registry.recompute(config, agent_id="agent-9")
+
+    assert result == {
+        "customer_support": frozenset({"lookup_order"}),
+        "   ": frozenset(),
+    }

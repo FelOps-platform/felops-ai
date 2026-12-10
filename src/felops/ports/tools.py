@@ -9,9 +9,9 @@ strict ``ports | domain`` import contract.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
-from felops.domain.agent import AgentConfig, AgentRef
+from felops.domain.agent import DEFAULT_AUDIENCE, AgentConfig, AgentRef
 from felops.domain.events import EventType
 from felops.domain.tools import (
     CatalogSnapshot,
@@ -38,6 +38,16 @@ class ToolRegistryPort(Protocol):
 
     def effective_for(self, agent_ref: AgentRef, agent_config: AgentConfig) -> frozenset[str]:
         """Return ``E_s = P_s ∩ S`` minus unusable tools."""
+        ...
+
+    def recompute(
+        self,
+        agent_config: AgentConfig,
+        *,
+        agent_id: str = "config",
+        audience: Literal["external", "internal"] = DEFAULT_AUDIENCE,
+    ) -> dict[str, frozenset[str]]:
+        """Derive ``E_s = P_s ∩ S`` for each sub-agent in *agent_config* (§4.1)."""
         ...
 
     def validate_args(self, call: ToolCall) -> list[str]:

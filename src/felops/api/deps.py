@@ -11,11 +11,11 @@ from felops.app.settings import Settings
 from felops.domain.workspace import WorkspaceContext, coerce_domain_id, workspace_ctx_var
 from felops.ports.connector import Connector
 from felops.ports.embedding import EmbeddingModel
+from felops.ports.tools import ToolRegistryPort
 from felops.ports.vector import VectorStore
 from felops.services.event_bus import EventBus
 from felops.services.knowledge_sources import KnowledgeSourceService
 from felops.services.message_service import MessageService
-from felops.services.tool_registry import ToolRegistry
 
 security = HTTPBearer(auto_error=False)
 AgentIdPath = Annotated[str, Path(description="Agent identifier", min_length=1, max_length=255)]
@@ -152,7 +152,7 @@ def get_event_bus(request: Request) -> EventBus:
     return event_bus
 
 
-def get_tool_registry(request: Request) -> ToolRegistry:
+def get_tool_registry(request: Request) -> ToolRegistryPort:
     container = getattr(request.app.state, "container", None)
     if container is None:
         raise RuntimeError("Container has not been initialized on app.state.")

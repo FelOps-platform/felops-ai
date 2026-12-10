@@ -17,7 +17,7 @@ from felops.api.deps import (
 )
 from felops.api.schemas.agents import ConfigValidateRequest, ConfigValidateResponse
 from felops.domain.workspace import WorkspaceContext
-from felops.services.tool_registry import ToolRegistry
+from felops.ports.tools import ToolRegistryPort
 
 router = APIRouter()
 
@@ -36,7 +36,7 @@ async def validate_agent_config(
     body: ConfigValidateRequest,
     workspace: Annotated[WorkspaceContext, Depends(get_workspace_context)],
     agent_id: AgentIdPath,
-    tool_registry: Annotated[ToolRegistry, Depends(get_tool_registry)],
+    tool_registry: Annotated[ToolRegistryPort, Depends(get_tool_registry)],
 ) -> ConfigValidateResponse:
     """Handle POST /workspaces/{workspace_id}/agents/{agent_id}/config:validate.
 
@@ -46,11 +46,11 @@ async def validate_agent_config(
     ``effective_tools`` without failing validation; full diagnostics
     (``unknown_tool``, ``tool_removed``, ``tool_unreachable``) are task 4.10.
     """
-    clean_path_id(agent_id, "agent_id")
+    cleaned_agent_id = clean_path_id(agent_id, "agent_id")
     del workspace  # Auth and workspace validation enforced by get_workspace_context.
 
     agent_config = body.agent_config.to_agent_config()
-    recomputed = tool_registry.recompute(agent_config)
+    recomputed = tool_registry.recompute(agent_config, agent_id=cleaned_agent_id)
     effective_tools = {
         sub_agent_id: sorted(tool_ids) for sub_agent_id, tool_ids in recomputed.items()
     }

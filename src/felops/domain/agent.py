@@ -102,7 +102,7 @@ class AgentInstructions(BaseModel):
 class AgentToolConfig(BaseModel):
     """Tool selection S with per-tool user approval toggle."""
 
-    tool_id: str = Field(min_length=1)
+    tool_id: _NonEmptyStr
     requires_approval: bool = False
 
 
@@ -140,9 +140,10 @@ class StrictAgentToolConfig(BaseModel):
     @field_validator("tool_id")
     @classmethod
     def _reject_blank_tool_id(cls, value: str) -> str:
-        if not value.strip():
+        stripped = value.strip()
+        if not stripped:
             raise ValueError("tool_id must not be blank")
-        return value
+        return stripped
 
 
 class StrictAgentConfig(BaseModel):

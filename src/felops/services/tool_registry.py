@@ -181,18 +181,23 @@ class ToolRegistry:
         self,
         agent_config: AgentConfig,
         *,
+        agent_id: str = "config",
         audience: Literal["external", "internal"] = DEFAULT_AUDIENCE,
     ) -> dict[str, frozenset[str]]:
         """Derive ``E_s = P_s ∩ S`` for each sub-agent in *agent_config* (§4.1)."""
         sub_agents = agent_config.sub_agents or [DEFAULT_SUB_AGENT_ID]
         result: dict[str, frozenset[str]] = {}
         for sub_agent_id in sub_agents:
+            normalized = sub_agent_id.strip()
+            if not normalized:
+                result[sub_agent_id] = frozenset()
+                continue
             ref = AgentRef(
-                agent_id="config",
-                sub_agent_id=sub_agent_id,
+                agent_id=agent_id,
+                sub_agent_id=normalized,
                 audience=audience,
             )
-            result[sub_agent_id] = self.effective_for(ref, agent_config)
+            result[ref.sub_agent_id] = self.effective_for(ref, agent_config)
         return result
 
     def _is_usable(self, tool_id: str) -> bool:
