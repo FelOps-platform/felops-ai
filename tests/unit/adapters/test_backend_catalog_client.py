@@ -332,6 +332,7 @@ async def test_http_transport_error_retries_and_raises_retryable_when_exhausted(
         "not-valid-json",
         [],
         {"unexpected": "shape"},
+        {"tools": []},
         {
             # Summary payload as returned by GET /catalog?full=false (missing required fields).
             "tools": [
@@ -394,8 +395,12 @@ async def test_close_and_aclose_manage_owned_vs_injected_client() -> None:
 
 
 @pytest.mark.asyncio
-async def test_owned_client_timeout_caps_within_startup_budget() -> None:
-    capped_adapter = BackendCatalogClient(_config(timeout=10.0))
+async def test_owned_client_timeout_caps_within_startup_budget(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("INFO", logger="felops.adapters.connector.catalog"):
+        capped_adapter = BackendCatalogClient(_config(timeout=10.0))
+    assert "capping attempt timeout from 10.0s to 3.0s" in caplog.text
     capped_client = capped_adapter._client_or_create()
     try:
         assert capped_client.timeout.connect is not None

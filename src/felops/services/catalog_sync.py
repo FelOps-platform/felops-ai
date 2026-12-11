@@ -85,7 +85,7 @@ async def sync_catalog_on_startup(
     source: CatalogSource | None,
     registry: ToolRegistryPort | None,
     *,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = 12.0,
 ) -> bool:
     """Pull the full catalog on startup, failing soft and keeping the seed catalog on error."""
     if source is None or registry is None:
@@ -104,26 +104,26 @@ async def sync_catalog_on_startup(
                 exc.retryable,
             )
         else:
-            logger.warning(
+            logger.error(
                 "Startup catalog sync failed (status=%s, retryable=%s); keeping seed catalog.",
                 exc.status_code,
                 exc.retryable,
             )
         return False
     except TimeoutError:
-        logger.warning(
+        logger.error(
             "Startup catalog sync timed out after %.1fs; keeping seed catalog.",
             timeout_seconds,
         )
         return False
     except (ValidationError, ValueError) as exc:
-        logger.warning(
+        logger.error(
             "Startup catalog sync received invalid catalog (%s); keeping seed catalog.",
             type(exc).__name__,
         )
         return False
     except Exception as exc:
-        logger.warning(
+        logger.error(
             "Startup catalog sync failed unexpectedly (%s); keeping seed catalog.",
             type(exc).__name__,
         )

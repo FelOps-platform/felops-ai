@@ -1180,6 +1180,7 @@ def test_lifespan_syncs_catalog_on_startup_and_closes_catalog_source_on_shutdown
     monkeypatch.setattr(BackendCatalogClient, "close", _fake_close)
 
     with TestClient(app):
+        assert app.state.catalog_source_kind == "backend"
         reg = app.state.container.tool_registry
         assert reg is not None
         refund_spec = reg.get("refund_order")
@@ -1205,6 +1206,7 @@ def test_lifespan_fails_soft_to_seed_catalog_when_startup_fetch_fails(
     monkeypatch.setattr(BackendCatalogClient, "fetch_catalog", _failing_fetch)
 
     with TestClient(app):
+        assert app.state.catalog_source_kind == "seed"
         reg = app.state.container.tool_registry
         assert reg is not None
         lookup_spec = reg.get("lookup_order")

@@ -42,7 +42,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     stack.push_async_callback(close_fn)
             stack.push_async_callback(container.event_bus.close)
             stack.push_async_callback(container.message_service.shutdown)
-            await sync_catalog_on_startup(container.catalog_source, container.tool_registry)
+            synced = await sync_catalog_on_startup(
+                container.catalog_source, container.tool_registry
+            )
+            app.state.catalog_source_kind = "backend" if synced else "seed"
             yield
     finally:
         app.state.container = None
@@ -51,6 +54,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.vector_store = None
         app.state.connector = None
         app.state.knowledge_sources = None
+        app.state.catalog_source_kind = None
 
 
 app = FastAPI(title="Felops AI", lifespan=lifespan)

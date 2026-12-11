@@ -109,6 +109,16 @@ def test_apply_catalog_update_keeps_existing_catalog_on_invalid_payload() -> Non
     assert registry.catalog is original_catalog
 
 
+def test_apply_catalog_update_rejects_empty_tools_and_keeps_existing_catalog() -> None:
+    registry = _seed_registry()
+    original_catalog = registry.catalog
+
+    with pytest.raises(ValueError):
+        apply_catalog_update(registry, {"tools": []})
+
+    assert registry.catalog is original_catalog
+
+
 @pytest.mark.asyncio
 async def test_sync_catalog_on_startup_skips_when_unconfigured() -> None:
     registry = _seed_registry()
@@ -151,7 +161,7 @@ async def test_sync_catalog_on_startup_applies_pulled_snapshot() -> None:
                 retryable=True,
                 status_code=503,
             ),
-            logging.WARNING,
+            logging.ERROR,
             "Startup catalog sync failed",
             "status=503",
             "retryable=True",
@@ -191,12 +201,12 @@ async def test_sync_catalog_on_startup_fails_soft_on_timeout(
     original_catalog = registry.catalog
     slow_source = _StubCatalogSource(snapshot=original_catalog, delay_seconds=1.0)
 
-    with caplog.at_level(logging.WARNING, logger="felops.services.catalog_sync"):
+    with caplog.at_level(logging.ERROR, logger="felops.services.catalog_sync"):
         ok = await sync_catalog_on_startup(slow_source, registry, timeout_seconds=0.01)
 
     assert ok is False
     assert registry.catalog is original_catalog
-    assert any(record.levelno == logging.WARNING for record in caplog.records)
+    assert any(record.levelno == logging.ERROR for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -210,12 +220,12 @@ async def test_sync_catalog_on_startup_fails_soft_on_invalid_schema(
     invalid_payload["tools"][0]["parameters"] = {"type": "not-a-json-schema-type"}
     invalid_snapshot = CatalogSnapshot.model_validate(invalid_payload)
 
-    with caplog.at_level(logging.WARNING, logger="felops.services.catalog_sync"):
+    with caplog.at_level(logging.ERROR, logger="felops.services.catalog_sync"):
         ok = await sync_catalog_on_startup(_StubCatalogSource(snapshot=invalid_snapshot), registry)
 
     assert ok is False
     assert registry.catalog is original_catalog
-    assert any(record.levelno == logging.WARNING for record in caplog.records)
+    assert any(record.levelno == logging.ERROR for record in caplog.records)
 
 
 @pytest.mark.asyncio

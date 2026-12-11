@@ -305,6 +305,20 @@ def test_put_catalog_rejects_invalid_payloads_without_echoing_or_corrupting_prio
     assert check.json()["effective_tools"] == {"customer_support": ["lookup_order", "refund_order"]}
 
 
+def test_put_catalog_rejects_empty_tools_with_redacted_422_and_keeps_prior_catalog(
+    client: TestClient,
+) -> None:
+    registry = client.app.state.container.tool_registry
+    original_catalog = registry.catalog
+
+    resp = client.put("/catalog", headers=_headers(), json={"tools": []})
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == [
+        {"loc": ["tools"], "code": "too_short", "msg": "Invalid catalog entry."}
+    ]
+    assert registry.catalog is original_catalog
+
+
 def test_mock_backend_push_catalog_integrates_with_put_catalog(
     client: TestClient,
 ) -> None:

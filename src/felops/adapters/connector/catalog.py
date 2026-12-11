@@ -53,6 +53,12 @@ class BackendCatalogClient:
         self._max_attempts = max_attempts
         self._retry_interval = float(retry_interval)
         self._attempt_timeout = min(self._config.timeout, _MAX_OWNED_CLIENT_TIMEOUT_SECONDS)
+        if self._config.timeout > _MAX_OWNED_CLIENT_TIMEOUT_SECONDS:
+            logger.info(
+                "Backend catalog client capping attempt timeout from %.1fs to %.1fs.",
+                self._config.timeout,
+                self._attempt_timeout,
+            )
 
     async def fetch_catalog(self) -> CatalogSnapshot:
         """Fetch and validate the full system catalog from ``GET /catalog?full=true``."""
