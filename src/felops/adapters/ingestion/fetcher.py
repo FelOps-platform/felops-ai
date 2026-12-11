@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import ipaddress
 import math
 import socket
+import threading
 import zlib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
@@ -53,6 +56,22 @@ _PDF_CONTENT_TYPES = {"application/pdf"}
 _OCTET_CONTENT_TYPES = {"application/octet-stream", "binary/octet-stream"}
 _PDF_MAGIC = b"%PDF-"
 _PDF_MAGIC_WINDOW = 1024
+_DNS_EXECUTOR_WORKERS = 16
+_DNS_EXECUTOR_LOCK = threading.Lock()
+_DNS_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _get_dns_executor() -> ThreadPoolExecutor:
+    """Lazily create a bounded executor so stalled DNS lookups cannot starve other tasks."""
+    global _DNS_EXECUTOR
+    if _DNS_EXECUTOR is None:
+        with _DNS_EXECUTOR_LOCK:
+            if _DNS_EXECUTOR is None:
+                _DNS_EXECUTOR = ThreadPoolExecutor(
+                    max_workers=_DNS_EXECUTOR_WORKERS,
+                    thread_name_prefix="felops-dns",
+                )
+    return _DNS_EXECUTOR
 _DOCX_SUFFIXES = {".docx"}
 _DOCX_CONTENT_TYPES = {
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -215,17 +234,18 @@ class HttpSourceFetcher:
             return [str(literal_ip)]
 
         async def resolve() -> Any:
+            loop = asyncio.get_running_loop()
             if self.resolver is socket.getaddrinfo:
-                return await asyncio.to_thread(
+                call = functools.partial(
                     socket.getaddrinfo, host, port, type=socket.SOCK_STREAM
                 )
+                return await loop.run_in_executor(_get_dns_executor(), call)
             if inspect.iscoroutinefunction(self.resolver) or (
                 callable(self.resolver) and inspect.iscoroutinefunction(self.resolver.__call__)
             ):
                 return await self.resolver(host, port, type=socket.SOCK_STREAM)
-            result = await asyncio.to_thread(
-                self.resolver, host, port, type=socket.SOCK_STREAM
-            )
+            call = functools.partial(self.resolver, host, port, type=socket.SOCK_STREAM)
+            result = await loop.run_in_executor(_get_dns_executor(), call)
             if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
                 return await result
             return result
@@ -436,7 +456,7 @@ class HttpSourceFetcher:
             )
             try:
                 return await client.send(request, stream=True)
-            except (httpx.ConnectError, OSError):
+            except (httpx.ConnectError, httpx.ConnectTimeout, OSError):
                 if idx == len(unique_addresses) - 1:
                     raise
         raise AssertionError("unreachable")
@@ -454,6 +474,56 @@ class HttpSourceFetcher:
             )
         return out
 
+    def _decompress_gzip_chunk(
+        self,
+        decomp: Any,
+        chunk: bytes,
+        body: bytearray,
+        max_limit: int,
+    ) -> Any:
+        data = chunk
+        while data:
+            if decomp.eof:
+                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            remaining = max_limit - len(body)
+            out = self._decompress_chunk(decomp, data, remaining)
+            body.extend(out)
+            if not decomp.eof:
+                break
+            data = decomp.unused_data
+        return decomp
+
+    def _flush_compressed_tail(
+        self,
+        decomp: Any,
+        body: bytearray,
+        max_limit: int,
+    ) -> None:
+        remaining = max_limit - len(body)
+        tail = decomp.flush(min(remaining + 1, zlib.DEF_BUF_SIZE))
+        if len(tail) > remaining:
+            raise IngestionError(
+                IngestionErrorCode.VALIDATION_ERROR, "Response exceeds maximum size"
+            )
+        body.extend(tail)
+        if not decomp.eof or decomp.unused_data:
+            raise self._fail("Response decoding failed", retryable=False)
+
+    def _decompress_deflate_prefix(
+        self,
+        initial: bytes,
+        body: bytearray,
+        max_limit: int,
+    ) -> Any:
+        decomp = zlib.decompressobj(zlib.MAX_WBITS)
+        try:
+            out = self._decompress_chunk(decomp, initial, max_limit - len(body))
+        except zlib.error:
+            decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+            out = self._decompress_chunk(decomp, initial, max_limit - len(body))
+        body.extend(out)
+        return decomp
+
     async def _read_bounded_compressed_body(
         self,
         *,
@@ -465,7 +535,8 @@ class HttpSourceFetcher:
         wire_bytes = 0
         is_gzip = content_encoding in {"gzip", "x-gzip"}
         decomp = zlib.decompressobj(16 + zlib.MAX_WBITS if is_gzip else zlib.MAX_WBITS)
-        allow_raw_deflate_fallback = not is_gzip
+        deflate_prefix = bytearray()
+        deflate_started = False
 
         try:
             async for chunk in response.aiter_raw():
@@ -476,28 +547,32 @@ class HttpSourceFetcher:
                 wire_bytes += len(chunk)
                 if not chunk:
                     continue
-                remaining = max_limit - len(body)
-                if allow_raw_deflate_fallback:
-                    try:
-                        out = self._decompress_chunk(decomp, chunk, remaining)
-                    except zlib.error:
-                        decomp = zlib.decompressobj(-zlib.MAX_WBITS)
-                        out = self._decompress_chunk(decomp, chunk, remaining)
-                    allow_raw_deflate_fallback = False
-                else:
-                    out = self._decompress_chunk(decomp, chunk, remaining)
+                if is_gzip:
+                    decomp = self._decompress_gzip_chunk(decomp, chunk, body, max_limit)
+                    continue
+
+                if not deflate_started:
+                    deflate_prefix.extend(chunk)
+                    if len(deflate_prefix) < 2:
+                        continue
+                    decomp = self._decompress_deflate_prefix(
+                        bytes(deflate_prefix), body, max_limit
+                    )
+                    deflate_prefix.clear()
+                    deflate_started = True
+                    continue
+
+                out = self._decompress_chunk(decomp, chunk, max_limit - len(body))
                 body.extend(out)
 
-            if wire_bytes > 0:
-                remaining = max_limit - len(body)
-                tail = decomp.flush(remaining + 1)
-                if len(tail) > remaining or decomp.unconsumed_tail:
-                    raise IngestionError(
-                        IngestionErrorCode.VALIDATION_ERROR, "Response exceeds maximum size"
-                    )
-                body.extend(tail)
-                if not decomp.eof:
-                    raise self._fail("Response decoding failed", retryable=False)
+            if wire_bytes == 0:
+                raise self._fail("Response decoding failed", retryable=False)
+
+            if not is_gzip and not deflate_started:
+                decomp = self._decompress_deflate_prefix(bytes(deflate_prefix), body, max_limit)
+                deflate_prefix.clear()
+
+            self._flush_compressed_tail(decomp, body, max_limit)
         except zlib.error:
             raise self._fail("Response decoding failed", retryable=False) from None
 
@@ -513,12 +588,10 @@ class HttpSourceFetcher:
         content_encoding: str = "",
     ) -> bytes:
         # Eager httpx responses (e.g., MockTransport with content=...) already
-        # decode _content and raise StreamConsumed on aiter_raw().
-        if (
-            source_type is SourceType.URL
-            and content_encoding in {"gzip", "x-gzip", "deflate"}
-            and not hasattr(response, "_content")
-        ):
+        # decode _content and discard compressed wire bytes before bounds can run.
+        if source_type is SourceType.URL and content_encoding in {"gzip", "x-gzip", "deflate"}:
+            if hasattr(response, "_content"):
+                raise self._fail("Response decoding failed", retryable=False)
             return await self._read_bounded_compressed_body(
                 response=response,
                 content_encoding=content_encoding,
@@ -594,17 +667,17 @@ class HttpSourceFetcher:
                 if source_type is SourceType.URL
                 else self.allow_private_hosts
             )
-            addresses = await self._resolve(host, port, allow_private_hosts=allow_private)
             timeout = httpx.Timeout(self.timeout_seconds)
-            async with httpx.AsyncClient(
-                follow_redirects=False,
-                timeout=timeout,
-                transport=self.transport,
-                trust_env=False,
-            ) as client:
-                response: httpx.Response | None = None
-                try:
-                    async with asyncio.timeout(self.total_timeout_seconds):
+            async with asyncio.timeout(self.total_timeout_seconds):
+                addresses = await self._resolve(host, port, allow_private_hosts=allow_private)
+                async with httpx.AsyncClient(
+                    follow_redirects=False,
+                    timeout=timeout,
+                    transport=self.transport,
+                    trust_env=False,
+                ) as client:
+                    response: httpx.Response | None = None
+                    try:
                         visited_urls: set[str] = {current_url}
                         redirects_followed = 0
                         while True:
@@ -689,9 +762,9 @@ class HttpSourceFetcher:
                             type_hint_present=type_hint_present,
                             content_encoding=content_encoding,
                         )
-                finally:
-                    if response is not None:
-                        await response.aclose()
+                    finally:
+                        if response is not None:
+                            await response.aclose()
         except IngestionError:
             raise
         except TimeoutError:

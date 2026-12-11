@@ -1758,3 +1758,180 @@ async def test_http_source_fetcher_url_streaming_gzip_and_deflate_and_bomb_prote
             await enc_fetcher.fetch("https://example.com/enc", source_type=SourceType.URL)
         assert enc_err.value.code is IngestionErrorCode.FETCH_FAILED
         assert enc_err.value.retryable is False
+
+
+async def test_http_source_fetcher_url_dns_total_timeout_failover_and_compression_edge_cases():
+    import asyncio
+    import gzip
+    import zlib
+
+    # 1. Initial slow DNS is bounded by total_timeout_seconds.
+    async def slow_dns(host, port, **kwargs):
+        await asyncio.sleep(0.2)
+        return [(None, None, None, None, ("93.184.216.34", port))]
+
+    dns_fetcher = HttpSourceFetcher(
+        timeout_seconds=1.0,
+        total_timeout_seconds=0.05,
+        resolver=slow_dns,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200, headers={"content-type": "text/html"}, content=b"<p>ok</p>"
+            )
+        ),
+    )
+    with pytest.raises(IngestionError) as dns_err:
+        await dns_fetcher.fetch("https://example.com/", source_type=SourceType.URL)
+    assert dns_err.value.code is IngestionErrorCode.FETCH_FAILED
+    assert dns_err.value.retryable is True
+
+    # 2. Dual-stack failover continues past httpx.ConnectTimeout on the first IP.
+    class _FailoverClient:
+        attempts: list[str] = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def build_request(self, method, url, headers=None, extensions=None):
+            return httpx.Request(method, url, headers=headers, extensions=extensions)
+
+        async def send(self, request, stream=True):
+            _FailoverClient.attempts.append(request.url.host)
+            if len(_FailoverClient.attempts) == 1:
+                raise httpx.ConnectTimeout("v6 timeout")
+            return httpx.Response(
+                200, headers={"content-type": "text/html"}, content=b"<p>v4 ok</p>"
+            )
+
+    import felops.adapters.ingestion.fetcher as fetcher_mod
+
+    orig_async_client = fetcher_mod.httpx.AsyncClient
+    fetcher_mod.httpx.AsyncClient = lambda *a, **kw: _FailoverClient()  # type: ignore[assignment]
+    try:
+        failover_fetcher = HttpSourceFetcher(
+            resolver=lambda *a, **k: [
+                (None, None, None, None, ("2606:2800:220:1:248:1893:25c8:1946", 443)),
+                (None, None, None, None, ("93.184.216.34", 443)),
+            ],
+        )
+        assert (
+            await failover_fetcher.fetch("https://example.com/", source_type=SourceType.URL)
+            == b"<p>v4 ok</p>"
+        )
+        assert len(_FailoverClient.attempts) == 2
+    finally:
+        fetcher_mod.httpx.AsyncClient = orig_async_client
+
+    # 3. 200 OK + Content-Encoding: gzip with 0-byte body -> FETCH_FAILED (not empty_content).
+    empty_gz_fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "gzip"},
+                stream=_chunked_stream(b"", chunk_size=1),
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as empty_gz_err:
+        await empty_gz_fetcher.fetch("https://example.com/empty-gz", source_type=SourceType.URL)
+    assert empty_gz_err.value.code is IngestionErrorCode.FETCH_FAILED
+    assert empty_gz_err.value.retryable is False
+
+    # 4. Concatenated multi-member gzip decodes every member and enforces total cap.
+    part1, part2 = b"<h1>Part1</h1>", b"<p>Part2</p>"
+    multi_gz = gzip.compress(part1) + gzip.compress(part2)
+    for split_size in (len(multi_gz), len(gzip.compress(part1)), 7):
+        multi_fetcher = HttpSourceFetcher(
+            max_url_bytes=1024,
+            transport=httpx.MockTransport(
+                lambda r, sz=split_size: httpx.Response(
+                    200,
+                    headers={"content-type": "text/html", "content-encoding": "gzip"},
+                    stream=_chunked_stream(multi_gz, chunk_size=sz),
+                )
+            ),
+            resolver=_public_resolver,
+        )
+        assert (
+            await multi_fetcher.fetch("https://example.com/multi", source_type=SourceType.URL)
+            == part1 + part2
+        )
+
+    multi_bomb = gzip.compress(b"A" * 150) + gzip.compress(b"B" * 150)
+    bomb_multi_fetcher = HttpSourceFetcher(
+        max_url_bytes=200,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "gzip"},
+                stream=_chunked_stream(multi_bomb, chunk_size=32),
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as multi_bomb_err:
+        await bomb_multi_fetcher.fetch("https://example.com/multi-bomb", source_type=SourceType.URL)
+    assert multi_bomb_err.value.code is IngestionErrorCode.VALIDATION_ERROR
+
+    # 5. Raw deflate split with a 1-byte first chunk still succeeds.
+    raw_plain = b"<html><body><h1>Split</h1><p>Raw deflate 1-byte chunk.</p></body></html>"
+    raw_comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    raw_df = raw_comp.compress(raw_plain) + raw_comp.flush()
+    df_fetcher = HttpSourceFetcher(
+        max_url_bytes=1024,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "deflate"},
+                stream=_chunked_stream(raw_df, chunk_size=1),
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    fetched_df = await df_fetcher.fetch("https://example.com/raw-df", source_type=SourceType.URL)
+    assert fetched_df == raw_plain
+
+    # 6. Eager pre-expanded compressed MockTransport responses are rejected.
+    eager_gz_fetcher = HttpSourceFetcher(
+        max_url_bytes=1024,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "gzip"},
+                content=gzip.compress(b"<html><body>ok</body></html>"),
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as eager_err:
+        await eager_gz_fetcher.fetch("https://example.com/eager", source_type=SourceType.URL)
+    assert eager_err.value.code is IngestionErrorCode.FETCH_FAILED
+
+    # 7. E2E pipeline rejects un-headered raw gzip body as parse_failed (no 20MB load_html bypass).
+    from felops.adapters.ingestion import TrafilaturaUrlParser
+
+    raw_gz_html = gzip.compress(
+        b"<html><body><main><h1>Bypass</h1>" + (b"<p>text</p>" * 300) + b"</main></body></html>"
+    )
+    bypass_fetcher = HttpSourceFetcher(
+        max_url_bytes=512,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200, headers={"content-type": "text/html"}, content=raw_gz_html
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    pipe = pipeline(
+        text_fetcher=bypass_fetcher,
+        source_fetcher=bypass_fetcher,
+        parsers={SourceType.URL: TrafilaturaUrlParser()},
+        max_binary_bytes_by_type={SourceType.URL: 512},
+    )
+    res = await pipe.ingest(source(SourceType.URL, ref="https://example.com/bypass"))
+    assert res.status is IngestionStatus.FAILED
+    assert res.error is IngestionErrorCode.PARSE_FAILED
