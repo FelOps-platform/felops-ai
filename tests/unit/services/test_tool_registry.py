@@ -359,3 +359,52 @@ def test_agent_and_manifest_ids_reject_blank_whitespace() -> None:
             sub_agent_id="customer_support",
             predefined_tool_ids=("lookup_order", " lookup_order "),
         )
+
+
+def test_recompute_derives_effective_tools_per_subagent() -> None:
+    registry = _registry()
+    config = _config("lookup_order", "refund_order")
+
+    result = registry.recompute(config)
+
+    assert result == {"customer_support": frozenset({"lookup_order", "refund_order"})}
+
+
+def test_recompute_same_message_two_configs_gives_two_effective_sets() -> None:
+    registry = _registry()
+
+    first = registry.recompute(_config("lookup_order"))
+    second = registry.recompute(_config("lookup_order", "create_case"))
+
+    assert first["customer_support"] == frozenset({"lookup_order"})
+    assert second["customer_support"] == frozenset({"lookup_order", "create_case"})
+
+
+def test_recompute_excludes_unknown_and_deprecated_tools() -> None:
+    payload = _catalog_payload()
+    for tool in payload["tools"]:
+        if tool["tool_id"] == "refund_order":
+            tool["deprecated"] = True
+    registry = ToolRegistry(CatalogSnapshot.model_validate(payload), _manifest())
+
+    result = registry.recompute(
+        _config("lookup_order", "refund_order", "unknown_tool"),
+        agent_id="12",
+    )
+
+    assert result == {"customer_support": frozenset({"lookup_order"})}
+
+
+def test_recompute_handles_blank_or_padded_subagent_ids_safely() -> None:
+    registry = _registry()
+    config = AgentConfig(
+        tools=[AgentToolConfig(tool_id="lookup_order")],
+        sub_agents=[" customer_support ", "   "],
+    )
+
+    result = registry.recompute(config, agent_id="agent-9")
+
+    assert result == {
+        "customer_support": frozenset({"lookup_order"}),
+        "   ": frozenset(),
+    }

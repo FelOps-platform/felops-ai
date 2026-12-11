@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Task 2.8 URL parser, 10 December 2026)
+## Verified technical state (updated for Task 2.5 `#153` and Task 2.8 `#157`, 10 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route needs
   `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a mismatch, 500 when the
@@ -19,8 +19,14 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **Messages** ([`routes/messages.py`](../src/felops/api/routes/messages.py)):
   `POST /workspaces/{workspace_id}/conversations/{conversation_id}/messages` returns 202 with a
   `job_id`. `Idempotency-Key` is required (400 without it); a repeated key returns the same `job_id`;
-  a second job on a busy conversation gets 409. Jobs and the key ledger are in memory
-  ([`message_service.py`](../src/felops/services/message_service.py)).
+  a second job on a busy conversation gets 409. Requests carry per-request `agent_config`
+  (`StrictAgentConfig`), and `MessageService` stores an isolated `agent_config` copy on `Job` and
+  `AgentState` while recomputing `effective_tools` via `ToolRegistryPort.recompute`. Jobs and the key
+  ledger are in memory ([`message_service.py`](../src/felops/services/message_service.py)).
+- **Config validation** ([`routes/agents.py`](../src/felops/api/routes/agents.py)):
+  `POST /workspaces/{workspace_id}/agents/{agent_id}/config:validate` validates `StrictAgentConfig`
+  and returns `{valid: true, errors: [], warnings: [], effective_tools}` (minimal task 2.5 stub;
+  full diagnostics belong to task 4.10), returning 503 when `tool_registry` is unconfigured.
 - **SSE events** ([`routes/events.py`](../src/felops/api/routes/events.py)):
   `GET /workspaces/{workspace_id}/conversations/{conversation_id}/events` streams per-conversation
   events via the in-process [`EventBus`](../src/felops/services/event_bus.py) with `Last-Event-ID`
@@ -29,7 +35,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `POST /workspaces/{workspace_id}/knowledge-sources` (202; requires and echoes a positive integer
   `source_id` assigned by the Backend, returning 409 on duplicate `(workspace_id, source_id)`) and
   `GET .../knowledge-sources/{source_id}`. Records live in an in-memory store; the routes answer
-  503 when ingestion is not configured. No jobs, approvals, catalog, config or mode endpoints
+  503 when ingestion is not configured. No jobs, approvals, catalog or mode endpoints
   exist yet.
 - **Graph v2** ([`graph.py`](../src/felops/orchestrator/graph.py), [`nodes/`](../src/felops/orchestrator/nodes/)):
   `guardrails_in → router → retriever / reasoner → tool_selector → policy_check → executor → responder`.
@@ -46,11 +52,12 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **Wiring** ([`container.py`](../src/felops/app/container.py)): the file prompt store when the
   prompts root exists, LiteLLM when a real key and provider are set, TEI embeddings and Qdrant when
   their URLs are set, `BackendConnector` when `BACKEND__URL` and `AUTH__AI_IDENTITY_TOKEN` are set,
-  a dense retriever over embeddings/vector store, and an ingestion pipeline (`HttpSourceFetcher`,
+  a dense retriever over embeddings/vector store, an ingestion pipeline (`HttpSourceFetcher`,
   `LightweightPdfParser` over `pdfplumber` + `pypdfium2` and `LightweightDocxParser` over
   `python-docx` + `lxml`, with `LocalFileImageStore` and optional `LiteLLMVisionClient`,
   `TrafilaturaUrlParser` over `trafilatura`, plus
-  fixed-size chunker), and
+  fixed-size chunker), `ToolRegistry` into `MessageService` and
+  `config:validate` when `tools.catalog_path` and `tools.subagents_dir` exist, and
   `ToolRegistry` + `PolicyEngine` + `Executor` into `build_graph()` when `BACKEND__URL`
   (which requires a valid `AUTH__AI_IDENTITY_TOKEN` at startup) and the seed catalog
   (`tools.catalog_path` copied in [`Dockerfile`](../docker/Dockerfile)) are present. When
@@ -106,7 +113,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   config check on pushes and pull requests to `dev` and `main`. CI sets no `LLM__API_KEY`, so the
   `live` tests skip ([`test_litellm_live.py`](../tests/unit/adapters/test_litellm_live.py)).
 
-## Execution Plan progress (GitHub, 9 December 2026)
+## Execution Plan progress (GitHub, 10 December 2026)
 
 Task names follow the Execution Plan at `ffa6fa3`. States come from GitHub issues and pull requests:
 Done is a closed issue with a merged PR; In review is an open PR; Not started is an open issue with
@@ -146,7 +153,7 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 1.11 | `effective_tools(P, S)` | Done | [#21](https://github.com/FelOps-platform/felops-ai/issues/21) | [#126](https://github.com/FelOps-platform/felops-ai/pull/126) |
 | 1.12 | Catalog entries | Done | [#22](https://github.com/FelOps-platform/felops-ai/issues/22) | [#128](https://github.com/FelOps-platform/felops-ai/pull/128) |
 
-**P2, Tool slice:** five done, one in review, four not started.
+**P2, Tool slice:** seven done, one in review, two not started.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
@@ -154,10 +161,10 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 2.2 | Executor v0 | Done | [#24](https://github.com/FelOps-platform/felops-ai/issues/24) | [#134](https://github.com/FelOps-platform/felops-ai/pull/134) |
 | 2.3 | Policy Engine v0 | Done | [#25](https://github.com/FelOps-platform/felops-ai/issues/25) | [#132](https://github.com/FelOps-platform/felops-ai/pull/132) |
 | 2.4 | Graph v2 | Done ([brief](work/2.4-graph-v2/brief.md)) | [#26](https://github.com/FelOps-platform/felops-ai/issues/26) | [#155](https://github.com/FelOps-platform/felops-ai/pull/155) |
-| 2.5 | Per-request `agent_config`, minimal `config:validate` | Not started | [#27](https://github.com/FelOps-platform/felops-ai/issues/27) | – |
+| 2.5 | Per-request `agent_config`, minimal `config:validate` | Done | [#27](https://github.com/FelOps-platform/felops-ai/issues/27) | [#153](https://github.com/FelOps-platform/felops-ai/pull/153) |
 | 2.6 | `retrieval.completed` and `tool.*` events | Done ([plan](work/2.6-events-retrieval-tool-envelope/plan.md)) | [#28](https://github.com/FelOps-platform/felops-ai/issues/28) | [#154](https://github.com/FelOps-platform/felops-ai/pull/154) |
-| 2.7 | PDF and DOCX parsers | In review (Part 1 merged; Part 2 DOCX in #156) | [#29](https://github.com/FelOps-platform/felops-ai/issues/29) | [#152](https://github.com/FelOps-platform/felops-ai/pull/152), [#156](https://github.com/FelOps-platform/felops-ai/pull/156) |
-| 2.8 | Web URL parser | In progress ([plan](work/2.8-web-url-parser/plan.md)) | [#30](https://github.com/FelOps-platform/felops-ai/issues/30) | – |
+| 2.7 | PDF and DOCX parsers | Done ([brief](work/2.7-document-parsers/brief.md)) | [#29](https://github.com/FelOps-platform/felops-ai/issues/29) | [#152](https://github.com/FelOps-platform/felops-ai/pull/152), [#156](https://github.com/FelOps-platform/felops-ai/pull/156) |
+| 2.8 | Web URL parser | In review ([plan](work/2.8-web-url-parser/plan.md)) | [#30](https://github.com/FelOps-platform/felops-ai/issues/30) | [#157](https://github.com/FelOps-platform/felops-ai/pull/157) |
 | 2.9 | Retrieval eval seed | Not started | [#31](https://github.com/FelOps-platform/felops-ai/issues/31) | – |
 | 2.10 | Catalog sync | Not started | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | – |
 
@@ -184,7 +191,7 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## In flight
 
-- **Open Phase 2/3 PRs:** [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (task 3.6 idempotency ledger) and [#156](https://github.com/FelOps-platform/felops-ai/pull/156) (task 2.7 Part 2 DOCX parser; Part 1 PDF merged in [#152](https://github.com/FelOps-platform/felops-ai/pull/152)); task 2.8 (web URL parser) is implemented locally on `ahmedhasan/task-2.8/implement-web-URL-trafilatura` awaiting PR.
+- **Open Phase 2/3 PRs:** [#157](https://github.com/FelOps-platform/felops-ai/pull/157) (task 2.8 web URL parser) and [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (task 3.6 idempotency ledger); see the tables above.
 - **[#38](https://github.com/FelOps-platform/felops-ai/issues/38)** (task 3.7): a 27 November comment marks the Verifier v0 scope superseded
   because verification moved to the Backend ([ADR-0004](adr/ADR-0004-backend-owns-verification.md)).
 
@@ -193,9 +200,8 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 - **Approval gate not wired yet:** `PolicyEngine` v1 (task 3.3) returns `REQUIRE_APPROVAL` for
   approval-flagged tools while `approval_gate` (`interrupt()`) lands in task 3.2, so Graph v2
   (task 2.4) treats `REQUIRE_APPROVAL` fail-closed at `policy_check → responder` until task 3.2 lands.
-- **Catalog sync & `config:validate` not built yet:** `ToolRegistry` loads the local seed catalog
-  (`tools.catalog_path`); `PUT /catalog` push, startup `GET /catalog`, and `config:validate` land in
-  tasks 2.5 and 2.10.
+- **Catalog sync & full `config:validate` diagnostics not built yet:** `ToolRegistry` loads the local
+  seed catalog (`tools.catalog_path`) and `config:validate` returns minimal `{valid: true, errors: [], warnings: [], effective_tools}`; `PUT /catalog` push, startup `GET /catalog`, and full `unknown_tool` / `tool_removed` / `tool_unreachable` diagnostics land in tasks 2.10 and 4.10.
 - **`202 running` status contract detail:** [`BackendConnector`](../src/felops/adapters/connector/backend.py)
   polls `POST .../tools/call` with the same `idempotencyKey` up to `backend.max_running_polls` times
   and returns `execution_in_progress` (`retryable=True`) if still running; a dedicated Backend execution
@@ -203,5 +209,5 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## Unknown
 
-- Whether `make up` brings the stack to healthy on `dev` (`66ef2fe`); not run for this page.
+- Whether `make up` brings the stack to healthy on `dev` (`d51256d`); not run for this page.
 - Code on open PR [#135](https://github.com/FelOps-platform/felops-ai/pull/135); only its GitHub metadata was read.

@@ -346,7 +346,11 @@ def init_container(
         settings=resolved_settings,
         checkpointer=graph.checkpointer,
         graph=graph,
-        message_service=MessageService(graph, event_bus=resolved_event_bus),
+        message_service=MessageService(
+            graph,
+            event_bus=resolved_event_bus,
+            tool_registry=resolved_tool_registry,
+        ),
         event_bus=resolved_event_bus,
         embedding=resolved_embedding,
         vector_store=resolved_vector_store,

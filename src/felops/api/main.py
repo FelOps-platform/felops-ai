@@ -4,6 +4,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from fastapi import FastAPI
 
 from felops.api.knowledge_sources import router as knowledge_sources_router
+from felops.api.routes.agents import router as agents_router
 from felops.api.routes.events import router as events_router
 from felops.api.routes.messages import router as messages_router
 from felops.app.container import init_container
@@ -49,6 +50,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="Felops AI", lifespan=lifespan)
 app.include_router(knowledge_sources_router)
+app.include_router(agents_router)
 app.include_router(messages_router)
 app.include_router(events_router)
 

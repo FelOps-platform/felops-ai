@@ -439,10 +439,7 @@ class PromptSettings(BaseModel):
 
     def resolve_root(self) -> Path:
         """Resolve the prompt root relative to the project root when needed."""
-        root = Path(self.root).expanduser()
-        if not root.is_absolute():
-            root = resolve_project_root() / root
-        return root.resolve()
+        return _resolve_under_project_root(self.root)
 
 
 class ToolsSettings(BaseModel):
@@ -492,9 +489,7 @@ class BackendSettings(BaseModel):
         if _is_placeholder(self.url):
             raise ValueError("BACKEND__URL is missing or contains a placeholder")
         if _is_placeholder(ai_identity_token):
-            raise ValueError(
-                "AUTH__AI_IDENTITY_TOKEN is missing or contains a placeholder"
-            )
+            raise ValueError("AUTH__AI_IDENTITY_TOKEN is missing or contains a placeholder")
         from felops.adapters.connector import BackendConnectorConfig
 
         assert self.url is not None
