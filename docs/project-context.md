@@ -11,11 +11,11 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Task 2.5 `#153` and Task 2.8 `#157`, 10 December 2026)
+## Verified technical state (updated for Task 2.8 `#157` and Task 2.10 in review, 11 December 2026)
 
-- **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route needs
-  `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a mismatch, 500 when the
-  token is unset ([`deps.py`](../src/felops/api/deps.py)).
+- **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
+  `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
+  mismatch, 500 when the token is unset ([`deps.py`](../src/felops/api/deps.py)).
 - **Messages** ([`routes/messages.py`](../src/felops/api/routes/messages.py)):
   `POST /workspaces/{workspace_id}/conversations/{conversation_id}/messages` returns 202 with a
   `job_id`. `Idempotency-Key` is required (400 without it); a repeated key returns the same `job_id`;
@@ -35,8 +35,8 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `POST /workspaces/{workspace_id}/knowledge-sources` (202; requires and echoes a positive integer
   `source_id` assigned by the Backend, returning 409 on duplicate `(workspace_id, source_id)`) and
   `GET .../knowledge-sources/{source_id}`. Records live in an in-memory store; the routes answer
-  503 when ingestion is not configured. No jobs, approvals, catalog or mode endpoints
-  exist yet.
+  503 when ingestion is not configured. No jobs, approvals or mode endpoints exist yet; the
+  global catalog push lives under Tool registry below.
 - **Graph v2** ([`graph.py`](../src/felops/orchestrator/graph.py), [`nodes/`](../src/felops/orchestrator/nodes/)):
   `guardrails_in → router → retriever / reasoner → tool_selector → policy_check → executor → responder`.
   A blocked input goes straight to the responder; `human_control` ends silently; `question` goes
@@ -60,7 +60,9 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `config:validate` when `tools.catalog_path` and `tools.subagents_dir` exist, and
   `ToolRegistry` + `PolicyEngine` + `Executor` into `build_graph()` when `BACKEND__URL`
   (which requires a valid `AUTH__AI_IDENTITY_TOKEN` at startup) and the seed catalog
-  (`tools.catalog_path` copied in [`Dockerfile`](../docker/Dockerfile)) are present. When
+  (`tools.catalog_path` copied in [`Dockerfile`](../docker/Dockerfile)) are present.
+  `Container.catalog_source` is built late from the validated connector config, `lifespan` runs the
+  startup sync before serving, and the client is closed on shutdown. When
   `BACKEND__URL` is omitted, the graph runs RAG-only without proposing unexecutable tools.
 - **Settings** ([`settings.py`](../src/felops/app/settings.py)): priority is constructor arguments,
   environment (nested with `__`), the root `.env`, then [`config/default.yaml`](../config/default.yaml)
@@ -76,12 +78,16 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **Tool domain** ([`domain/tools.py`](../src/felops/domain/tools.py), [`ports/tools.py`](../src/felops/ports/tools.py)):
   `SideEffectClass`, `ToolSpec`, `ToolOutcome`, `ExecutionScope`, `ToolCallRequest`,
   `ProposedToolCall`, `ToolResult`, `ToolError`, `mock_preview_write`, pure `effective_tools(P, S)`
-  (task 1.11), the `CatalogSnapshot` loader schema (task 1.12), plus `ToolRegistryPort` and
-  `ToolExecutor` protocols.
-- **Tool registry** ([`tool_registry.py`](../src/felops/services/tool_registry.py), [`agent.py`](../src/felops/domain/agent.py), [`customer_support.json`](../config/subagents/customer_support.json)):
-  `ToolRegistry` (task 2.1) loads the sub-agent manifests (`SubAgentSpec`), derives the effective
-  tool set `E_s = P_s ∩ S` for usable tools, validates call arguments against each tool's JSON
-  Schema, and is wired into [`container.py`](../src/felops/app/container.py) from `tools.*` settings.
+  (task 1.11), the `CatalogSnapshot` loader schema (task 1.12), plus `ToolRegistryPort`,
+  `CatalogSource` with `CatalogFetchError`, and `ToolExecutor` protocols.
+- **Tool registry & catalog sync** ([`tool_registry.py`](../src/felops/services/tool_registry.py), [`catalog_sync.py`](../src/felops/services/catalog_sync.py), [`catalog.py`](../src/felops/api/routes/catalog.py), [`customer_support.json`](../config/subagents/customer_support.json)):
+  `ToolRegistry` (task 2.1) loads the sub-agent manifests (`SubAgentSpec`) and the seed catalog, derives
+  `E_s = P_s ∩ S` for usable tools, and validates call arguments against each tool's JSON Schema, with
+  every read pinned to one snapshot. Task 2.10 (in review) adds the sync paths: global `PUT /catalog`
+  (Backend-identity auth checked before JSON decoding, `200 {applied: true}`, `503` when
+  unconfigured, redacted `422` leaving the prior copy intact) and a startup pull of
+  `GET /catalog?full=true` via `BackendCatalogClient` that fails soft to the seed and logs
+  missing/deprecated predefined ids without rejecting the snapshot.
 - **Executor** ([`executor.py`](../src/felops/services/executor.py)):
   `Executor` v0 (task 2.2) validates arguments against the catalog, requires an explicit
   `ExecutionScope` (no fake default ids), builds catalog-verified `ToolCallRequest` payloads
@@ -113,7 +119,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   config check on pushes and pull requests to `dev` and `main`. CI sets no `LLM__API_KEY`, so the
   `live` tests skip ([`test_litellm_live.py`](../tests/unit/adapters/test_litellm_live.py)).
 
-## Execution Plan progress (GitHub, 10 December 2026)
+## Execution Plan progress (GitHub, 11 December 2026)
 
 Task names follow the Execution Plan at `ffa6fa3`. States come from GitHub issues and pull requests:
 Done is a closed issue with a merged PR; In review is an open PR; Not started is an open issue with
@@ -153,7 +159,7 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 1.11 | `effective_tools(P, S)` | Done | [#21](https://github.com/FelOps-platform/felops-ai/issues/21) | [#126](https://github.com/FelOps-platform/felops-ai/pull/126) |
 | 1.12 | Catalog entries | Done | [#22](https://github.com/FelOps-platform/felops-ai/issues/22) | [#128](https://github.com/FelOps-platform/felops-ai/pull/128) |
 
-**P2, Tool slice:** seven done, one in review, two not started.
+**P2, Tool slice:** eight done, one in review, one not started.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
@@ -164,9 +170,9 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 2.5 | Per-request `agent_config`, minimal `config:validate` | Done | [#27](https://github.com/FelOps-platform/felops-ai/issues/27) | [#153](https://github.com/FelOps-platform/felops-ai/pull/153) |
 | 2.6 | `retrieval.completed` and `tool.*` events | Done ([plan](work/2.6-events-retrieval-tool-envelope/plan.md)) | [#28](https://github.com/FelOps-platform/felops-ai/issues/28) | [#154](https://github.com/FelOps-platform/felops-ai/pull/154) |
 | 2.7 | PDF and DOCX parsers | Done ([brief](work/2.7-document-parsers/brief.md)) | [#29](https://github.com/FelOps-platform/felops-ai/issues/29) | [#152](https://github.com/FelOps-platform/felops-ai/pull/152), [#156](https://github.com/FelOps-platform/felops-ai/pull/156) |
-| 2.8 | Web URL parser | In review ([plan](work/2.8-web-url-parser/plan.md)) | [#30](https://github.com/FelOps-platform/felops-ai/issues/30) | [#157](https://github.com/FelOps-platform/felops-ai/pull/157) |
+| 2.8 | Web URL parser | Done ([plan](work/2.8-web-url-parser/plan.md)) | [#30](https://github.com/FelOps-platform/felops-ai/issues/30) | [#157](https://github.com/FelOps-platform/felops-ai/pull/157) |
 | 2.9 | Retrieval eval seed | Not started | [#31](https://github.com/FelOps-platform/felops-ai/issues/31) | – |
-| 2.10 | Catalog sync | Not started | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | – |
+| 2.10 | Catalog sync | In review ([brief](work/2.10-catalog-sync/brief.md), [plan](work/2.10-catalog-sync/plan.md)) | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | – |
 
 **P3, Approval and resume:** one done, one in review, nine not started, one superseded.
 
@@ -191,7 +197,7 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## In flight
 
-- **Open Phase 2/3 PRs:** [#157](https://github.com/FelOps-platform/felops-ai/pull/157) (task 2.8 web URL parser) and [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (task 3.6 idempotency ledger); see the tables above.
+- **Open Phase 2/3 PRs:** the task 2.10 catalog-sync PR (in review; see the P2 table) and [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (task 3.6 idempotency ledger); see the tables above.
 - **[#38](https://github.com/FelOps-platform/felops-ai/issues/38)** (task 3.7): a 27 November comment marks the Verifier v0 scope superseded
   because verification moved to the Backend ([ADR-0004](adr/ADR-0004-backend-owns-verification.md)).
 
@@ -200,8 +206,11 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 - **Approval gate not wired yet:** `PolicyEngine` v1 (task 3.3) returns `REQUIRE_APPROVAL` for
   approval-flagged tools while `approval_gate` (`interrupt()`) lands in task 3.2, so Graph v2
   (task 2.4) treats `REQUIRE_APPROVAL` fail-closed at `policy_check → responder` until task 3.2 lands.
-- **Catalog sync & full `config:validate` diagnostics not built yet:** `ToolRegistry` loads the local
-  seed catalog (`tools.catalog_path`) and `config:validate` returns minimal `{valid: true, errors: [], warnings: [], effective_tools}`; `PUT /catalog` push, startup `GET /catalog`, and full `unknown_tool` / `tool_removed` / `tool_unreachable` diagnostics land in tasks 2.10 and 4.10.
+- **Catalog sync built; full `config:validate` diagnostics still pending:** Task 2.10 (in review)
+  adds the `PUT /catalog` push and the startup `GET /catalog?full=true` pull with fail-soft seeding
+  (see Tool registry above). What remains is task 4.10's richer validation: `config:validate` still
+  returns the minimal task 2.5 stub, so user-facing `unknown_tool` / `tool_removed` /
+  `tool_unreachable` diagnostics are not built yet.
 - **`202 running` status contract detail:** [`BackendConnector`](../src/felops/adapters/connector/backend.py)
   polls `POST .../tools/call` with the same `idempotencyKey` up to `backend.max_running_polls` times
   and returns `execution_in_progress` (`retryable=True`) if still running; a dedicated Backend execution
