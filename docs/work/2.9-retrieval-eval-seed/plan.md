@@ -1,6 +1,6 @@
 # Implementation plan: Retrieval eval seed (Task 2.9)
 
-- **Status:** In Progress
+- **Status:** Done
 - **Created:** 2026-12-11 · **Task:** 2.9 · **Brief:** [brief.md](brief.md) · **Issue:** [#31](https://github.com/FelOps-platform/felops-ai/issues/31)
 
 ## 1. Goal & key decisions
@@ -84,11 +84,11 @@ No HTTP endpoints, wire payloads, events, or `docs/new_version/ai-service-contra
 
 ### Slice 3 — Capture live BGE-M3 + Qdrant baseline, baseline validation test & living docs (`ahmedhasan/task-2.9/create-retrieval-eval-seed-recall-on-20-qa`)
 
-- [ ] **Pending** · **Depends on:** Slice 2 · **Satisfies:** `AC-4`, `AC-6`
+- [x] **Done** · **Depends on:** Slice 2 · **Satisfies:** `AC-4`, `AC-6`
 - **Scope:** Start local stack (`make up`), run `EMBEDDING__URL=http://localhost:8081 VECTOR__URL=http://localhost:6333 uv run python -m evals.retrieval --save-baseline evals/baselines/retrieval_dense_v0.json` to capture and commit the real `BAAI/bge-m3` + Qdrant baseline; add an offline unit test validating `evals/baselines/retrieval_dense_v0.json` against `EvalReport` (confirming `embedding_model_id == "BAAI/bge-m3"`, `vector_store_mode == "qdrant"`, exact slice query counts `20/20/20/20/12/12` and `40/40/40/40/80/24`, and `[0.0, 1.0]` metric bounds); run `tests/integration/test_retrieval_eval_live.py` against `make up`; update `docs/project-context.md`, `docs/tree.txt`, and Task `2.9` brief/plan status.
 - **Areas:** `evals/baselines/retrieval_dense_v0.json`, `tests/unit/evals/`, `docs/project-context.md`, `docs/tree.txt`, `docs/work/2.9-retrieval-eval-seed/`.
 - **Verification:** Live CLI run and live integration test pass against `make up` with zero orphaned `felops_eval_*` collections; full offline checks (`uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live"`, Compose config check, `bash bin/check-agent-workflow.sh`) pass; fresh-eyes review via `reviewer` subagent.
-- **Session notes:** Paused pending Docker daemon availability (`unix:///var/run/docker.sock` unreachable) to run `make up` and capture `evals/baselines/retrieval_dense_v0.json`.
+- **Session notes:** Captured the live `BAAI/bge-m3` + Qdrant baseline at `evals/baselines/retrieval_dense_v0.json` (doc `Recall@1`/`MRR`: `overall` `0.938`/`0.969`, `same_language` `0.925`/`0.963`, `cross_lingual` `0.950`/`0.975`, `ar_variants` `0.917`/`0.948`; `Recall@5` is `1.000` in every slice) and added `tests/unit/evals/test_baseline.py` covering provenance, corpus and slice counts, exact slice key and query aggregation consistency, metric bounds, recall monotonicity, and raw UTF-8 Arabic. The opt-in live integration test passed (1 passed) against TEI and Qdrant, leaving zero orphaned `felops_eval_*` collections (pre-existing non-eval collections untouched). Fresh-eyes Slice 3 review findings were resolved and offline checks passed (`uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live"`, Compose config check, `bash bin/check-agent-workflow.sh`).
 
 ## 5. Risks, deploy order & rollback
 

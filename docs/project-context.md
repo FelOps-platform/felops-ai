@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Task 2.8 `#157` and Task 2.10 in review, 11 December 2026)
+## Verified technical state (updated for Task 2.8 `#157`, Task 2.10 `#158`, and Task 2.9 issue `#31`, 11 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -112,6 +112,16 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `POST /internal/workspaces/{workspace_id}/tools/call` ([`app.py`](../mocks/mock_backend/app.py)).
 - **Fixtures** ([`fixtures/`](../fixtures/)): five EN and five AR text KB documents, sample EN/AR
   PDF, DOCX, and HTML fixtures, 20 bilingual Q&A items, and six catalog tools in [`catalog.json`](../fixtures/catalog/catalog.json).
+- **Evaluation harness** ([`evals/`](../evals/)): `evals/retrieval/` loads the five EN + five AR
+  manifest docs and the 20-row Q&A seed into isolated English-only and Arabic-only Qdrant namespaces,
+  runs the production `IngestionPipeline` → `FixedSizeChunker(1000, 100)` → `DenseRetriever` path,
+  and scores document- and section-level `Recall@{1,3,5}` and `MRR` across six atomic slices plus
+  six roll-ups through `run_suite`, while `compare` diffs a candidate against a saved report. The
+  committed live `BAAI/bge-m3` + Qdrant baseline
+  ([`retrieval_dense_v0.json`](../evals/baselines/retrieval_dense_v0.json)) shows doc
+  `Recall@1`/`MRR` of `0.938`/`0.969` overall, `0.925`/`0.963` same-language, `0.950`/`0.975`
+  cross-lingual and `0.917`/`0.948` on noisy Arabic variants (section `Recall@1` `0.812`, `0.800`,
+  `0.825`, `0.708` respectively), with `Recall@5` at `1.000` in every slice.
 - **Local stack** ([`docker/docker-compose.yml`](../docker/docker-compose.yml)): `api`, `postgres`,
   `qdrant`, `mock-backend`, and `tei-cpu` or `tei-gpu` by profile; `make up` defaults to `cpu`.
   Named volume `ingested_assets` mounts at `/data/ingested_images` on `api` for interim V1 image storage.
