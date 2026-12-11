@@ -1,4 +1,4 @@
-"""Format-neutral Markdown and async helpers shared by the PDF and DOCX parsers."""
+"""Format-neutral Markdown and async helpers shared by the PDF, DOCX, and URL parsers."""
 
 from __future__ import annotations
 

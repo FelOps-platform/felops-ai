@@ -295,6 +295,8 @@ class _MockBackendState:
     def _resolve_kb_path(self, locale: str, filename: str) -> Path:
         if locale not in _ALLOWED_LOCALES:
             raise HTTPException(status_code=404, detail=f"unknown locale: {locale}")
+        if "\x00" in filename:
+            raise HTTPException(status_code=404, detail=f"unknown file: {locale}/{filename}")
         locale_root = (self.kb_dir / locale).resolve()
         candidate = (locale_root / filename).resolve()
         if not candidate.is_relative_to(locale_root):

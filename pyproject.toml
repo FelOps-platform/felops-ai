@@ -153,3 +153,14 @@ forbidden_modules = [
     "courlan",
     "htmldate",
 ]
+
+[[tool.importlinter.contracts]]
+name = "API does not import web URL parser vendors"
+type = "forbidden"
+source_modules = ["felops.api"]
+forbidden_modules = [
+    "trafilatura",
+    "courlan",
+    "htmldate",
+]
+allow_indirect_imports = true
