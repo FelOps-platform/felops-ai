@@ -9,7 +9,7 @@ from typing import Any
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 
-from felops.adapters.connector import BackendConnector
+from felops.adapters.connector import BackendCatalogClient, BackendConnector
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.ingestion.chunker import FixedSizeChunker
 from felops.adapters.ingestion.fetcher import HttpSourceFetcher
@@ -25,7 +25,7 @@ from felops.ports.llm import LLMProvider
 from felops.ports.policy import PolicyEvaluator
 from felops.ports.prompts import PromptStore
 from felops.ports.retrieval import RetrievalStrategy
-from felops.ports.tools import ToolExecutor, ToolRegistryPort
+from felops.ports.tools import CatalogSource, ToolExecutor, ToolRegistryPort
 from felops.ports.vector import VectorStore
 from felops.services.event_bus import EventBus
 from felops.services.executor import Executor
@@ -49,6 +49,7 @@ class Container:
     embedding: EmbeddingModel | None = None
     vector_store: VectorStore | None = None
     connector: Connector | None = None
+    catalog_source: CatalogSource | None = None
     ingestion: IngestionPipeline | None = None
     knowledge_sources: KnowledgeSourceService | None = None
     tool_registry: ToolRegistryPort | None = None
@@ -124,6 +125,7 @@ def init_container(
     embedding: EmbeddingModel | None = None,
     vector_store: VectorStore | None = None,
     connector: Connector | None = None,
+    catalog_source: CatalogSource | None = None,
     llm: LLMProvider | None = None,
     prompt_store: PromptStore | None = None,
     retriever: RetrievalStrategy | None = None,
@@ -168,7 +170,8 @@ def init_container(
         resolved_settings.backend.to_backend_connector_config(
             ai_identity_token=resolved_settings.auth.ai_identity_token,
         )
-        if connector is None and resolved_settings.backend.url is not None
+        if (connector is None or catalog_source is None)
+        and resolved_settings.backend.url is not None
         else None
     )
     vision_config = _resolve_vision_config(resolved_settings, vision_client)
@@ -232,6 +235,11 @@ def init_container(
         connector
         if connector is not None
         else (BackendConnector(connector_config) if connector_config else None)
+    )
+    resolved_catalog_source = (
+        catalog_source
+        if catalog_source is not None
+        else (BackendCatalogClient(connector_config) if connector_config else None)
     )
 
     resolved_policy = policy_evaluator
@@ -355,6 +363,7 @@ def init_container(
         embedding=resolved_embedding,
         vector_store=resolved_vector_store,
         connector=resolved_connector,
+        catalog_source=resolved_catalog_source,
         ingestion=ingestion,
         knowledge_sources=knowledge_sources,
         tool_registry=resolved_tool_registry,

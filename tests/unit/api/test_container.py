@@ -14,7 +14,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.state import CompiledStateGraph
 
 import felops.app.container as container_module
-from felops.adapters.connector import BackendConnector
+from felops.adapters.connector import BackendCatalogClient, BackendConnector
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.ingestion import (
     FixedSizeChunker,
@@ -935,9 +935,14 @@ def test_init_container_validates_all_configs_before_instantiating_clients(
         instantiated.append("connector")
         raise AssertionError("BackendConnector should not be instantiated")
 
+    def _fail_catalog_client(*args: object, **kwargs: object) -> object:
+        instantiated.append("catalog_source")
+        raise AssertionError("BackendCatalogClient should not be instantiated")
+
     monkeypatch.setattr(container_module, "TeiEmbeddingModel", _fail_tei)
     monkeypatch.setattr(container_module, "QdrantVectorStore", _fail_qdrant)
     monkeypatch.setattr(container_module, "BackendConnector", _fail_connector)
+    monkeypatch.setattr(container_module, "BackendCatalogClient", _fail_catalog_client)
 
     settings = setup_fn()  # type: ignore[operator]
     with pytest.raises(ValueError, match=error_pattern):
@@ -965,6 +970,11 @@ def test_init_container_rejects_malformed_catalog_before_instantiating_clients(
     )
     monkeypatch.setattr(
         container_module, "BackendConnector", lambda *a, **kw: instantiated.append("connector")
+    )
+    monkeypatch.setattr(
+        container_module,
+        "BackendCatalogClient",
+        lambda *a, **kw: instantiated.append("catalog_source"),
     )
 
     with pytest.raises(ValueError, match="missing required field"):
@@ -1100,3 +1110,184 @@ def test_init_container_forwards_explicit_tool_overrides(
     assert captured["tool_registry"] is reg
     assert captured["policy_evaluator"] is pol
     assert captured["tool_executor"] is exe
+
+
+def test_init_container_wires_catalog_source_when_backend_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+
+    assert isinstance(container.catalog_source, BackendCatalogClient)
+
+
+def test_init_container_leaves_catalog_source_none_without_backend_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+
+    assert container.catalog_source is None
+
+
+def test_init_container_preserves_explicit_catalog_source_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    explicit_source = object()
+
+    container = init_container(
+        settings=_unconfigured_settings(monkeypatch),
+        catalog_source=explicit_source,  # type: ignore[arg-type]
+    )
+
+    assert container.catalog_source is explicit_source
+
+
+def test_lifespan_syncs_catalog_on_startup_and_closes_catalog_source_on_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from felops.domain.tools import CatalogSnapshot
+
+    repo_root = Path(__file__).resolve().parents[3]
+    monkeypatch.chdir(repo_root)
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+
+    seed_data = json.loads(
+        (repo_root / "fixtures" / "catalog" / "catalog.json").read_text(encoding="utf-8")
+    )
+    for tool in seed_data["tools"]:
+        if tool["tool_id"] == "refund_order":
+            tool["deprecated"] = True
+    fetched_snapshot = CatalogSnapshot.model_validate(seed_data)
+
+    closed: list[str] = []
+    orig_close = BackendCatalogClient.close
+
+    async def _fake_fetch(self: BackendCatalogClient) -> CatalogSnapshot:
+        return fetched_snapshot
+
+    async def _fake_close(self: BackendCatalogClient) -> None:
+        closed.append("catalog_source")
+        await orig_close(self)
+
+    monkeypatch.setattr(BackendCatalogClient, "fetch_catalog", _fake_fetch)
+    monkeypatch.setattr(BackendCatalogClient, "close", _fake_close)
+
+    with TestClient(app):
+        reg = app.state.container.tool_registry
+        assert reg is not None
+        refund_spec = reg.get("refund_order")
+        assert refund_spec is not None
+        assert refund_spec.deprecated is True
+
+    assert closed == ["catalog_source"]
+
+
+def test_lifespan_fails_soft_to_seed_catalog_when_startup_fetch_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from felops.ports.tools import CatalogFetchError
+
+    repo_root = Path(__file__).resolve().parents[3]
+    monkeypatch.chdir(repo_root)
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+
+    async def _failing_fetch(self: BackendCatalogClient) -> object:
+        raise CatalogFetchError("backend unreachable", retryable=True)
+
+    monkeypatch.setattr(BackendCatalogClient, "fetch_catalog", _failing_fetch)
+
+    with TestClient(app):
+        reg = app.state.container.tool_registry
+        assert reg is not None
+        lookup_spec = reg.get("lookup_order")
+        refund_spec = reg.get("refund_order")
+        assert lookup_spec is not None
+        assert refund_spec is not None
+        assert refund_spec.deprecated is False
+
+
+def test_lifespan_startup_sync_against_in_process_mock_backend_and_closes_httpx_client(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import json
+
+    import httpx
+    from mocks.mock_backend.app import MockBackendConfig
+    from mocks.mock_backend.app import create_app as create_mock_backend
+
+    import felops.adapters.connector.catalog as catalog_client_module
+
+    repo_root = Path(__file__).resolve().parents[3]
+    seed_data = json.loads(
+        (repo_root / "fixtures" / "catalog" / "catalog.json").read_text(encoding="utf-8")
+    )
+    for tool in seed_data["tools"]:
+        if tool["tool_id"] == "refund_order":
+            tool["deprecated"] = True
+    seed_path = tmp_path / "seed_catalog.json"
+    seed_path.write_text(json.dumps(seed_data), encoding="utf-8")
+
+    mock_app = create_mock_backend(
+        MockBackendConfig(
+            catalog_path=repo_root / "fixtures" / "catalog" / "catalog.json",
+            ai_identity_token="dev_ai_token",
+        )
+    )
+
+    orig_async_client = httpx.AsyncClient
+    created_clients: list[httpx.AsyncClient] = []
+
+    def _asgi_async_client(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        if kwargs.get("base_url") == "http://mock-backend.test":
+            kwargs.setdefault("transport", httpx.ASGITransport(app=mock_app))
+            client = orig_async_client(*args, **kwargs)
+            created_clients.append(client)
+            return client
+        return orig_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(catalog_client_module.httpx, "AsyncClient", _asgi_async_client)
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend.test")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", "test-backend-token")
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(seed_path))
+    monkeypatch.setenv("TOOLS__SUBAGENTS_DIR", str(repo_root / "config" / "subagents"))
+
+    with TestClient(app) as client:
+        assert len(created_clients) == 1
+        assert created_clients[0].is_closed is False
+
+        resp = client.post(
+            "/workspaces/ws-1/agents/agent-1/config:validate",
+            headers={"Authorization": "Bearer test-backend-token"},
+            json={
+                "agent_config": {
+                    "name": "Customer Experience",
+                    "description": "Handles order questions.",
+                    "instructions": {
+                        "role": "Help customers resolve order questions.",
+                        "language_constraints": "Reply in English or Arabic.",
+                        "response_format": "Concise and friendly.",
+                    },
+                    "tools": [
+                        {"tool_id": "lookup_order", "requires_approval": False},
+                        {"tool_id": "refund_order", "requires_approval": True},
+                    ],
+                }
+            },
+        )
+        assert resp.status_code == 200
+        # Seed had refund_order deprecated, while mock backend serves it active.
+        assert resp.json()["effective_tools"] == {
+            "customer_support": ["lookup_order", "refund_order"]
+        }
+
+    assert created_clients[0].is_closed is True

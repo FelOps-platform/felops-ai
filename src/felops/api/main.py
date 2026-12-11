@@ -5,9 +5,11 @@ from fastapi import FastAPI
 
 from felops.api.knowledge_sources import router as knowledge_sources_router
 from felops.api.routes.agents import router as agents_router
+from felops.api.routes.catalog import router as catalog_router
 from felops.api.routes.events import router as events_router
 from felops.api.routes.messages import router as messages_router
 from felops.app.container import init_container
+from felops.services.catalog_sync import sync_catalog_on_startup
 
 
 @asynccontextmanager
@@ -24,13 +26,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
             # AsyncExitStack runs callbacks LIFO: message_service shuts down first
             # (cancels in-flight jobs), then the EventBus closes its SSE streams,
-            # then knowledge_sources, embedding, vector_store and connector close.
+            # then knowledge_sources, embedding, vector_store, connector and
+            # catalog_source close.
             for adapter in reversed(
                 (
                     container.knowledge_sources,
                     container.embedding,
                     container.vector_store,
                     container.connector,
+                    container.catalog_source,
                 )
             ):
                 close_fn = getattr(adapter, "close", None)
@@ -38,6 +42,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     stack.push_async_callback(close_fn)
             stack.push_async_callback(container.event_bus.close)
             stack.push_async_callback(container.message_service.shutdown)
+            await sync_catalog_on_startup(container.catalog_source, container.tool_registry)
             yield
     finally:
         app.state.container = None
@@ -51,6 +56,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Felops AI", lifespan=lifespan)
 app.include_router(knowledge_sources_router)
 app.include_router(agents_router)
+app.include_router(catalog_router)
 app.include_router(messages_router)
 app.include_router(events_router)
 
