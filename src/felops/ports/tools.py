@@ -8,7 +8,7 @@ strict ``ports | domain`` import contract.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from felops.domain.agent import DEFAULT_AUDIENCE, AgentConfig, AgentRef
@@ -27,10 +27,23 @@ ToolEventSink = Callable[[EventType, dict[str, Any]], None]
 
 @runtime_checkable
 class ToolRegistryPort(Protocol):
-    """Read-only catalog copy plus per-sub-agent effective tool sets (§4.1)."""
+    """Local catalog copy plus per-sub-agent effective tool sets (§4.1, §4.3)."""
 
     @property
     def catalog(self) -> CatalogSnapshot: ...
+
+    @property
+    def subagent_ids(self) -> frozenset[str]:
+        """Return the set of registered sub-agent identifiers."""
+        ...
+
+    def predefined_tool_ids(self, sub_agent_id: str) -> frozenset[str] | None:
+        """Return ``P_s`` for *sub_agent_id*, or ``None`` if unknown (internal only)."""
+        ...
+
+    def apply_catalog(self, payload: Mapping[str, object] | CatalogSnapshot) -> None:
+        """Validate and atomically replace the local catalog copy (§4.3)."""
+        ...
 
     def get(self, tool_id: str) -> ToolSpec | None:
         """Return the catalog entry for *tool_id*, or ``None`` when absent."""
@@ -55,6 +68,30 @@ class ToolRegistryPort(Protocol):
         ...
 
 
+class CatalogFetchError(Exception):
+    """Raised when pulling the global catalog from the Backend fails (§4.3, §7)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = False,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+        self.status_code = status_code
+
+
+@runtime_checkable
+class CatalogSource(Protocol):
+    """Outbound source for pulling the full Backend catalog snapshot (§7)."""
+
+    async def fetch_catalog(self) -> CatalogSnapshot:
+        """Fetch and validate the full system catalog; raises ``CatalogFetchError`` on failure."""
+        ...
+
+
 @runtime_checkable
 class ToolExecutor(Protocol):
     """Runs one already-authorised call and reports ``tool.*`` events."""
@@ -71,4 +108,10 @@ class ToolExecutor(Protocol):
         ...
 
 
-__all__ = ["ToolEventSink", "ToolExecutor", "ToolRegistryPort"]
+__all__ = [
+    "CatalogFetchError",
+    "CatalogSource",
+    "ToolEventSink",
+    "ToolExecutor",
+    "ToolRegistryPort",
+]

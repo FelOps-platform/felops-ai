@@ -40,7 +40,8 @@ felops-ai/
 │   │   ├── 2.4-graph-v2/           # brief.md, plan.md (Graph v2 tool-calling loop)
 │   │   ├── 2.6-events-retrieval-tool-envelope/  # plan.md (live tool.* streaming & full §7.2 envelopes)
 │   │   ├── 2.7-document-parsers/   # brief.md, plan.md (Part 1 PDF #152, Part 2 DOCX #156)
-│   │   └── 2.8-web-url-parser/     # brief.md, plan.md (Web URL parser #157)
+│   │   ├── 2.8-web-url-parser/     # brief.md, plan.md (Web URL parser #157)
+│   │   └── 2.10-catalog-sync/      # brief.md, plan.md (catalog sync: PUT /catalog + startup pull)
 │   ├── project-context.md          # verified technical state on dev
 │   └── tree.txt                    # repository structure map (this file)
 │
@@ -71,12 +72,12 @@ felops-ai/
     │   ├── policy.py               # P2·2.3 — PolicyEvaluator (§4 Policy, §5.1)
     │   ├── prompts.py              # P0·0.4 — PromptStore
     │   ├── retrieval.py            # P1·1.4 — RetrievalStrategy
-    │   ├── tools.py                # P2·2.4 — ToolRegistryPort, ToolExecutor, ToolEventSink
+    │   ├── tools.py                # P2·2.4, P2·2.10 — ToolRegistryPort (apply_catalog, subagent_ids, predefined_tool_ids), CatalogSource, CatalogFetchError, ToolExecutor
     │   └── vector.py               # P0·0.5 — VectorStore
     │   # grows: guardrails P4 · rerank P8 · subagents P9 · service Protocols (planner, verifier, conversation)
     │
     ├── adapters/                   # vendor SDKs live here only. Swap = new subfolder + config line.
-    │   ├── connector/              # P1·1.10, #148 — backend.py (BackendConnector REST /internal/.../tools/call)
+    │   ├── connector/              # P1·1.10, #148, P2·2.10 — backend.py (BackendConnector REST /internal/.../tools/call), catalog.py (BackendCatalogClient GET /catalog?full=true)
     │   ├── embedding/              # P1·1.2 — tei.py (async TEI BGE-M3 client)
     │   ├── ingestion/              # P1·1.3, #152, #156, #157 — fetcher.py (HttpSourceFetcher), _markdown.py, _pdf_config.py, pdf_parser.py, _pdf_layout.py, _docx_config.py, docx_parser.py, _docx_layout.py, _url_config.py, url_parser.py, vision.py, image_store.py, chunker.py
     │   ├── llm/                    # P0·0.7 — litellm.py, _common.py · vllm P8
@@ -86,6 +87,7 @@ felops-ai/
     │
     ├── services/                   # the §4 modules. Import ports + domain only.
     │   │                           # services reach each other only through port Protocols, wired in the container.
+    │   ├── catalog_sync.py         # P2·2.10 — fail-soft startup sync, apply_catalog_update, missing/deprecated P warnings
     │   ├── event_bus.py            # P1·1.8 — in-process per-conversation EventBus
     │   ├── executor.py             # P2·2.2 — Executor v0 (Connector + ToolRegistry + tool.* events)
     │   ├── ingestion/              # P1·1.3, #152 — pipeline.py (IngestionPipeline), text.py (normalization & hashing)
@@ -94,7 +96,7 @@ felops-ai/
     │   ├── model_gateway.py        # P0 — one provider, direct (plan §5 map) · v1 P5 · tiers P8
     │   ├── policy.py               # P2·2.3 / P3·3.3 — PolicyEngine v1 (allowlist + requires_approval, §4 Policy)
     │   ├── retrieval/              # P1·1.4 — dense.py (DenseRetriever)
-    │   └── tool_registry.py        # P2·2.1, P2·2.5 — ToolRegistry (catalog copy, predefined P, effective_for, recompute)
+    │   └── tool_registry.py        # P2·2.1, P2·2.5, P2·2.10 — ToolRegistry (catalog copy, pinned reads, predefined P, effective_for, recompute)
     │   # grows: planner, verifier P3 · memory, conversation, guardrails P4 · subagents P9
     │
     ├── orchestrator/               # LangGraph (§6). Imports ports + domain ONLY — enforced.
@@ -113,15 +115,15 @@ felops-ai/
     │   # grows: planner, approval_gate P3 · guardrails_out, memory_writer P4 · sub_agent_selector P10 (§6.6 seam)
     │
     ├── app/                        # composition root (Factory §5.3). ONLY place importing adapters.
-    │   ├── container.py            # P0, #152, P2·2.4 — wire graph, ingestion, connectors, and tools
+    │   ├── container.py            # P0, #152, P2·2.4, P2·2.10 — wire graph, ingestion, connectors, tools, late catalog_source
     │   └── settings.py             # Pydantic settings merging config/default.yaml, .env, and __ env overrides
     │   # grows: webhooks P3 · startup P5
     │
     ├── api/                        # thin FastAPI transport (§7). No logic.
-    │   ├── main.py                 # P0 — app factory, lifespan, /health
+    │   ├── main.py                 # P0, P2·2.10 — app factory, lifespan (startup catalog sync), /health
     │   ├── deps.py                 # P0, P2·2.5 — get_workspace_context, verify_backend_identity, get_tool_registry (§2.3)
     │   ├── knowledge_sources.py    # P1·1.9, #151 — POST/GET /workspaces/{workspace_id}/knowledge-sources
-    │   ├── routes/                 # agents.py (config:validate P2·2.5), events.py (SSE P1·1.8), messages.py (202+job_id P1·1.7)
-    │   └── schemas/                # agents.py, messages.py — §7.1 Pydantic request/response models
+    │   ├── routes/                 # agents.py (config:validate P2·2.5), catalog.py (PUT /catalog P2·2.10), events.py (SSE P1·1.8), messages.py (202+job_id P1·1.7)
+    │   └── schemas/                # agents.py, catalog.py (catalog push P2·2.10), messages.py — §7.1 Pydantic request/response models
     │
     └── observability/              # reserved for §3 tracing & structured logging

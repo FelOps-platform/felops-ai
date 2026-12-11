@@ -187,7 +187,7 @@ class CatalogSnapshot(BaseModel, frozen=True):
     (§4.1 inv. 5, §4.3).  The side-effect class comes from ``effect_summary``.
     """
 
-    tools: tuple[ToolSpec, ...]
+    tools: tuple[ToolSpec, ...] = Field(min_length=1)
 
     @model_validator(mode="before")
     @classmethod
@@ -291,9 +291,7 @@ class ToolCallRequest(BaseModel, frozen=True):
         return self
 
     @classmethod
-    def from_spec(
-        cls, spec: ToolSpec, scope: ExecutionScope, call: ToolCall
-    ) -> ToolCallRequest:
+    def from_spec(cls, spec: ToolSpec, scope: ExecutionScope, call: ToolCall) -> ToolCallRequest:
         """Bind a proposed call to its validated catalog ``ToolSpec``.
 
         Upstream deprecation filtering belongs to ``ToolRegistry`` (task 2.1);
