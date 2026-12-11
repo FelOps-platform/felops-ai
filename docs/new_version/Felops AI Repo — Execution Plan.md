@@ -78,17 +78,17 @@
 
 | ID | Task | Module (§) | Own | Days | Dep | Done when |
 | --- | --- | --- | --- | --- | --- | --- |
-| 3.1 | Postgres checkpointer (includes the run's `agent_config`) | §6.5, §3 | A | 2 | 2.4 | State survives restart |
-| 3.2 | `approval_gate`: `interrupt()`, params snapshot, `params_hash`, `effect_summary` templates | §6.5, §8.2 | A | 4 | 3.1 | Run pauses |
+| 3.1 | Shared Postgres setup (pool, migrations) + checkpointer with run `agent_config` | Design §3, §6.5 | A | 3 | 2.4 | Pool/migrations ready; state survives restart |
+| 3.2 | `approval_gate`: generate `approval_id`, snapshot call, `interrupt()`, emit `approval.required` | Design §6.5, §8.2; Contract §5.1 | A | 4 | 3.1 | Run pauses with `approval_id` |
 | 3.3 | Policy v1: `requires_approval` rule | §4 Policy | C | 1 | 2.3 | Returns require\_approval |
-| 3.4 | POST `/workspaces/{workspace_id}/approvals/{id}/decision` (with `agent_config`) → resume task; check hash, TTL, effective set | §7.1, §6.5 | D | 3 | 3.2 | Resume executes |
-| 3.5 | Jobs table, GET `/workspaces/{workspace_id}/jobs/{id}`, `waiting_approval` | §2.2 | D | 3 | 1.7 | Status correct |
+| 3.4 | Approval decision & resume endpoint + post-approval `tool_failed` check | Design §6.5, §7.1; Contract §5.2 | D | 3 | 3.2, 3.5 | Resume executes; failure hands off |
+| 3.5 | Jobs table (+ `approval_id` lookup), `GET .../jobs/{id}`, `waiting_approval` | Design §2.2; Contract §8 | D | 3 | 1.7, 3.1 | Status correct |
 | 3.6 | Idempotency ledger (Postgres) in executor for all tool calls | §4 Executor | C | 3 | 2.2 | Duplicate calls return stored execution |
 | 3.7 | Tool outcome handling: process rich Backend execution results (succeeded/failed, data, error) | §4 Executor | C | 3 | 2.1 | Success and error paths |
-| 3.8 | Planner v0: up to 2 steps over effective tools, step and time caps | §4 Planner | A | 4 | 2.4 | `plan.created` |
+| 3.8 | Planner v0: up to 2 steps, caps, + failed-step `tool_failed` check | Design §4 Planner, §6.5 | A | 4 | 2.4 | `plan.created`; failed step hands off |
 | 3.9 | Tool failure path: straight to `handoff=tool_failed` on Backend error | §6.5 | A | 2 | 3.7 | Agent never claims success |
-| 3.10 | Webhook sender to mock backend (`job.completed`, `approval.required`) | §7.1 | D | 2 | 3.5 | Sink receives |
-| 3.11 | Ingestion status machine, retry with fresh `ref`, delete, purge by agent (vectors + `ImageStore.delete_source` extracted images), S3 fetch rules, content-hash dedupe | §8.5 | B | 4 | 2.7 | Failed source retries |
+| 3.10 | Webhook sender to Backend (all Contract §9 webhooks; `usage.recorded` wired in `5.4`) | Design §7.1; Contract §2, §9 | D | 2 | 3.5 | Sink receives |
+| 3.11 | Ingestion status machine (Postgres), retry, delete, agent purge & dedupe | Design §2.2, §8.5; Contract §6.2–6.3; ADR-0007 | B | 4 | 2.7, 2.8, 3.1, 3.10 | Failed source retries; webhooks sent |
 | 3.12 | Chunking v1: heading-aware | §8.5 | B | 3 | 3.11 | Headings in metadata |
 
 ### P4 — Config, modes, preview · 07/12 → 20/12
@@ -101,12 +101,12 @@
 | 4.2 | Conversation Manager: modes, human\_control forward-only, `active_sub_agent_id` constant | §4, §6.4 | A | 3 | 3.1 | Agent silent in takeover |
 | 4.3 | POST `/workspaces/{workspace_id}/conversations/{id}/mode` | §7.1 | A | 1 | 4.2 | Mode switches |
 | 4.4 | Events table with `seq`, `Last-Event-ID` replay, GET `/trace` | §2.2, §7.1 | D | 3 | 2.6 | Replay after reconnect |
-| 4.5 | `/workspaces/{workspace_id}/agents/{id}/preview`: write tools mocked, reads live | §7.1 | C | 3 | 2.2 | No side effects |
+| 4.5 | Preview SSE endpoint (`effect_summary` mocking rule) | Design §4.3, §7.1; Contract §7, §8 | C | 3 | 2.4 | No side effects |
 | 4.6 | Guardrails v1: injection regex, output language and forbidden-content checks | §4 Guardrails | A | 3 | 1.5 | Test set blocked |
 | 4.7 | Router v1: small-LLM intent | §6.3 | A | 2 | 4.2 | 90% on test set |
 | 4.8 | Memory v0: window + rolling summary, `memory_writer` node | §4 Memory | B | 4 | 1.5 | Multi-turn context kept |
 | 4.9 | Arabic normalization (diacritics, alef/yā) | §8.5 | B | 2 | 3.12 | Test passes |
-| 4.10 | `config:validate` full: `unknown_tool`, `tool_removed`, `tool_unreachable`, `effective_tools` | §7.1, §4.1 | C | 3 | 2.5 | Report correct |
+| 4.10 | `config:validate` full + runtime unknown-tool catalog reconcile & `config.warning` | Design §4.1, §7.1; Contract §8, §9 | C | 3 | 2.5, 2.10 | Report & warnings correct |
 
 ### P5 — MVP build-out · 21/12 → 10/01 (feature freeze 10/01)
 
@@ -117,11 +117,11 @@
 | 5.1 | Hybrid retrieval: Qdrant sparse BM25 + RRF | §4 Retriever | B | 5 | 4.9 | Beats dense on eval |
 | 5.2 | Demo console: chat, trace, approvals, KB upload, action toggles | §7.2, §8 | D | 6 | 3.4, 4.4 | Full flow in browser |
 | 5.3 | Handoff paths: low\_confidence, tool\_failed, `connector_not_connected`, assistance requested | §6.5 | A | 3 | 4.2 | All four trigger |
-| 5.4 | Model Gateway v1: retry, fallback provider, `usage.recorded` | §4 Gateway | C | 4 | 0.7 | Fallback on forced failure |
+| 5.4 | Model Gateway v1: retry, fallback, `usage.recorded` (SSE + webhook) | Design §4 Gateway; Contract §9 | C | 4 | 0.7, 3.10 | Fallback on forced failure |
 | 5.5 | Output guardrail loop: regenerate once, fixed fallback | §6.4 | A | 2 | 4.6 | Violation handled |
 | 5.6 | Demo dataset: 2 workspaces, AR+EN KB, scripted scenarios | §8.2 | B | 3 | 3.12 | Reset script works |
 | 5.7 | E2E scenario tests in CI (§8.2 steps 1–11) | §4 Evaluation | C | 4 | 3.10 | Green nightly |
-| 5.8 | Startup recovery: resume `running` jobs from the stored request, re-run `processing` sources | §2.2 | C | 2 | 3.5 | Kill test passes |
+| 5.8 | Startup recovery: resume `running` jobs, re-run `processing` sources | Design §2.2 | C | 2 | 3.5, 3.11 | Kill test passes |
 | 5.9 | Cross-workspace leakage test v0 (2 workspaces) | §2.3 | B | 2 | 5.6 | Zero leaks |
 | 5.10 | Latency pass: time to first token, caches | §2.2 | A | 3 | 5.5 | First token under 3 s |
 
@@ -161,10 +161,10 @@ Simple → upgrades → final. Phase in brackets.
 | Module | Simple | Upgrades | Final |
 | --- | --- | --- | --- |
 | Model Gateway | One provider, direct (P0) | Retry, fallback, usage (P5) | Tier routing, vLLM (P8) → ModelPolicy, budget (P9) |
-| Embedding | BGE-M3 local (P1) | – | Alt adapter (P10) |
+| Embedding | BGE-M3 via external TEI (P1) | – | Alt adapter (P10) |
 | Vector store | Qdrant dense, scoped by `NameSpace.workspace_id` (P1) | Sparse vectors (P5) | Dedicated collection (P9), pgvector adapter (P10) |
 | Retriever | Dense (P1) | Hybrid + RRF (P5) | Rerank, per-agent strategy (P8) |
-| Ingestion | Text/TXT, fixed chunks (P1) | PDF/DOCX/URL (P2) → status, retry, dedupe, heading chunks (P3) → Arabic normalization (P4) | Per-source-type chunking (P8) |
+| Ingestion | Text/TXT, fixed chunks (P1) | PDF/DOCX/URL (P2) → status, retry, dedupe, heading chunks (P3) → Arabic normalization (P4) → ImageStore adapter (P7) | Per-source-type chunking (P8) |
 | Prompt Registry | File templates by `sub_agent_id` (P0–P1) | General templates for all nodes, tool block slots, content-hash tracing (P4) | CI eval gating on prompt diffs, Git rollback (P8) |
 | Planner | Direct tool call (P2) | Up to 2 steps (P3) | Multi-step, deps, replan (P7) |
 | Tool Registry | `effective_tools` function (P1) | Manifest + `effective_for` + catalog sync (P2) → recompute + validate (P4) | Zero out-of-set gate in eval (P8) |
@@ -177,7 +177,7 @@ Simple → upgrades → final. Phase in brackets.
 | Jobs and events | asyncio + in-process bus (P1) | Jobs table (P3) → events table, replay (P4) → recovery (P5) | Backoff retries (P7) |
 | Evaluation | Recall@k seed (P2) | E2E scenarios in CI (P5) | Full suites, Ragas, CI gate (P8) |
 | Observability | JSON logs (P0) | Trace events (P4) | Langfuse (P8) |
-| Isolation | Workspace filter (P1) | Leakage test, 2 workspaces (P5) | CI contract test: retrieval, memory, cache (P9) |
+| Isolation | Workspace filter (P1) | Leakage test, 2 workspaces (P5) | CI contract test: retrieval, memory, cache, ImageStore (P9) |
 | Sub-agent seams | `AgentRef` constant (P0) | Persona and tool keys per sub-agent (P4) | Registry + billing sub-agent (P9) → selector, third sub-agent, handoff (P10) |
 | Cross-sub-agent handoff | Handoff to human (P5) | Thread pinning (P10) | Sub-agent switch with context (P10) |
 
@@ -189,11 +189,11 @@ Simple → upgrades → final. Phase in brackets.
 | P0 | Domain types, skeleton graph | Vector/embedding ports, fixtures | Connector port, mock backend | Repo, CI, compose, LLM adapter |
 | P1 | Graph v1, persona | Qdrant, embeddings, ingestion, retriever | Backend connector + mock `tools/call`, `effective_tools` | Messages API, SSE, sources API |
 | P2 | Graph v2 (tools) | PDF/DOCX/URL, eval seed | Tool Registry, executor, policy | Per-request config, catalog sync, events |
-| P3 | Checkpoint, approval gate, planner | Status machine, chunking v1 | Ledger, outcome handling, policy v1 | Decision API, jobs, webhooks |
+| P3 | Checkpoint, approval gate, planner | Status machine, chunking v1 | Ledger, policy v1 | Decision API, jobs, webhooks |
 | P4 | Modes, guardrails v1, router | Memory v0, Arabic normalization | Preview, validate | Prompt templates, events table |
 | P5 | Handoffs, output loop, latency | Hybrid, demo data, leakage test | Gateway v1, E2E tests, recovery | Demo console |
 | P6 | Approval and takeover hardening | AR+EN quality check | Failure drills, load | Clean install, demo script |
-| P7 | Runtime reliability | API and platform tests | Planner v1, tuning | Long-term memory |
+| P7 | Runtime reliability | API/platform tests, ImageStore adapter | Planner v1, tuning | Long-term memory |
 | P8 | Gateway v2, tool evals | Langfuse, CI eval, prompt gate | τ calibration, dataset | Rerank, chunking, retrieval evals |
 | P9 | ModelPolicy, policy chain, billing sub-agent | Leakage check, contract review | Guardrails v2, red team, registry | Isolation CI, dedicated collection, effective-set tests |
 | P10 | Third sub-agent, handoff, load test | Docs, OpenAPI, runbook, API fields | Selector node, pinning | Protocol tests, adapters, sub-agent evals |
@@ -223,11 +223,12 @@ The three weeks before the freeze (P5) are the slip buffer for the MVP.
 | 7.3 | Crash-recovery test: kill during run, resume from checkpoint | §2.2 | A | 2 | 7.2 | Test in CI |
 | 7.4 | Ledger redelivery tests (all tool calls), webhook retries | §4 Executor | A | 2 | 3.6 | No duplicates on redelivery |
 | 7.5 | Backend Tool Connector: HTTP client pooling, timeouts, `202 running` resilience | §4 Backend Tool Connector | A | 3 | 2.2 | Timeout test passes |
-| 7.6 | Tool outcome resilience test suite: cover error handling and handoffs for every action | §4 Executor | A | 3 | 3.7 | All 6 actions covered; failures handled gracefully |
-| 7.7 | Planner v1: multi-step, dependencies, replan on failure | §4 Planner | C | 6 | 3.8 | 3-step plan runs |
+| 7.6 | Tool outcome resilience test suite: error handling & handoffs across all actions | Design §4 Executor, §6.5 | A | 3 | 2.4, 5.3 | All 6 actions covered; failures handled gracefully |
+| 7.7 | Planner v1: multi-step, dependencies, safe replanning | Design §4 Planner, §6.5 | C | 6 | 3.8 | 3-step plan runs |
 | 7.8 | Reasoner and router tuning from demo failures | §6.2 | C | 3 | 7.1 | Backlog items closed |
 | 7.9 | Long-term memory facts, workspace-scoped | §4 Memory | D | 5 | 4.8 | Fact recalled next day |
-| 7.10 | Idempotency keys to Postgres, `Last-Event-ID` tests | §2.2 | B | 3 | 4.4 | Survives restart |
+| 7.10 | HTTP `Idempotency-Key` store to Postgres, `Last-Event-ID` tests | Design §2.2; Contract §3.1 | B | 3 | 4.4 | Survives restart |
+| 7.11 | Production `ImageStore` adapter (S3 / MinIO or Postgres), swap by config | Design §2.3, §5.2; ADR-0007 | B | 3 | 3.11 | Swap passes isolation & ingestion tests |
 
 ### P8 — Quality · 21/02 → 20/03
 
@@ -235,7 +236,7 @@ The three weeks before the freeze (P5) are the slip buffer for the MVP.
 
 | ID | Task | Module (§) | Own | Days | Dep | Done when |
 | --- | --- | --- | --- | --- | --- | --- |
-| 8.1 | Reranker bge-reranker-v2-m3 in thread pool | §3, §4 Retriever | D | 4 | 5.1 | MRR up on eval |
+| 8.1 | Reranker adapter: external TEI (`bge-reranker-v2-m3`) / Cohere | Design §3, §4 Retriever; ADR-0007 | D | 4 | 5.1 | MRR up on eval |
 | 8.2 | Retrieval strategy per agent via config | §5.2 | D | 2 | 8.1 | Switch by config |
 | 8.3 | Chunking per source type | §8.5 | D | 3 | 3.12 | Eval not worse |
 | 8.4 | Retrieval eval suite: Recall@k, MRR, nDCG, Ragas groundedness | §4 Evaluation | D | 4 | 2.9 | Report generated |
@@ -255,14 +256,14 @@ The three weeks before the freeze (P5) are the slip buffer for the MVP.
 | --- | --- | --- | --- | --- | --- | --- |
 | 9.1 | Guardrails v2: Presidio PII, injection classifier, groundedness | §4 Guardrails | C | 5 | 4.6 | Eval pass |
 | 9.2 | Red-team set (50 attacks), fix gaps | §4 Guardrails | C | 3 | 9.1 | 95% blocked |
-| 9.3 | Isolation contract test in CI: retrieval, memory, cache | §2.3 | D | 4 | 5.9 | Zero leaks |
+| 9.3 | Isolation contract test in CI: retrieval, memory, cache, `ImageStore` | Design §2.3; ADR-0002, ADR-0007 | D | 4 | 5.9 | Zero leaks |
 | 9.4 | Dedicated-collection option (enterprise) | §2.3 | D | 3 | 9.3 | Config switch works |
-| 9.5 | ModelPolicy: providers, local-only flag, budget cap | §2.3 | A | 4 | 8.8 | Cap blocks calls |
-| 9.6 | Policy chain: amount threshold, rate limit | §4 Policy | A | 3 | 3.3 | Rules tested |
+| 9.5 | `ModelPolicy`: providers, `local-only` (incl. `ingestion.vision`), budget cap | Design §2.3; ADR-0007 | A | 4 | 8.8 | Cap & local-only block calls |
+| 9.6 | Policy chain: config-driven thresholds & rate limits (confirm no AI policy floor before P9) | Design §4 Policy, §4.1; Contract §3.1 | A | 3 | 3.3 | Rules tested |
 | 9.7 | Output cross-workspace leakage check | §4 Guardrails | B | 2 | 9.3 | Planted leak caught |
 | 9.8 | Review AI↔backend contract: catalog and config sync, workspace path scoping trust | §7, §10 | B | 3 | 3.10 | Findings fixed |
-| 9.9 | SubAgentRegistry, file manifest loader, `sub_agents` config field, StaticResolver reads the agent's default sub-agent | §4, §5.1, §7.1 | C | 4 | 4.2 | Two manifests load; config picks one |
-| 9.10 | `billing` sub-agent (external): manifest P=\[0,1,3,5\], persona templates, mock billing actions | §4.1, §4.2 | A | 4 | 9.9 | Agent set to billing uses its own persona and tools only |
+| 9.9 | `SubAgentRegistry` & `StaticResolver` ports + `sub_agents` config field | Design §4, §5.1, §7.1 | C | 4 | 4.2 | Two manifests load; config picks one |
+| 9.10 | `billing` sub-agent (external): manifest, persona templates, mock actions | Design §4.1, §4.2 | A | 4 | 9.9 | Agent set to billing uses its own persona and tools only |
 | 9.11 | Effective-set tests with two real sub-agents (§4.1 propagation table) | §4.1 inv. 7 | D | 3 | 9.10 | All table cases pass; support cannot call billing-only tools |
 
 ### P10 — Multi-sub-agent and completion · 11/04 → 29/04
@@ -275,7 +276,7 @@ The three weeks before the freeze (P5) are the slip buffer for the MVP.
 | 10.2 | Thread pinning: `Thread.active_sub_agent_id`, `agent_ref` pinned in checkpoint, resume skips selection | §6.6, §4 Conversation Manager | C | 2 | 10.1 | Resume keeps the sub-agent |
 | 10.3 | Third external sub-agent `sales`: manifest, predefined tool ids, persona templates, mock actions | §4.1, §4.2 | A | 3 | 9.10 | Agent set to sales uses its own persona and tools only |
 | 10.4 | Cross-sub-agent handoff: explicit switch mid-thread with summary and plan context, `handoff.requested` reason `sub_agent_switch`, pending approvals revoked | §6.6, §6.5 | A | 4 | 10.2, 10.3 | Support → billing keeps context; no stale approval runs |
-| 10.5 | API and events: `sub_agents` list, `effective_tools` map per sub-agent, `sub_agent_id` in every event and usage record, console sub-agent badge | §7.1, §7.2 | B | 3 | 10.1 | Fields visible in console |
+| 10.5 | Multi-sub-agent API, `effective_tools` map, `usage.recorded` attribution, console badge | Design §7.1, §7.2 | B | 3 | 10.1 | Fields visible in console |
 | 10.6 | Sub-agent evals: routing accuracy across 3 sub-agents, per-sub-agent tool calls (zero out-of-set), cross-sub-agent leakage | §4 Evaluation, §6.6 | D | 4 | 10.1, 10.3, 8.5 | Gates green in CI; billing-only tools unreachable from support |
 | 10.7 | pgvector adapter + alt embedding adapter, swap by config | §5.2 | D | 4 | 1.1 | Swap passes eval |
 | 10.8 | Contract test suite per Protocol, all adapters | §5 | D | 3 | 10.7 | Green in CI |
@@ -305,7 +306,7 @@ Slipped tasks first. Stretch only if P10 exit is met and eval is green. P7 and P
 | Mock drifts from real backend | Generate mocks from the §7 OpenAPI. Contract tests. One short sync with backend each week. Contract-test the catalog entry and `agent_config` first. |
 | LLM outage or cost at demo | Fallback provider (P5), recorded video, capped budget, cached demo run. |
 | Weak Arabic quality | Eval set from P2, normalization P4, hybrid P5, spot check P6. |
-| Slow BGE-M3 or reranker | Thread pool, batching, embedding cache, hosted fallback adapter. |
+| Slow BGE-M3 or reranker | External TEI scaling, batching, embedding cache, hosted fallback adapter. |
 | Integration debt from late merges | Trunk-based work. E2E in CI from P1, nightly from P5. |
 | One member out | Rotation from P7, pair review on every module, short module docs. |
 | Presentation date moves | Freeze stays 3 weeks before. Shift P5 and P6 only. |
@@ -339,7 +340,7 @@ Each advanced step has its basic step in an earlier phase.
 | Hybrid retrieval (P5) | Dense retriever (P1) | ✔ |
 | Rerank (P8) | Hybrid (P5) | ✔ |
 | Planner v1 (P7) | Planner v0 (P3) | ✔ |
-| Tool outcome resilience (P7) | Outcome handling (P3) | ✔ |
+| Tool outcome resilience (P7) | Executor v0 (P2), Handoffs (P5) | ✔ |
 | Executor backoff, redelivery (P7) | Ledger (P3), executor v0 (P2) | ✔ |
 | Gateway v2 (P8) | v1 (P5), v0 (P0) | ✔ |
 | ModelPolicy (P9) | Gateway v2 (P8) | ✔ |
