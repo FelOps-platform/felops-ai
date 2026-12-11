@@ -939,7 +939,7 @@ async def test_http_source_fetcher_enforces_total_timeout_on_slowloris_stream():
     assert err.value.retryable is True
 
 
-@pytest.mark.parametrize("kind", [SourceType.URL, SourceType.TEXT])
+@pytest.mark.parametrize("kind", [SourceType.TEXT])
 async def test_http_source_fetcher_rejects_unsupported_source_type_before_network(kind):
     called = False
 
@@ -1444,3 +1444,494 @@ async def test_pipeline_docx_unsupported_type_and_large_text_offload_and_control
     assert result.status is IngestionStatus.READY
     assert result.chunks == 13
     assert store.upsert_calls == 1
+
+
+def _chunked_stream(payload: bytes, chunk_size: int = 16) -> httpx.AsyncByteStream:
+    class _Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for offset in range(0, len(payload), chunk_size):
+                yield payload[offset : offset + chunk_size]
+
+    return _Stream()
+
+
+@pytest.mark.parametrize("content_type", ["text/html; charset=utf-8", "application/xhtml+xml"])
+async def test_http_source_fetcher_url_happy_path_strips_fragment_and_sends_headers(
+    content_type,
+):
+    seen_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": content_type},
+            content=b"<html><body><h1>Policy</h1></body></html>",
+        )
+
+    fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(handler),
+        resolver=_public_resolver,
+        url_user_agent="CustomAgent/2.0",
+    )
+    fetched = await fetcher.fetch(
+        "https://docs.example.com/policy#refunds", source_type=SourceType.URL
+    )
+    assert b"<h1>Policy</h1>" in fetched
+    assert len(seen_requests) == 1
+    req = seen_requests[0]
+    assert "#" not in str(req.url)
+    assert req.headers["user-agent"] == "CustomAgent/2.0"
+    assert req.headers["accept-encoding"] == "gzip, deflate"
+    assert "text/html" in req.headers["accept"]
+
+
+async def test_http_source_fetcher_url_allows_non_utf8_and_rejects_non_html():
+    ar_cp1256 = "<html><body><h1>سياسة</h1></body></html>".encode("windows-1256")
+    fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                headers={"content-type": "text/html; charset=windows-1256"},
+                content=ar_cp1256,
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    assert await fetcher.fetch("https://example.com/ar", source_type=SourceType.URL) == ar_cp1256
+
+    for bad_ct in ("application/pdf", "application/json", "text/plain", "application/octet-stream"):
+        bad_fetcher = HttpSourceFetcher(
+            allowed_content_types=frozenset({bad_ct}),
+            transport=httpx.MockTransport(
+                lambda r, ct=bad_ct: httpx.Response(
+                    200, headers={"content-type": ct}, content=b"<html></html>"
+                )
+            ),
+            resolver=_public_resolver,
+        )
+        with pytest.raises(IngestionError) as err:
+            await bad_fetcher.fetch("https://example.com/page", source_type=SourceType.URL)
+        assert err.value.code is IngestionErrorCode.FETCH_FAILED
+
+
+async def test_http_source_fetcher_separates_url_and_file_host_policies():
+    # File allowlist + file private override do not block public URLs or unlock private IPs for URL.
+    def resolver(host, port, **kwargs):
+        if host == "s3.internal":
+            return [(None, None, None, None, ("10.0.0.5", port))]
+        return [(None, None, None, None, ("93.184.216.34", port))]
+
+    fetcher = HttpSourceFetcher(
+        allowed_hosts=frozenset({"s3.internal"}),
+        allow_private_hosts=frozenset({"s3.internal"}),
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200, headers={"content-type": "text/html"}, content=b"<p>ok</p>"
+            )
+        ),
+        resolver=resolver,
+    )
+    assert await fetcher.fetch("https://public.example.org/docs", source_type=SourceType.URL)
+    with pytest.raises(IngestionError) as err:
+        await fetcher.fetch("https://s3.internal/docs", source_type=SourceType.URL)
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+    with pytest.raises(IngestionError) as file_err:
+        await fetcher.fetch("https://public.example.org/a.txt", source_type=SourceType.TXT)
+    assert file_err.value.code is IngestionErrorCode.FETCH_FAILED
+
+    # url_allowed_hosts and url_allow_private_hosts govern URL only.
+    url_locked = HttpSourceFetcher(
+        url_allowed_hosts=frozenset({"allowed.example."}),
+        url_allow_private_hosts=frozenset({"allowed.example"}),
+        url_require_https=False,
+        require_https=True,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200, headers={"content-type": "text/html"}, content=b"<p>ok</p>"
+            )
+        ),
+        resolver=lambda *a, **k: [(None, None, None, None, ("10.0.0.9", 80))],
+    )
+    assert await url_locked.fetch("http://ALLOWED.EXAMPLE./help", source_type=SourceType.URL)
+    with pytest.raises(IngestionError) as blocked_url:
+        await url_locked.fetch("http://other.example/help", source_type=SourceType.URL)
+    assert blocked_url.value.code is IngestionErrorCode.FETCH_FAILED
+    with pytest.raises(IngestionError) as blocked_txt:
+        await url_locked.fetch("http://allowed.example/a.txt", source_type=SourceType.TXT)
+    assert blocked_txt.value.code is IngestionErrorCode.FETCH_FAILED
+
+    with pytest.raises(ValueError, match="url_allow_private_hosts"):
+        HttpSourceFetcher(
+            url_allowed_hosts=frozenset({"only.example"}),
+            url_allow_private_hosts=frozenset({"other.example"}),
+        )
+    with pytest.raises(ValueError, match="max_url_bytes"):
+        HttpSourceFetcher(max_url_bytes=True)
+    with pytest.raises(ValueError, match="url_max_redirects"):
+        HttpSourceFetcher(url_max_redirects=-1)
+    with pytest.raises(ValueError, match="url_user_agent"):
+        HttpSourceFetcher(url_user_agent="   ")
+
+
+async def test_http_source_fetcher_url_follows_relative_and_multi_hop_redirects():
+    hops: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hops.append(str(request.url))
+        if request.url.path == "/start":
+            return httpx.Response(301, headers={"location": "/middle?a=1#frag"})
+        if request.url.path == "/middle":
+            return httpx.Response(308, headers={"location": "https://www.example.com/final"})
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html"},
+            content=b"<html><body><h1>Done</h1></body></html>",
+        )
+
+    fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(handler),
+        resolver=_public_resolver,
+    )
+    body = await fetcher.fetch("https://example.com/start", source_type=SourceType.URL)
+    assert b"<h1>Done</h1>" in body
+    assert hops == [
+        "https://example.com/start",
+        "https://example.com/middle?a=1",
+        "https://www.example.com/final",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("setup_mode", "url_require_https"),
+    [
+        ("private_ip", True),
+        ("dns_private", True),
+        ("loop", True),
+        ("too_many", True),
+        ("missing_location", True),
+        ("unsupported_304", True),
+        ("downgrade_http", False),
+    ],
+)
+async def test_http_source_fetcher_url_rejects_unsafe_and_invalid_redirects(
+    setup_mode, url_require_https
+):
+    called_hosts: list[str] = []
+
+    def resolver(host, port, **kwargs):
+        if host == "rebind.example":
+            return [(None, None, None, None, ("10.0.0.4", port))]
+        return [(None, None, None, None, ("93.184.216.34", port))]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called_hosts.append(request.url.host)
+        path = request.url.path
+        if setup_mode == "private_ip":
+            return httpx.Response(
+                302, headers={"location": "https://127.0.0.1/admin?token=SECRET_LOC"}
+            )
+        if setup_mode == "dns_private":
+            return httpx.Response(302, headers={"location": "https://rebind.example/secret"})
+        if setup_mode == "loop":
+            target = "/b" if path == "/a" else "/a"
+            return httpx.Response(302, headers={"location": target})
+        if setup_mode == "too_many":
+            step = int(path.strip("/") or "0") + 1
+            return httpx.Response(302, headers={"location": f"/{step}"})
+        if setup_mode == "missing_location":
+            return httpx.Response(302, headers={"location": "   "})
+        if setup_mode == "unsupported_304":
+            return httpx.Response(304)
+        if setup_mode == "downgrade_http":
+            return httpx.Response(301, headers={"location": "http://example.com/insecure"})
+        raise AssertionError("unexpected mode")
+
+    fetcher = HttpSourceFetcher(
+        url_require_https=url_require_https,
+        url_max_redirects=2,
+        transport=httpx.MockTransport(handler),
+        resolver=resolver,
+    )
+    start = "https://example.com/a" if setup_mode == "loop" else "https://example.com/0"
+    with pytest.raises(IngestionError) as err:
+        await fetcher.fetch(start, source_type=SourceType.URL)
+    assert err.value.code is IngestionErrorCode.FETCH_FAILED
+    assert err.value.retryable is False
+    assert "SECRET_LOC" not in str(err.value)
+    assert "127.0.0.1" not in called_hosts
+    assert "rebind.example" not in called_hosts
+
+
+async def test_http_source_fetcher_url_allows_http_to_https_upgrade_when_http_enabled():
+    hops: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hops.append(str(request.url))
+        if request.url.scheme == "http":
+            return httpx.Response(301, headers={"location": "https://example.com/secure"})
+        return httpx.Response(200, headers={"content-type": "text/html"}, content=b"<p>ok</p>")
+
+    fetcher = HttpSourceFetcher(
+        url_require_https=False,
+        transport=httpx.MockTransport(handler),
+        resolver=_public_resolver,
+    )
+    fetched = await fetcher.fetch("http://example.com/start", source_type=SourceType.URL)
+    assert fetched == b"<p>ok</p>"
+    assert hops == ["http://example.com/start", "https://example.com/secure"]
+
+
+async def test_http_source_fetcher_url_streaming_gzip_and_deflate_and_bomb_protection():
+    import gzip
+    import zlib
+
+    plain = b"<html><body><h1>Help</h1><p>" + (b"policy " * 20) + b"</p></body></html>"
+    gz = gzip.compress(plain)
+    zl = zlib.compress(plain)
+    raw_comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    raw_df = raw_comp.compress(plain) + raw_comp.flush()
+
+    for encoding, wire in [("gzip", gz), ("x-gzip", gz), ("deflate", zl), ("deflate", raw_df)]:
+        fetcher = HttpSourceFetcher(
+            max_url_bytes=1024,
+            transport=httpx.MockTransport(
+                lambda r, enc=encoding, data=wire: httpx.Response(
+                    200,
+                    headers={"content-type": "text/html", "content-encoding": enc},
+                    stream=_chunked_stream(data, chunk_size=11),
+                )
+            ),
+            resolver=_public_resolver,
+        )
+        assert await fetcher.fetch("https://example.com/doc", source_type=SourceType.URL) == plain
+
+    # Gzip decompression bomb: small compressed wire bytes expanding beyond max_url_bytes.
+    bomb_wire = gzip.compress(b"A" * 5000)
+    assert len(bomb_wire) < 200
+    bomb_fetcher = HttpSourceFetcher(
+        max_url_bytes=200,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "gzip"},
+                stream=_chunked_stream(bomb_wire, chunk_size=16),
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as bomb_err:
+        await bomb_fetcher.fetch("https://example.com/bomb", source_type=SourceType.URL)
+    assert bomb_err.value.code is IngestionErrorCode.VALIDATION_ERROR
+
+    # Truncated/corrupt gzip stream -> FETCH_FAILED (retryable=False).
+    for bad_wire in (b"not-gzip", gz[:-4]):
+        corrupt_fetcher = HttpSourceFetcher(
+            max_url_bytes=1024,
+            transport=httpx.MockTransport(
+                lambda r, data=bad_wire: httpx.Response(
+                    200,
+                    headers={"content-type": "text/html", "content-encoding": "gzip"},
+                    stream=_chunked_stream(data, chunk_size=8),
+                )
+            ),
+            resolver=_public_resolver,
+        )
+        with pytest.raises(IngestionError) as bad_err:
+            await corrupt_fetcher.fetch("https://example.com/corrupt", source_type=SourceType.URL)
+        assert bad_err.value.code is IngestionErrorCode.FETCH_FAILED
+        assert bad_err.value.retryable is False
+
+    # Chained or unsupported encodings are rejected before streaming.
+    for bad_enc in ("gzip, gzip", "br", "zstd"):
+        enc_fetcher = HttpSourceFetcher(
+            transport=httpx.MockTransport(
+                lambda r, enc=bad_enc: httpx.Response(
+                    200,
+                    headers={"content-type": "text/html", "content-encoding": enc},
+                    content=b"unused",
+                )
+            ),
+            resolver=_public_resolver,
+        )
+        with pytest.raises(IngestionError) as enc_err:
+            await enc_fetcher.fetch("https://example.com/enc", source_type=SourceType.URL)
+        assert enc_err.value.code is IngestionErrorCode.FETCH_FAILED
+        assert enc_err.value.retryable is False
+
+
+async def test_http_source_fetcher_url_dns_total_timeout_failover_and_compression_edge_cases():
+    import asyncio
+    import gzip
+    import zlib
+
+    # 1. Initial slow DNS is bounded by total_timeout_seconds.
+    async def slow_dns(host, port, **kwargs):
+        await asyncio.sleep(0.2)
+        return [(None, None, None, None, ("93.184.216.34", port))]
+
+    dns_fetcher = HttpSourceFetcher(
+        timeout_seconds=1.0,
+        total_timeout_seconds=0.05,
+        resolver=slow_dns,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200, headers={"content-type": "text/html"}, content=b"<p>ok</p>"
+            )
+        ),
+    )
+    with pytest.raises(IngestionError) as dns_err:
+        await dns_fetcher.fetch("https://example.com/", source_type=SourceType.URL)
+    assert dns_err.value.code is IngestionErrorCode.FETCH_FAILED
+    assert dns_err.value.retryable is True
+
+    # 2. Dual-stack failover continues past httpx.ConnectTimeout on the first IP.
+    class _FailoverClient:
+        attempts: list[str] = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def build_request(self, method, url, headers=None, extensions=None):
+            return httpx.Request(method, url, headers=headers, extensions=extensions)
+
+        async def send(self, request, stream=True):
+            _FailoverClient.attempts.append(request.url.host)
+            if len(_FailoverClient.attempts) == 1:
+                raise httpx.ConnectTimeout("v6 timeout")
+            return httpx.Response(
+                200, headers={"content-type": "text/html"}, content=b"<p>v4 ok</p>"
+            )
+
+    import felops.adapters.ingestion.fetcher as fetcher_mod
+
+    orig_async_client = fetcher_mod.httpx.AsyncClient
+    fetcher_mod.httpx.AsyncClient = lambda *a, **kw: _FailoverClient()  # type: ignore[assignment]
+    try:
+        failover_fetcher = HttpSourceFetcher(
+            resolver=lambda *a, **k: [
+                (None, None, None, None, ("2606:2800:220:1:248:1893:25c8:1946", 443)),
+                (None, None, None, None, ("93.184.216.34", 443)),
+            ],
+        )
+        assert (
+            await failover_fetcher.fetch("https://example.com/", source_type=SourceType.URL)
+            == b"<p>v4 ok</p>"
+        )
+        assert len(_FailoverClient.attempts) == 2
+    finally:
+        fetcher_mod.httpx.AsyncClient = orig_async_client
+
+    # 3. 200 OK + Content-Encoding: gzip with 0-byte body -> FETCH_FAILED (not empty_content).
+    empty_gz_fetcher = HttpSourceFetcher(
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "gzip"},
+                stream=_chunked_stream(b"", chunk_size=1),
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as empty_gz_err:
+        await empty_gz_fetcher.fetch("https://example.com/empty-gz", source_type=SourceType.URL)
+    assert empty_gz_err.value.code is IngestionErrorCode.FETCH_FAILED
+    assert empty_gz_err.value.retryable is False
+
+    # 4. Concatenated multi-member gzip decodes every member and enforces total cap.
+    part1, part2 = b"<h1>Part1</h1>", b"<p>Part2</p>"
+    multi_gz = gzip.compress(part1) + gzip.compress(part2)
+    for split_size in (len(multi_gz), len(gzip.compress(part1)), 7):
+        multi_fetcher = HttpSourceFetcher(
+            max_url_bytes=1024,
+            transport=httpx.MockTransport(
+                lambda r, sz=split_size: httpx.Response(
+                    200,
+                    headers={"content-type": "text/html", "content-encoding": "gzip"},
+                    stream=_chunked_stream(multi_gz, chunk_size=sz),
+                )
+            ),
+            resolver=_public_resolver,
+        )
+        assert (
+            await multi_fetcher.fetch("https://example.com/multi", source_type=SourceType.URL)
+            == part1 + part2
+        )
+
+    multi_bomb = gzip.compress(b"A" * 150) + gzip.compress(b"B" * 150)
+    bomb_multi_fetcher = HttpSourceFetcher(
+        max_url_bytes=200,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "gzip"},
+                stream=_chunked_stream(multi_bomb, chunk_size=32),
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as multi_bomb_err:
+        await bomb_multi_fetcher.fetch("https://example.com/multi-bomb", source_type=SourceType.URL)
+    assert multi_bomb_err.value.code is IngestionErrorCode.VALIDATION_ERROR
+
+    # 5. Raw deflate split with a 1-byte first chunk still succeeds.
+    raw_plain = b"<html><body><h1>Split</h1><p>Raw deflate 1-byte chunk.</p></body></html>"
+    raw_comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    raw_df = raw_comp.compress(raw_plain) + raw_comp.flush()
+    df_fetcher = HttpSourceFetcher(
+        max_url_bytes=1024,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "deflate"},
+                stream=_chunked_stream(raw_df, chunk_size=1),
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    fetched_df = await df_fetcher.fetch("https://example.com/raw-df", source_type=SourceType.URL)
+    assert fetched_df == raw_plain
+
+    # 6. Eager pre-expanded compressed MockTransport responses are rejected.
+    eager_gz_fetcher = HttpSourceFetcher(
+        max_url_bytes=1024,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "gzip"},
+                content=gzip.compress(b"<html><body>ok</body></html>"),
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    with pytest.raises(IngestionError) as eager_err:
+        await eager_gz_fetcher.fetch("https://example.com/eager", source_type=SourceType.URL)
+    assert eager_err.value.code is IngestionErrorCode.FETCH_FAILED
+
+    # 7. E2E pipeline rejects un-headered raw gzip body as parse_failed (no 20MB load_html bypass).
+    from felops.adapters.ingestion import TrafilaturaUrlParser
+
+    raw_gz_html = gzip.compress(
+        b"<html><body><main><h1>Bypass</h1>" + (b"<p>text</p>" * 300) + b"</main></body></html>"
+    )
+    bypass_fetcher = HttpSourceFetcher(
+        max_url_bytes=512,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(
+                200, headers={"content-type": "text/html"}, content=raw_gz_html
+            )
+        ),
+        resolver=_public_resolver,
+    )
+    pipe = pipeline(
+        text_fetcher=bypass_fetcher,
+        source_fetcher=bypass_fetcher,
+        parsers={SourceType.URL: TrafilaturaUrlParser()},
+        max_binary_bytes_by_type={SourceType.URL: 512},
+    )
+    res = await pipe.ingest(source(SourceType.URL, ref="https://example.com/bypass"))
+    assert res.status is IngestionStatus.FAILED
+    assert res.error is IngestionErrorCode.PARSE_FAILED

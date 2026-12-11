@@ -30,6 +30,7 @@ _DEFAULT_CATALOG_PATH = _REPO_ROOT / "fixtures" / "catalog" / "catalog.json"
 _DEFAULT_KB_DIR = _REPO_ROOT / "fixtures" / "kb"
 _ALLOWED_LOCALES = frozenset({"en", "ar"})
 _TEXT_FILE_SUFFIXES = frozenset({".txt", ".md", ".csv"})
+_HTML_FILE_SUFFIXES = frozenset({".html", ".htm"})
 _BINARY_MEDIA_TYPES = {
     ".pdf": "application/pdf",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -294,6 +295,8 @@ class _MockBackendState:
     def _resolve_kb_path(self, locale: str, filename: str) -> Path:
         if locale not in _ALLOWED_LOCALES:
             raise HTTPException(status_code=404, detail=f"unknown locale: {locale}")
+        if "\x00" in filename:
+            raise HTTPException(status_code=404, detail=f"unknown file: {locale}/{filename}")
         locale_root = (self.kb_dir / locale).resolve()
         candidate = (locale_root / filename).resolve()
         if not candidate.is_relative_to(locale_root):
@@ -309,6 +312,8 @@ class _MockBackendState:
             return PlainTextResponse(
                 path.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8"
             )
+        if suffix in _HTML_FILE_SUFFIXES:
+            return Response(content=path.read_bytes(), media_type="text/html; charset=utf-8")
         media_type = (
             _BINARY_MEDIA_TYPES.get(suffix)
             or mimetypes.guess_type(path.name)[0]

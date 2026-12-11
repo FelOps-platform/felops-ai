@@ -180,6 +180,7 @@ def init_container(
     fetcher: HttpSourceFetcher | None = None
     pdf_parser_config = None
     docx_parser_config = None
+    url_parser_config = None
     image_store_root = None
     if ingestion_enabled:
         fetch_settings = resolved_settings.ingestion.fetch
@@ -188,13 +189,20 @@ def init_container(
             max_bytes=fetch_settings.max_bytes,
             max_pdf_bytes=fetch_settings.max_pdf_bytes,
             max_docx_bytes=fetch_settings.max_docx_bytes,
+            max_url_bytes=fetch_settings.max_url_bytes,
             allowed_hosts=frozenset(fetch_settings.allowed_hosts) or None,
             allow_private_hosts=frozenset(fetch_settings.allow_private_hosts),
+            url_allowed_hosts=frozenset(fetch_settings.url_allowed_hosts) or None,
+            url_allow_private_hosts=frozenset(fetch_settings.url_allow_private_hosts),
             allowed_content_types=frozenset(fetch_settings.allowed_content_types),
             require_https=fetch_settings.require_https,
+            url_require_https=fetch_settings.url_require_https,
+            url_max_redirects=fetch_settings.url_max_redirects,
+            url_user_agent=fetch_settings.url_user_agent,
         )
         pdf_parser_config = resolved_settings.ingestion.pdf.to_pdf_parser_config()
         docx_parser_config = resolved_settings.ingestion.docx.to_docx_parser_config()
+        url_parser_config = resolved_settings.ingestion.url.to_url_parser_config()
         if image_store is None:
             image_store_root = resolved_settings.ingestion.image_store.resolve_root()
 
@@ -268,10 +276,12 @@ def init_container(
         assert fetcher is not None
         assert pdf_parser_config is not None
         assert docx_parser_config is not None
-        # Defer importing pdfplumber/pypdfium2/python-docx until ingestion is enabled.
+        assert url_parser_config is not None
+        # Defer importing pdfplumber/pypdfium2/python-docx/trafilatura until ingestion is enabled.
         from felops.adapters.ingestion.docx_parser import LightweightDocxParser
         from felops.adapters.ingestion.image_store import LocalFileImageStore
         from felops.adapters.ingestion.pdf_parser import LightweightPdfParser
+        from felops.adapters.ingestion.url_parser import TrafilaturaUrlParser
 
         fetch_settings = resolved_settings.ingestion.fetch
         resolved_image_store = (
@@ -292,27 +302,39 @@ def init_container(
             image_store=resolved_image_store,
             config=docx_parser_config,
         )
+        url_parser = TrafilaturaUrlParser(config=url_parser_config)
         ingestion = IngestionPipeline(
             resolved_embedding,
             resolved_vector_store,
             text_fetcher=fetcher,
             source_fetcher=fetcher,
-            parsers={SourceType.PDF: pdf_parser, SourceType.DOCX: docx_parser},
+            parsers={
+                SourceType.PDF: pdf_parser,
+                SourceType.DOCX: docx_parser,
+                SourceType.URL: url_parser,
+            },
             image_store=resolved_image_store,
             chunker=FixedSizeChunker(),
             max_bytes=fetch_settings.max_bytes,
-            max_binary_bytes=max(fetch_settings.max_pdf_bytes, fetch_settings.max_docx_bytes),
+            max_binary_bytes=max(
+                fetch_settings.max_pdf_bytes,
+                fetch_settings.max_docx_bytes,
+                fetch_settings.max_url_bytes,
+            ),
             max_binary_bytes_by_type={
                 SourceType.PDF: fetch_settings.max_pdf_bytes,
                 SourceType.DOCX: fetch_settings.max_docx_bytes,
+                SourceType.URL: fetch_settings.max_url_bytes,
             },
             max_extracted_chars=max(
                 resolved_settings.ingestion.pdf.max_extracted_chars,
                 resolved_settings.ingestion.docx.max_extracted_chars,
+                resolved_settings.ingestion.url.max_extracted_chars,
             ),
             max_extracted_chars_by_type={
                 SourceType.PDF: resolved_settings.ingestion.pdf.max_extracted_chars,
                 SourceType.DOCX: resolved_settings.ingestion.docx.max_extracted_chars,
+                SourceType.URL: resolved_settings.ingestion.url.max_extracted_chars,
             },
         )
 

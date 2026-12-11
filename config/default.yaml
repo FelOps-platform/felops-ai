@@ -36,7 +36,13 @@ ingestion:
     max_bytes: 1048576
     max_pdf_bytes: 20971520
     max_docx_bytes: 20971520
+    max_url_bytes: 5242880
     require_https: true
+    url_require_https: null
+    url_allowed_hosts: []
+    url_allow_private_hosts: []
+    url_max_redirects: 5
+    url_user_agent: "FelOpsBot/1.0"
   pdf:
     max_pages: 50
     max_extracted_chars: 2000000
@@ -61,6 +67,16 @@ ingestion:
     max_image_px: 2048
     max_image_pixels: 50000000
     max_images_per_doc: 20
+  url:
+    max_extracted_chars: 2000000
+    max_html_elements: 200000
+    include_tables: true
+    include_links: false
+    include_images: false
+    include_comments: false
+    favor_recall: false
+    favor_precision: false
+    prepend_title: true
   vision:
     timeout: 45.0
     max_tokens: 2048

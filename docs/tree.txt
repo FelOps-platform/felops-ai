@@ -39,7 +39,8 @@ felops-ai/
 │   ├── work/                       # active multi-slice task records (README.md)
 │   │   ├── 2.4-graph-v2/           # brief.md, plan.md (Graph v2 tool-calling loop)
 │   │   ├── 2.6-events-retrieval-tool-envelope/  # plan.md (live tool.* streaming & full §7.2 envelopes)
-│   │   └── 2.7-document-parsers/   # brief.md, plan.md (Part 1 PDF #152, Part 2 DOCX #156)
+│   │   ├── 2.7-document-parsers/   # brief.md, plan.md (Part 1 PDF #152, Part 2 DOCX #156)
+│   │   └── 2.8-web-url-parser/     # brief.md, plan.md (Web URL parser #157)
 │   ├── project-context.md          # verified technical state on dev
 │   └── tree.txt                    # repository structure map (this file)
 │
@@ -77,11 +78,11 @@ felops-ai/
     ├── adapters/                   # vendor SDKs live here only. Swap = new subfolder + config line.
     │   ├── connector/              # P1·1.10, #148 — backend.py (BackendConnector REST /internal/.../tools/call)
     │   ├── embedding/              # P1·1.2 — tei.py (async TEI BGE-M3 client)
-    │   ├── ingestion/              # P1·1.3, #152, #156 — fetcher.py (HttpSourceFetcher), _markdown.py, _pdf_config.py, pdf_parser.py, _pdf_layout.py, _docx_config.py, docx_parser.py, _docx_layout.py, vision.py, image_store.py, chunker.py
+    │   ├── ingestion/              # P1·1.3, #152, #156, #157 — fetcher.py (HttpSourceFetcher), _markdown.py, _pdf_config.py, pdf_parser.py, _pdf_layout.py, _docx_config.py, docx_parser.py, _docx_layout.py, _url_config.py, url_parser.py, vision.py, image_store.py, chunker.py
     │   ├── llm/                    # P0·0.7 — litellm.py, _common.py · vllm P8
     │   ├── prompts/                # P0·0.7, #147 — file_store.py (ADR-0006)
     │   └── vector/                 # P1·1.1 — qdrant.py (QdrantVectorStore)
-    │   # grows: url P2·2.8 · heading_chunker P3·3.12 · arabic_norm P4 · memory P4 · rerank P8 · guardrails P9
+    │   # grows: heading_chunker P3·3.12 · arabic_norm P4 · memory P4 · rerank P8 · guardrails P9
     │
     ├── services/                   # the §4 modules. Import ports + domain only.
     │   │                           # services reach each other only through port Protocols, wired in the container.
