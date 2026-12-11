@@ -7,7 +7,12 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True, slots=True)
 class UrlParserConfig:
-    """Configuration bounds and extraction options for ``TrafilaturaUrlParser``."""
+    """Configuration bounds and extraction options for ``TrafilaturaUrlParser``.
+
+    Note: when ``include_links`` or ``include_images`` is enabled, relative URLs
+    resolve against the sanitized submitted ``source.ref`` rather than a final
+    post-redirect URL because ``SourceFetcher`` returns fetched bytes only.
+    """
 
     max_extracted_chars: int = 2_000_000
     max_html_elements: int = 200_000

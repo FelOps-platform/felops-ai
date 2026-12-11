@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
+import logging
+import zlib
 from pathlib import Path
 
 import pytest
@@ -171,8 +174,9 @@ async def test_url_parser_title_prepend_and_toggle_options():
         b"<body><h1>FAQ</h1><p>Open 9-5 daily.</p></body></html>"
     )
     short_parsed = await TrafilaturaUrlParser().parse(short_matching_title, source=_source())
+    assert "# FAQ" in short_parsed.text
     short_lines = short_parsed.text.splitlines()
-    assert short_lines.count("FAQ") + short_lines.count("# FAQ") == 1
+    assert short_lines.count("# FAQ") == 1
 
     # include_links and include_images toggles are respected.
     with_links_images = await TrafilaturaUrlParser(
@@ -298,3 +302,157 @@ async def test_url_parser_produces_deterministic_hashes_across_workspaces_and_ru
     monkeypatch.setattr(asyncio, "to_thread", tracking_to_thread)
     await parser.parse(_EN_HTML, source=_source())
     assert called_via_to_thread is True
+
+
+@pytest.mark.asyncio
+async def test_url_parser_rejects_raw_compressed_payloads_with_parse_failed():
+    gz_html = gzip.compress(_EN_HTML)
+    comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    raw_df = comp.compress(_EN_HTML) + comp.flush()
+
+    parser = TrafilaturaUrlParser()
+    for payload in (gz_html, raw_df):
+        with pytest.raises(IngestionError) as err:
+            await parser.parse(payload, source=_source())
+        assert err.value.code is IngestionErrorCode.PARSE_FAILED
+        assert err.value.retryable is False
+
+
+@pytest.mark.asyncio
+async def test_url_parser_never_leaks_url_secrets_to_trafilatura_logs(
+    caplog: pytest.LogCaptureFixture,
+):
+    parser = TrafilaturaUrlParser()
+    secret_url = "https://user:pass@docs.example.com/private?token=SECRET_REF_VALUE#frag"
+    spa = (
+        b"<!doctype html><html><head><title>App</title></head>"
+        b'<body><div id="root"></div><script src="/app.js"></script></body></html>'
+    )
+    no_h1 = (
+        b"<!doctype html><html><head><title>Pricing</title></head>"
+        b"<body><main><p>Starter plan costs $29 monthly.</p></main></body></html>"
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="trafilatura"):
+        with pytest.raises(IngestionError) as spa_err:
+            await parser.parse(spa, source=_source(ref=secret_url))
+        assert spa_err.value.code is IngestionErrorCode.EMPTY_CONTENT
+        valid = await parser.parse(no_h1, source=_source(ref=secret_url))
+        assert "# Pricing" in valid.text
+        with_links = await TrafilaturaUrlParser(UrlParserConfig(include_links=True)).parse(
+            _EN_HTML, source=_source(ref=secret_url)
+        )
+        assert "[the FAQ]" in with_links.text
+
+    assert "SECRET_REF_VALUE" not in caplog.text
+    assert "user:pass" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_url_parser_decodes_windows_1256_arabic_without_meta_even_when_padded():
+    parser = TrafilaturaUrlParser()
+    short_ar = (
+        "<!doctype html><html><head><title>سياسة الاستبدال</title></head>"
+        "<body><main><h1>سياسة الاستبدال</h1>"
+        "<p>يمكن استبدال المنتجات غير المستخدمة خلال 14 يوما.</p>"
+        "</main></body></html>"
+    ).encode("windows-1256")
+    parsed_short = await parser.parse(short_ar, source=_source())
+    assert "# سياسة الاستبدال" in parsed_short.text
+    assert "يمكن استبدال المنتجات" in parsed_short.text
+
+    padded_ar = (
+        "<!doctype html><html><head><style>"
+        + ("a" * 5500)
+        + "</style></head><body><main><h1>سياسة الاستبدال</h1>"
+        "<p>يمكن استبدال المنتجات غير المستخدمة خلال 14 يوما من تاريخ الاستلام بسهولة.</p>"
+        "</main><script>"
+        + ("b" * 5500)
+        + "</script></body></html>"
+    ).encode("windows-1256")
+    parsed_padded = await parser.parse(padded_ar, source=_source())
+    assert "\ufffd" not in parsed_padded.text
+    assert "سياسة الاستبدال" in parsed_padded.text
+    assert "يمكن استبدال المنتجات" in parsed_padded.text
+
+
+@pytest.mark.asyncio
+async def test_url_parser_short_faq_strips_nav_and_handles_fences_and_h2_dedupe():
+    parser = TrafilaturaUrlParser()
+    short_faq = (
+        b"<html><head><title>Store Hours</title></head>"
+        b'<body><header><nav><a href="/">Home</a> <a href="/shop">Shop</a></nav></header>'
+        b"<main><article><h1>Store Hours</h1><p>Open daily 9am to 6pm GST.</p></article></main>"
+        b"<footer>Copyright 2026</footer></body></html>"
+    )
+    faq = await parser.parse(short_faq, source=_source())
+    assert "# Store Hours" in faq.text
+    assert "Home" not in faq.text
+    assert "Open daily 9am to 6pm GST." in faq.text
+
+    code_hash = (
+        b"<html><head><title>API Guide</title></head><body><main>"
+        b"<pre><code># Initialize client\nclient = FelOps()\n</code></pre>"
+        b"<p>Follow the setup instructions above to connect safely to the API.</p>"
+        b"</main></body></html>"
+    )
+    parsed_code = await parser.parse(code_hash, source=_source())
+    assert parsed_code.text.startswith("# API Guide\n\n")
+
+    h2_same = (
+        b"<html><head><title>Shipping Policy</title></head><body><main>"
+        b"<h2>Shipping Policy</h2>"
+        b"<p>Orders ship within 24 business hours across all regions.</p>"
+        b"</main></body></html>"
+    )
+    parsed_h2 = await parser.parse(h2_same, source=_source())
+    assert parsed_h2.text.count("Shipping Policy") == 1
+
+
+@pytest.mark.asyncio
+async def test_url_parser_exact_limits_options_and_metadata_recursion(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    with pytest.raises(ValueError, match="max_extracted_chars"):
+        UrlParserConfig(max_extracted_chars=True)
+    with pytest.raises(ValueError, match="max_html_elements"):
+        UrlParserConfig(max_html_elements=0)
+    with pytest.raises(ValueError, match="favor_recall"):
+        UrlParserConfig(favor_recall=True, favor_precision=True)
+
+    exact_html = b"<html><body><main><p>Exact boundary text body here.</p></main></body></html>"
+    baseline = await TrafilaturaUrlParser().parse(exact_html, source=_source())
+    exact_chars = len(baseline.text)
+    assert (
+        await TrafilaturaUrlParser(UrlParserConfig(max_extracted_chars=exact_chars)).parse(
+            exact_html, source=_source()
+        )
+    ).text == baseline.text
+    with pytest.raises(IngestionError) as char_err:
+        await TrafilaturaUrlParser(UrlParserConfig(max_extracted_chars=exact_chars - 1)).parse(
+            exact_html, source=_source()
+        )
+    assert char_err.value.code is IngestionErrorCode.VALIDATION_ERROR
+
+    no_tables = await TrafilaturaUrlParser(UrlParserConfig(include_tables=False)).parse(
+        _EN_HTML, source=_source()
+    )
+    assert "| Region |" not in no_tables.text
+
+    recall = await TrafilaturaUrlParser(UrlParserConfig(favor_recall=True)).parse(
+        _EN_HTML, source=_source()
+    )
+    assert "Eligibility Rules" in recall.text
+
+    import trafilatura as _trafilatura
+
+    def boom_metadata(*args, **kwargs):
+        raise RecursionError("deep metadata")
+
+    monkeypatch.setattr(_trafilatura, "extract_metadata", boom_metadata)
+    no_h1 = (
+        b"<html><head><title>T</title></head>"
+        b"<body><main><p>Plain body text without heading.</p></main></body></html>"
+    )
+    fallback = await TrafilaturaUrlParser().parse(no_h1, source=_source())
+    assert "Plain body text without heading." in fallback.text
