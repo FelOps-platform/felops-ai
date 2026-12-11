@@ -172,7 +172,7 @@ no PR. Open PRs are matched to tasks by the ID in their title.
 | 2.7 | PDF and DOCX parsers | Done ([brief](work/2.7-document-parsers/brief.md)) | [#29](https://github.com/FelOps-platform/felops-ai/issues/29) | [#152](https://github.com/FelOps-platform/felops-ai/pull/152), [#156](https://github.com/FelOps-platform/felops-ai/pull/156) |
 | 2.8 | Web URL parser | Done ([plan](work/2.8-web-url-parser/plan.md)) | [#30](https://github.com/FelOps-platform/felops-ai/issues/30) | [#157](https://github.com/FelOps-platform/felops-ai/pull/157) |
 | 2.9 | Retrieval eval seed | Not started | [#31](https://github.com/FelOps-platform/felops-ai/issues/31) | – |
-| 2.10 | Catalog sync | In review ([brief](work/2.10-catalog-sync/brief.md), [plan](work/2.10-catalog-sync/plan.md)) | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | – |
+| 2.10 | Catalog sync | In review ([brief](work/2.10-catalog-sync/brief.md), [plan](work/2.10-catalog-sync/plan.md)) | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | [#158](https://github.com/FelOps-platform/felops-ai/pull/158) |
 
 **P3, Approval and resume:** one done, one in review, nine not started, one superseded.
 
@@ -197,7 +197,7 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## In flight
 
-- **Open Phase 2/3 PRs:** the task 2.10 catalog-sync PR (in review; see the P2 table) and [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (task 3.6 idempotency ledger); see the tables above.
+- **Open Phase 2/3 PRs:** [#158](https://github.com/FelOps-platform/felops-ai/pull/158) (task 2.10 catalog sync) and [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (task 3.6 idempotency ledger); see the tables above.
 - **[#38](https://github.com/FelOps-platform/felops-ai/issues/38)** (task 3.7): a 27 November comment marks the Verifier v0 scope superseded
   because verification moved to the Backend ([ADR-0004](adr/ADR-0004-backend-owns-verification.md)).
 
