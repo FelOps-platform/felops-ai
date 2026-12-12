@@ -1220,6 +1220,14 @@ async def test_default_max_tool_steps_is_one_and_duplicate_same_turn_call_is_blo
     assert [call["callId"] for call in mock_app.state.mock_backend.tool_calls] == ["c1", "d1"]
     assert dup_res["policy_decision"].decision is PolicyDecision.DENY
     assert dup_res["policy_decision"].reason == "duplicate_tool_call"
+    final = next(
+        event.data
+        for event in dup_res["execution_trace"]
+        if event.event_type == EventType.MESSAGE_FINAL.value
+    )
+    assert "authorized" not in final["text"].lower()
+    assert "shipped" in final["text"]
+    assert "TRK8812" in final["text"]
 
 
 @pytest.mark.asyncio

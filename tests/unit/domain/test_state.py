@@ -339,6 +339,22 @@ class TestAgentState:
         assert state.workspace_id == "ws-1"
         assert state.agent_id == "ag-1"
 
+    def test_locale_defaults_to_english_and_accepts_api_locale_values(self):
+        assert AgentState(workspace_id="ws-1", agent_id="ag-1").locale == "en"
+        assert AgentState(workspace_id="ws-1", agent_id="ag-1", locale="ar").locale == "ar"
+        assert (
+            AgentState(workspace_id="ws-1", agent_id="ag-1", locale="ar-EG").locale
+            == "ar-EG"
+        )
+        assert (
+            AgentState(workspace_id="ws-1", agent_id="ag-1", locale="fr-CA").locale
+            == "fr-CA"
+        )
+
+    def test_locale_rejects_blank_values_like_the_api_schema(self):
+        with pytest.raises(ValidationError):
+            AgentState(workspace_id="ws-1", agent_id="ag-1", locale="  ")
+
     def test_v1_defaults(self):
         state = AgentState(workspace_id="ws-1", agent_id="ag-1")
         assert state.sub_agent_id == "customer_support"

@@ -252,6 +252,7 @@ async def test_initial_state_has_correct_fields() -> None:
         agent_id="agent-7",
         channel="whatsapp",
         content="Where is my order?",
+        locale="ar-EG",
         agent_config=cfg,
     )
     await _drain_tasks(service)
@@ -262,6 +263,7 @@ async def test_initial_state_has_correct_fields() -> None:
     assert turn_input["audience"] == DEFAULT_AUDIENCE
     assert turn_input["channel"] == "whatsapp"
     assert turn_input["conversation_id"] == "conv-99"
+    assert turn_input["locale"] == "ar-EG"
     assert turn_input["agent_config"] == cfg
     assert len(turn_input["messages"]) == 1
     assert isinstance(turn_input["messages"][0], HumanMessage)
@@ -282,6 +284,7 @@ async def test_turn_input_only_has_this_turns_fields() -> None:
         "audience",
         "channel",
         "conversation_id",
+        "locale",
         "agent_config",
         "effective_tools",
         "messages",
@@ -720,40 +723,42 @@ async def test_fenced_reasoner_output_emits_one_delta_matching_final(
 
 
 @pytest.mark.asyncio
-async def test_job_is_finished_before_message_final_and_allows_next_turn() -> None:
+async def test_job_is_running_when_message_final_is_published_then_allows_next_turn() -> None:
     final = TraceEvent(
         event_type=EventType.MESSAGE_FINAL.value,
         data={"text": "Finished."},
     )
+    allow_graph_to_finish = asyncio.Event()
 
     async def stream_then_pause(*_args, **_kwargs):
         yield ("updates", {"responder": {"execution_trace": [final]}})
-        await asyncio.sleep(0)
+        await allow_graph_to_finish.wait()
 
     service, graph = _make_service_graph(stream_then_pause)
 
-    async def submit_after_final():
+    async def observe_final():
         subscription = service.event_bus.subscribe("ws-1", "conv-1")
         try:
             async for event in subscription:
                 if event is not None and event.type is EventType.MESSAGE_FINAL:
-                    job_at_final = service.get_job("ws-1", event.job_id)
-                    next_job = await _submit(
-                        service,
-                        graph,
-                        idempotency_key="key-after-final",
-                    )
-                    return job_at_final, next_job
+                    job = service.get_job("ws-1", event.job_id)
+                    status_at_final = job.status if job is not None else None
+                    allow_graph_to_finish.set()
+                    return job, status_at_final
         finally:
             await subscription.aclose()
         raise AssertionError("message.final was not published.")
 
-    observer = asyncio.create_task(submit_after_final())
+    observer = asyncio.create_task(observe_final())
     await asyncio.sleep(0)
     first_job = await _submit(service, graph)
-    job_at_final, next_job = await asyncio.wait_for(observer, 1)
+    job_at_final, status_at_final = await asyncio.wait_for(observer, 1)
     assert job_at_final is first_job
-    assert job_at_final.status is JobStatus.DONE
+    assert status_at_final is JobStatus.RUNNING
+    await _drain_tasks(service)
+    assert first_job.status is JobStatus.DONE
+
+    next_job = await _submit(service, graph, idempotency_key="key-after-final")
     assert next_job.job_id != first_job.job_id
     await _drain_tasks(service)
     assert next_job.status is JobStatus.DONE

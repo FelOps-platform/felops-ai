@@ -9,8 +9,8 @@ guardrails, handoff state, route fallbacks, and the reasoner's grounded draft.
 
 Event emission (§7.2):
   - ``handoff.requested`` with ``{reason}`` is emitted **before** ``message.final``
-    whenever ``state.handoff`` is set.  Guardrails-blocked and task-fallback
-    branches carry no ``handoff`` in state and therefore do not emit this event.
+    whenever a handoff reason is set. Guardrails-blocked and task-fallback
+    branches carry no handoff reason and therefore do not emit this event.
   - ``message.final`` with ``{message_id, text, citations}`` is always emitted.
 
 Import rule: only ``felops.domain`` and ``felops.ports`` (plus ``langchain_core``,
@@ -19,6 +19,7 @@ Import rule: only ``felops.domain`` and ``felops.ports`` (plus ``langchain_core`
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from collections.abc import Callable
@@ -114,6 +115,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "I'm not authorized to perform that action for this agent.",
         "ar": "لست مخولًا بتنفيذ هذا الإجراء لهذا المساعد.",
     },
+    "duplicate_tool_result": {
+        "en": "Here is the result from the completed tool call: ",
+        "ar": "إليك نتيجة الإجراء المكتمل: ",
+    },
     "tool_invalid_args": {
         "en": (
             "I couldn't run that action because some required details were missing "
@@ -150,11 +155,23 @@ def _is_arabic_conversation(state: AgentState) -> bool:
         stripped_ids = _REFERENCE_ID_RE.sub("", text)
         if _LATIN_LETTER_RE.search(stripped_ids):
             return False
-    return False
+    locale = state.locale.lower()
+    return locale == "ar" or locale.startswith("ar-")
 
 
 def _tool_succeeded(state: AgentState) -> bool:
     return any((call.outcome or {}).get("status") == "succeeded" for call in state.turn_tool_calls)
+
+
+def _duplicate_tool_result(state: AgentState) -> str:
+    results: list[str] = []
+    for call in state.turn_tool_calls:
+        outcome = call.outcome or {}
+        if outcome.get("status") != "succeeded":
+            continue
+        data = json.dumps(outcome.get("data"), ensure_ascii=False, sort_keys=True, default=str)
+        results.append(f"{call.tool_id}: {data[:8000]}")
+    return "\n".join(results)
 
 
 def _localized(key: str, *, is_arabic: bool) -> str:
@@ -193,6 +210,11 @@ def _select_reply(
         if decision.decision is PolicyDecision.REQUIRE_APPROVAL:
             return _localized("approval_required", is_arabic=is_arabic), []
         if decision.decision is PolicyDecision.DENY:
+            if decision.reason == "duplicate_tool_call":
+                result = _duplicate_tool_result(state)
+                if result:
+                    return _localized("duplicate_tool_result", is_arabic=is_arabic) + result, []
+                return _localized("low_confidence", is_arabic=is_arabic), []
             key = "tool_invalid_args" if decision.reason == "invalid_arguments" else "tool_denied"
             return _localized(key, is_arabic=is_arabic), []
 
@@ -231,17 +253,31 @@ def make_responder_node(
         state and therefore emit only ``message.final``.
         """
         text, citations = _select_reply(state, llm_configured=llm_configured)
+        low_confidence_fallback = (
+            state.handoff is None
+            and llm_configured
+            and not (isinstance(state.draft_answer, str) and state.draft_answer.strip())
+            and text
+            == _localized(
+                "low_confidence",
+                is_arabic=_is_arabic_conversation(state),
+            )
+        )
+        handoff = (
+            state.handoff
+            or (HandoffReason.LOW_CONFIDENCE if low_confidence_fallback else None)
+        )
         message_id = str(uuid.uuid4())
         reply = AIMessage(content=text, id=message_id)
 
         trace_events: list[TraceEvent] = []
 
         # §7.2: emit handoff.requested before message.final on any human handoff.
-        if state.handoff is not None:
+        if handoff is not None:
             trace_events.append(
                 TraceEvent(
                     event_type=EventType.HANDOFF_REQUESTED.value,
-                    data={"reason": state.handoff.value},
+                    data={"reason": handoff.value},
                 )
             )
 
@@ -259,6 +295,7 @@ def make_responder_node(
         return {
             "messages": [reply],
             "execution_trace": trace_events,
+            "handoff": handoff,
         }
 
     return responder_node

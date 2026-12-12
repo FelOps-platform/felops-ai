@@ -19,7 +19,7 @@ from typing import Annotated, Any, Literal
 
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from felops.domain._freeze import FrozenDict, freeze_value
 from felops.domain.agent import (
@@ -49,6 +49,8 @@ from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.tools import ProposedToolCall
 from felops.domain.tools import ToolCall as ToolCall
+
+_Locale = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 # Supporting value objects
 
@@ -142,6 +144,7 @@ class AgentState(BaseModel):
     sub_agent_id: str = Field(default=DEFAULT_SUB_AGENT_ID, min_length=1)
     audience: Literal["external", "internal"] = DEFAULT_AUDIENCE
     channel: str = ""
+    locale: _Locale = "en"
     conversation_id: str = ""
     preview: bool = False
     agent_config: AgentConfig | None = None
