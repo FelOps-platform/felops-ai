@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Task 2.10 `#158` and Task 2.9 `#160`, 12 December 2026)
+## Verified technical state (updated for Task 3.1 in progress on `gamalosama1/3.1-task`, 12 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -47,27 +47,36 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   route fail-closed to `responder` until Task 3.2 `approval_gate` lands), and `executor` streams
   `tool.*` live via [`emit_to_stream`](../src/felops/orchestrator/stream_events.py) and loops
   successful calls back to `reasoner` or hands off on `TOOL_FAILED` / `CONNECTOR_NOT_CONNECTED`.
-- **Checkpoints:** `InMemorySaver` unless a checkpointer is injected. No code in `src/` reads
-  `DATABASE_URL` or opens Postgres, so the Postgres checkpointer (task 3.1) is not built.
-- **Wiring** ([`container.py`](../src/felops/app/container.py)): the file prompt store when the
-  prompts root exists, LiteLLM when a real key and provider are set, TEI embeddings and Qdrant when
-  their URLs are set, `BackendConnector` when `BACKEND__URL` and `AUTH__AI_IDENTITY_TOKEN` are set,
-  a dense retriever over embeddings/vector store, an ingestion pipeline (`HttpSourceFetcher`,
-  `LightweightPdfParser` over `pdfplumber` + `pypdfium2` and `LightweightDocxParser` over
-  `python-docx` + `lxml`, with `LocalFileImageStore` and optional `LiteLLMVisionClient`,
-  `TrafilaturaUrlParser` over `trafilatura`, plus
-  fixed-size chunker), `ToolRegistry` into `MessageService` and
-  `config:validate` when `tools.catalog_path` and `tools.subagents_dir` exist, and
-  `ToolRegistry` + `PolicyEngine` + `Executor` into `build_graph()` when `BACKEND__URL`
-  (which requires a valid `AUTH__AI_IDENTITY_TOKEN` at startup) and the seed catalog
-  (`tools.catalog_path` copied in [`Dockerfile`](../docker/Dockerfile)) are present.
-  `Container.catalog_source` is built late from the validated connector config, `lifespan` runs the
-  startup sync before serving, and the client is closed on shutdown. When
-  `BACKEND__URL` is omitted, the graph runs RAG-only without proposing unexecutable tools.
+- **Checkpoints** ([`adapters/postgres/`](../src/felops/adapters/postgres/), [`migrate.py`](../src/felops/app/migrate.py)):
+  `DatabaseSettings.checkpointer_backend` supports `auto`, `postgres`, and `memory`. `auto`
+  wires LangGraph's `AsyncPostgresSaver` (with `JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)`)
+  over the shared `PostgresPool` (`psycopg_pool.AsyncConnectionPool`) when `DATABASE__URL` or
+  `DATABASE_URL` is configured, and falls back to `InMemorySaver` otherwise. Forward-only SQL
+  migrations (`felops_schema_migrations`, advisory lock, SHA-256 checksum checks) run via
+  `uv run python -m felops.app.migrate` and on startup when enabled.
+- **Wiring** ([`container.py`](../src/felops/app/container.py), [`main.py`](../src/felops/api/main.py)):
+  the file prompt store when the prompts root exists, LiteLLM when a real key and provider are set,
+  TEI embeddings and Qdrant when their URLs are set, `PostgresPool` (`Container.postgres`) and
+  `AsyncPostgresSaver` when Postgres checkpointing is active (opened lazily and initialized via
+  `startup_container()`, with `postgres.close` pushed first onto `AsyncExitStack` so LIFO teardown
+  runs `message_service.shutdown()` before closing the pool), `BackendConnector` when
+  `BACKEND__URL` and `AUTH__AI_IDENTITY_TOKEN` are set, a dense retriever over embeddings/vector
+  store, an ingestion pipeline (`HttpSourceFetcher`, `LightweightPdfParser` over `pdfplumber` +
+  `pypdfium2` and `LightweightDocxParser` over `python-docx` + `lxml`, with `LocalFileImageStore`
+  and optional `LiteLLMVisionClient`, `TrafilaturaUrlParser` over `trafilatura`, plus fixed-size
+  chunker), `ToolRegistry` into `MessageService` and `config:validate` when `tools.catalog_path`
+  and `tools.subagents_dir` exist, and `ToolRegistry` + `PolicyEngine` + `Executor` into
+  `build_graph()` when `BACKEND__URL` (which requires a valid `AUTH__AI_IDENTITY_TOKEN` at startup)
+  and the seed catalog (`tools.catalog_path` copied in [`Dockerfile`](../docker/Dockerfile)) are
+  present. `Container.catalog_source` is built late from the validated connector config, `lifespan`
+  runs the startup sync before serving, and the client is closed on shutdown. When `BACKEND__URL`
+  is omitted, the graph runs RAG-only without proposing unexecutable tools.
 - **Settings** ([`settings.py`](../src/felops/app/settings.py)): priority is constructor arguments,
-  environment (nested with `__`), the root `.env`, then [`config/default.yaml`](../config/default.yaml)
+  environment (nested with `__`, plus flat `DATABASE_URL` fallback when `DATABASE__URL` is unset),
+  the root `.env`, then [`config/default.yaml`](../config/default.yaml)
   ([#145](https://github.com/FelOps-platform/felops-ai/pull/145)). Groups: `embedding`, `vector`,
-  `ingestion` (`fetch`, `pdf`, `docx`, `url`, `vision`, `image_store`), `llm`, `prompts`, `tools`, `auth`, `backend`.
+  `ingestion` (`fetch`, `pdf`, `docx`, `url`, `vision`, `image_store`), `llm`, `prompts`, `tools`,
+  `auth`, `backend`, `database`.
   `docker/.env` is read only by Compose and the [`Makefile`](../Makefile), never by the app.
 - **Prompts** ([`file_store.py`](../src/felops/adapters/prompts/file_store.py)): files under
   [`prompts/`](../prompts/) keyed by `sub_agent_id`, falling back to `prompts/platform/`; the version
@@ -186,11 +195,11 @@ was not read.
 | 2.9 | Retrieval eval seed | Done ([brief](work/2.9-retrieval-eval-seed/brief.md), [plan](work/2.9-retrieval-eval-seed/plan.md)) | [#31](https://github.com/FelOps-platform/felops-ai/issues/31) | [#160](https://github.com/FelOps-platform/felops-ai/pull/160) |
 | 2.10 | Catalog sync | Done ([brief](work/2.10-catalog-sync/brief.md), [plan](work/2.10-catalog-sync/plan.md)) | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | [#158](https://github.com/FelOps-platform/felops-ai/pull/158) |
 
-**P3, Approval and resume:** one done, one in review, nine not started, one superseded.
+**P3, Approval and resume:** one done, one in progress (`gamalosama1/3.1-task`), one in review, eight not started, one superseded.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
-| 3.1 | Postgres checkpointer | Not started | [#32](https://github.com/FelOps-platform/felops-ai/issues/32) | – |
+| 3.1 | Postgres checkpointer | In Progress ([brief](work/3.1-postgres-checkpointer/brief.md), [plan](work/3.1-postgres-checkpointer/plan.md)) | [#32](https://github.com/FelOps-platform/felops-ai/issues/32) | – |
 | 3.2 | `approval_gate` | Not started | [#33](https://github.com/FelOps-platform/felops-ai/issues/33) | – |
 | 3.3 | Policy v1: `requires_approval` | Done | [#34](https://github.com/FelOps-platform/felops-ai/issues/34) | [#133](https://github.com/FelOps-platform/felops-ai/pull/133) |
 | 3.4 | Approval decision endpoint | Not started | [#35](https://github.com/FelOps-platform/felops-ai/issues/35) | – |
@@ -234,8 +243,9 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
   history of 1000 events per conversation in memory; a restart wipes it and deltas are not retained,
   so durable `Last-Event-ID` replay is task 4.4.
 - **Catalog copy is volatile:** the synced catalog lives in `ToolRegistry._catalog` memory and falls
-  back to the seed file on restart. Contract §1 and design §4.3 describe a Postgres copy, but no
-  catalog table exists; persistence is a decision with task 3.1.
+  back to the seed file on restart. [ADR-0008](adr/ADR-0008-shared-postgres-pool-migrations-and-checkpointer.md)
+  defers Postgres catalog persistence for V1 because startup pull plus seed fallback is sufficient,
+  and flags Contract §1 and design §4.3 wording for Backend sync.
 - **Real Backend catalog shape unverified:** the [2.10 plan](work/2.10-catalog-sync/plan.md) records
   that Backend PR #13 exposed `GET /internal/catalog` with 7 fields and omitted templates, while the
   AI Service expects the 8-field `GET /catalog?full=true` shape. Whether the real Backend now matches

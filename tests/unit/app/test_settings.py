@@ -113,6 +113,18 @@ def test_loads_defaults_from_default_yaml() -> None:
     assert settings.ingestion.vision.max_concurrency == 3
     assert settings.ingestion.image_store.root == "data/ingested_images"
 
+    assert settings.database.url is None
+    assert settings.database.checkpointer_backend == "auto"
+    assert settings.database.min_size == 1
+    assert settings.database.max_size == 10
+    assert settings.database.connect_timeout == 10.0
+    assert settings.database.pool_timeout == 10.0
+    assert settings.database.statement_timeout_ms == 30_000
+    assert settings.database.max_idle == 300.0
+    assert settings.database.max_lifetime == 3600.0
+    assert settings.database.run_migrations_on_startup is True
+    assert settings.database.setup_checkpointer_on_startup is True
+
 
 def test_dotenv_and_env_override_yaml_defaults(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -271,6 +283,18 @@ def test_empty_env_preserves_yaml_defaults_and_whitespace_normalizes_to_none(
     assert settings.ingestion.vision.max_concurrency == 3
     assert settings.ingestion.image_store.root == "data/ingested_images"
 
+    assert settings.database.url is None
+    assert settings.database.checkpointer_backend == "auto"
+    assert settings.database.min_size == 1
+    assert settings.database.max_size == 10
+    assert settings.database.connect_timeout == 10.0
+    assert settings.database.pool_timeout == 10.0
+    assert settings.database.statement_timeout_ms == 30_000
+    assert settings.database.max_idle == 300.0
+    assert settings.database.max_lifetime == 3600.0
+    assert settings.database.run_migrations_on_startup is True
+    assert settings.database.setup_checkpointer_on_startup is True
+
 
 def test_prompts_resolve_root_supports_absolute_and_repo_relative_paths(
     tmp_path: Path,
@@ -367,6 +391,18 @@ def test_legacy_flat_env_names_are_ignored(monkeypatch: pytest.MonkeyPatch) -> N
     assert settings.ingestion.vision.timeout == 45.0
     assert settings.ingestion.vision.max_concurrency == 3
     assert settings.ingestion.image_store.root == "data/ingested_images"
+
+    assert settings.database.url is None
+    assert settings.database.checkpointer_backend == "auto"
+    assert settings.database.min_size == 1
+    assert settings.database.max_size == 10
+    assert settings.database.connect_timeout == 10.0
+    assert settings.database.pool_timeout == 10.0
+    assert settings.database.statement_timeout_ms == 30_000
+    assert settings.database.max_idle == 300.0
+    assert settings.database.max_lifetime == 3600.0
+    assert settings.database.run_migrations_on_startup is True
+    assert settings.database.setup_checkpointer_on_startup is True
 
 
 def test_ingestion_fetch_nested_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -918,3 +954,46 @@ def test_database_url_is_secret_str_and_never_leaks_on_serialization() -> None:
     assert "SUPER_SECRET_PW" not in repr(settings.database)
     assert "SUPER_SECRET_PW" not in str(settings.model_dump())
     assert "SUPER_SECRET_PW" not in settings.model_dump_json()
+
+
+def test_database_yaml_overrides_are_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    custom_yaml = tmp_path / "database_custom.yaml"
+    custom_yaml.write_text(
+        "embedding:\n"
+        "  model_id: BAAI/bge-m3\n"
+        "  dim: 1024\n"
+        "  batch_size: 32\n"
+        "  timeout: 30.0\n"
+        "  truncate: true\n"
+        "vector:\n"
+        "  collection_name: felops_knowledge\n"
+        "  timeout: 60\n"
+        "database:\n"
+        "  checkpointer_backend: memory\n"
+        "  min_size: 2\n"
+        "  max_size: 20\n"
+        "  connect_timeout: 5.5\n"
+        "  pool_timeout: 7.5\n"
+        "  statement_timeout_ms: 15000\n"
+        "  max_idle: 120.0\n"
+        "  max_lifetime: 1800.0\n"
+        "  run_migrations_on_startup: false\n"
+        "  setup_checkpointer_on_startup: false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FELOPS_CONFIG_PATH", str(custom_yaml))
+
+    settings = Settings(_env_file=None)
+
+    assert settings.database.checkpointer_backend == "memory"
+    assert settings.database.min_size == 2
+    assert settings.database.max_size == 20
+    assert settings.database.connect_timeout == 5.5
+    assert settings.database.pool_timeout == 7.5
+    assert settings.database.statement_timeout_ms == 15_000
+    assert settings.database.max_idle == 120.0
+    assert settings.database.max_lifetime == 1800.0
+    assert settings.database.run_migrations_on_startup is False
+    assert settings.database.setup_checkpointer_on_startup is False
