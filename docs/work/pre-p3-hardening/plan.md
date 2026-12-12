@@ -56,6 +56,8 @@ Statuses track the hardening workstream; this record ships with the PR, so the P
 | L5 | TEI accepts non-finite embedding components | Done (pending PR) |
 | L6 | Low-confidence fallback omits `handoff.requested` | Done (pending PR) |
 
+L3 is deferred to task 3.11 rather than delivered here.
+
 ### Deferred / not in this PR
 
 | ID | Finding | Owner |
