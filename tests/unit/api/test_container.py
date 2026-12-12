@@ -588,7 +588,9 @@ def test_init_container_wires_tool_registry_from_repo_defaults(
     monkeypatch.chdir(repo_root)
     container = init_container(settings=_unconfigured_settings(monkeypatch))
     assert isinstance(container.tool_registry, ToolRegistry)
-    assert container.message_service._tool_registry is container.tool_registry
+    # No BACKEND__URL means tools cannot run, so MessageService must not
+    # advertise them even though config:validate can still use the registry.
+    assert container.message_service._tool_registry is None
     assert container.tool_registry.get("lookup_order") is not None
 
 
@@ -1047,6 +1049,7 @@ def test_init_container_wires_tool_pipeline_when_backend_configured(
     assert isinstance(container.tool_registry, ToolRegistry)
     assert isinstance(container.policy_evaluator, PolicyEngine)
     assert isinstance(container.executor, Executor)
+    assert container.message_service._tool_registry is container.tool_registry
     assert captured["tool_registry"] is container.tool_registry
     assert captured["policy_evaluator"] is container.policy_evaluator
     assert captured["tool_executor"] is container.executor
@@ -1065,9 +1068,48 @@ def test_init_container_keeps_tools_unwired_on_graph_without_backend(
 
     assert isinstance(container.tool_registry, ToolRegistry)
     assert container.executor is None
+    assert container.message_service._tool_registry is None
     assert captured["tool_registry"] is None
     assert captured["policy_evaluator"] is None
     assert captured["tool_executor"] is None
+
+
+def test_config_validate_works_without_tools_wired(monkeypatch: pytest.MonkeyPatch) -> None:
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", "test-backend-token")
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(root / "fixtures/catalog/catalog.json"))
+    monkeypatch.setenv("TOOLS__SUBAGENTS_DIR", str(root / "config/subagents"))
+
+    with TestClient(app) as client:
+        container = app.state.container
+        assert container.tool_registry is not None
+        assert container.executor is None
+        assert container.message_service._tool_registry is None
+
+        resp = client.post(
+            "/workspaces/ws-1/agents/agent-1/config:validate",
+            headers={"Authorization": "Bearer test-backend-token"},
+            json={
+                "agent_config": {
+                    "name": "Customer Experience",
+                    "description": "Handles order questions.",
+                    "instructions": {
+                        "role": "Help customers resolve order questions.",
+                        "language_constraints": "Reply in English or Arabic.",
+                        "response_format": "Concise and friendly.",
+                    },
+                    "tools": [
+                        {"tool_id": "lookup_order", "requires_approval": False},
+                        {"tool_id": "refund_order", "requires_approval": True},
+                    ],
+                }
+            },
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["effective_tools"] == {
+        "customer_support": ["lookup_order", "refund_order"]
+    }
 
 
 def test_init_container_degrades_gracefully_when_seed_catalog_missing(

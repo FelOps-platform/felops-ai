@@ -357,7 +357,10 @@ def init_container(
         message_service=MessageService(
             graph,
             event_bus=resolved_event_bus,
-            tool_registry=resolved_tool_registry,
+            # Keep the registry on the container for config:validate, but hide it
+            # from MessageService when the graph cannot execute tools so
+            # checkpointed effective_tools stay empty in RAG-only mode.
+            tool_registry=resolved_tool_registry if tools_wired else None,
         ),
         event_bus=resolved_event_bus,
         embedding=resolved_embedding,
