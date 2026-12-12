@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -57,6 +59,38 @@ def test_baseline_schema_and_suite(baseline: EvalReport) -> None:
 def test_baseline_generated_at_is_valid_iso8601(baseline: EvalReport) -> None:
     parsed = datetime.fromisoformat(baseline.generated_at)
     assert parsed.tzinfo is not None
+
+
+def test_baseline_git_sha_is_valid_and_reachable(baseline: EvalReport) -> None:
+    assert isinstance(baseline.git_sha, str)
+    assert re.fullmatch(r"[0-9a-f]{40}", baseline.git_sha) is not None
+    assert baseline.git_dirty is False
+
+    repo_root = BASELINE_PATH.parents[2]
+    shallow = subprocess.run(
+        ["git", "rev-parse", "--is-shallow-repository"],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=repo_root,
+    )
+    if shallow.returncode == 0 and shallow.stdout.strip() == "false":
+        cat_file = subprocess.run(
+            ["git", "cat-file", "-e", f"{baseline.git_sha}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=repo_root,
+        )
+        assert cat_file.returncode == 0
+        ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", baseline.git_sha, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=repo_root,
+        )
+        assert ancestor.returncode == 0
 
 
 def test_baseline_provenance_matches_live_bge_m3(baseline: EvalReport) -> None:
