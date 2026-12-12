@@ -29,6 +29,19 @@ felops-ai/
 │   └── demo_p1.sh                  # P1 — end-to-end RAG demo
 │
 ├── evals/                          # measured gate for every swap (§5). CI blocks regressions here.
+│   ├── README.md                   # P2·2.9 — offline/live usage, provenance and baseline workflow
+│   ├── __init__.py                 # P2·2.9 — run_suite, compare (§4 Evaluation Harness seam)
+│   ├── retrieval/                  # P2·2.9 — dataset loader, metrics, runner, comparison, CLI
+│   │   ├── __init__.py
+│   │   ├── __main__.py             # python -m evals.retrieval entrypoint
+│   │   ├── cli.py                  # live TEI + Qdrant run, ephemeral felops_eval_* cleanup
+│   │   ├── compare.py              # signed per-slice deltas & regression flagging
+│   │   ├── dataset.py              # manifest + qa_seed loading, EN/AR heading parity
+│   │   ├── metrics.py              # doc/section Recall@k, MRR, slice aggregation
+│   │   ├── runner.py               # dual-namespace ingestion, report save/load
+│   │   └── schema.py               # EvalReport schema v1 & provenance models
+│   └── baselines/                  # committed live baselines
+│       └── retrieval_dense_v0.json # P2·2.9 — BAAI/bge-m3 + Qdrant live baseline
 │
 ├── console/                        # empty till P5·5.2 — the demo surface for the presentation
 │
@@ -41,11 +54,12 @@ felops-ai/
 │   │   ├── 2.6-events-retrieval-tool-envelope/  # plan.md (live tool.* streaming & full §7.2 envelopes)
 │   │   ├── 2.7-document-parsers/   # brief.md, plan.md (Part 1 PDF #152, Part 2 DOCX #156)
 │   │   ├── 2.8-web-url-parser/     # brief.md, plan.md (Web URL parser #157)
+│   │   ├── 2.9-retrieval-eval-seed/  # brief.md, plan.md (bilingual retrieval eval seed & live BGE-M3 baseline #31)
 │   │   └── 2.10-catalog-sync/      # brief.md, plan.md (catalog sync: PUT /catalog + startup pull)
 │   ├── project-context.md          # verified technical state on dev
 │   └── tree.txt                    # repository structure map (this file)
 │
-├── tests/                          # unit (adapters incl. test_docx_parser_security.py, api incl. test_agents.py, app, domain, mocks, orchestrator, ports/test_ingestion_ports.py, services), integration, support/docx_builder.py, fakes
+├── tests/                          # unit (adapters incl. test_docx_parser_security.py, api incl. test_agents.py, app, domain, evals, mocks, orchestrator, ports/test_ingestion_ports.py, services), integration, support/docx_builder.py, fakes
 │
 └── src/felops/
     ├── domain/                     # shared language, pure logic (§4.1 inv.7). No I/O. Anyone may import.
