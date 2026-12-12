@@ -40,7 +40,6 @@ _ENV_PREFIXES = (
 @pytest.fixture(autouse=True)
 def _clear_external_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FELOPS_CONFIG_PATH", raising=False)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
     for key in list(os.environ):
         if key.startswith(_ENV_PREFIXES):
             monkeypatch.delenv(key, raising=False)
@@ -795,7 +794,7 @@ def test_database_url_precedence_and_dotenv_isolation(
 ) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "DATABASE_URL=postgresql://dotenv_flat:pw1@db:5432/app\n"
+        "DATABASE_URL=postgresql://ignored_flat:pw1@db:5432/app\n"
         "DATABASE__URL=postgresql://dotenv_nested:pw2@db:5432/app\n",
         encoding="utf-8",
     )
@@ -805,85 +804,29 @@ def test_database_url_precedence_and_dotenv_isolation(
     hermetic = Settings(_env_file=None)
     assert hermetic.database.url is None
 
-    # .env loads DATABASE__URL over DATABASE_URL.
+    # .env loads DATABASE__URL and ignores flat DATABASE_URL.
     from_dotenv = Settings(_env_file=env_file)
     assert from_dotenv.database.url is not None
     assert from_dotenv.database.url.get_secret_value() == "postgresql://dotenv_nested:pw2@db:5432/app"
 
-    # Flat DATABASE_URL works when DATABASE__URL is unset.
-    monkeypatch.setenv("DATABASE_URL", "postgresql://flat:pw3@db:5432/app")
-    flat_only = Settings(_env_file=None)
-    assert flat_only.database.url is not None
-    assert flat_only.database.url.get_secret_value() == "postgresql://flat:pw3@db:5432/app"
+    # Flat OS DATABASE_URL is ignored; only nested DATABASE__URL is read.
+    monkeypatch.setenv("DATABASE_URL", "postgresql://ignored_os_flat:pw3@db:5432/app")
+    flat_ignored = Settings(_env_file=None)
+    assert flat_ignored.database.url is None
 
-    # Blank DATABASE__URL falls back to DATABASE_URL.
-    monkeypatch.setenv("DATABASE__URL", "   ")
-    blank_nested = Settings(_env_file=None)
-    assert blank_nested.database.url is not None
-    assert blank_nested.database.url.get_secret_value() == "postgresql://flat:pw3@db:5432/app"
-
-    # Non-blank DATABASE__URL strictly beats DATABASE_URL.
-    monkeypatch.setenv("DATABASE__URL", "postgresql://nested:pw4@db:5432/app")
-    nested_wins = Settings(_env_file=None)
+    # OS env DATABASE__URL overrides .env DATABASE__URL and flat DATABASE_URL.
+    monkeypatch.setenv("DATABASE__URL", "postgresql://os_nested:pw4@postgres:5432/app")
+    nested_wins = Settings(_env_file=env_file)
     assert nested_wins.database.url is not None
-    assert nested_wins.database.url.get_secret_value() == "postgresql://nested:pw4@db:5432/app"
+    assert nested_wins.database.url.get_secret_value() == "postgresql://os_nested:pw4@postgres:5432/app"
 
-    # Explicit constructor argument beats all env vars.
+    # Explicit constructor argument beats OS env and .env.
     explicit = Settings(
-        _env_file=None,
+        _env_file=env_file,
         database={"url": "postgresql://explicit:pw5@db:5432/app"},
     )
     assert explicit.database.url is not None
     assert explicit.database.url.get_secret_value() == "postgresql://explicit:pw5@db:5432/app"
-
-
-def test_os_env_database_url_overrides_dotenv_nested_url(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    env_file = tmp_path / ".env"
-    env_file.write_text(
-        "DATABASE__URL=postgresql://dotenv_nested:pw_dotenv@localhost:5432/felops\n"
-        "DATABASE_URL=postgresql://dotenv_flat:pw_flat@localhost:5432/felops\n",
-        encoding="utf-8",
-    )
-    monkeypatch.delenv("DATABASE__URL", raising=False)
-    monkeypatch.setenv("DATABASE_URL", "postgresql://os_flat:pw_env@postgres:5432/felops")
-
-    from_os_flat = Settings(_env_file=env_file)
-    assert from_os_flat.database.url is not None
-    assert (
-        from_os_flat.database.url.get_secret_value()
-        == "postgresql://os_flat:pw_env@postgres:5432/felops"
-    )
-
-    # Placeholder OS DATABASE__URL still defers to valid OS DATABASE_URL.
-    monkeypatch.setenv("DATABASE__URL", "placeholder")
-    placeholder_os_nested = Settings(_env_file=env_file)
-    assert placeholder_os_nested.database.url is not None
-    assert (
-        placeholder_os_nested.database.url.get_secret_value()
-        == "postgresql://os_flat:pw_env@postgres:5432/felops"
-    )
-
-    # Non-placeholder OS DATABASE__URL overrides OS DATABASE_URL and .env.
-    monkeypatch.setenv("DATABASE__URL", "postgresql://os_nested:pw_env2@postgres:5432/felops")
-    from_os_nested = Settings(_env_file=env_file)
-    assert from_os_nested.database.url is not None
-    assert (
-        from_os_nested.database.url.get_secret_value()
-        == "postgresql://os_nested:pw_env2@postgres:5432/felops"
-    )
-
-    # Constructor database_url beats OS env and .env.
-    explicit_flat = Settings(
-        _env_file=env_file,
-        database_url="postgresql://init_flat:pw_init@db:5432/felops",
-    )
-    assert explicit_flat.database.url is not None
-    assert (
-        explicit_flat.database.url.get_secret_value()
-        == "postgresql://init_flat:pw_init@db:5432/felops"
-    )
 
 
 @pytest.mark.parametrize("url", [None, "", "   ", "placeholder", "changeme", "your_url_here"])

@@ -86,7 +86,6 @@ services:
         required: false
     environment:
       # Container-internal URLs override any localhost URLs from ../.env.
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-felops}:${POSTGRES_PASSWORD:-felops_dev}@postgres:5432/${POSTGRES_DB:-felops}
       - DATABASE__URL=postgresql://${POSTGRES_USER:-felops}:${POSTGRES_PASSWORD:-felops_dev}@postgres:5432/${POSTGRES_DB:-felops}
       - VECTOR__URL=http://qdrant:6333
       - EMBEDDING__URL=http://tei:80

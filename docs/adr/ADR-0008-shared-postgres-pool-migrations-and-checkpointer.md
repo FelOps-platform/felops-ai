@@ -67,7 +67,7 @@ Without one shared Postgres driver, connection pool lifecycle, and migration con
 
 ### Operations
 
-- Migration: Set `DATABASE__URL` (or `DATABASE_URL`) and optional `DATABASE__CHECKPOINTER_BACKEND` (`auto` | `postgres` | `memory`). Startup runs pending SQL migrations and `AsyncPostgresSaver.setup()` idempotently by default, or operators can run `uv run python -m felops.app.migrate` prior to rollout.
+- Migration: Set `DATABASE__URL` and optional `DATABASE__CHECKPOINTER_BACKEND` (`auto` | `postgres` | `memory`). Startup runs pending SQL migrations and `AsyncPostgresSaver.setup()` idempotently by default, or operators can run `uv run python -m felops.app.migrate` prior to rollout.
 - Rollback: Application code rolls back via `git revert` (setting `DATABASE__CHECKPOINTER_BACKEND=memory` restores `InMemorySaver` and skips `PostgresPool` creation when `postgres` is not explicitly injected, allowing zero-Postgres rollback without dropping tables). Schema tables remain harmlessly additive; dropping data requires explicit authorization per `AGENTS.md`.
 - Monitoring: Log migration versions applied, `checkpointer_backend` selected at startup, pool open/close lifecycle events, and redacted connection targets only (never passwords).
 - Documentation: Tracked in `docs/work/3.1-postgres-checkpointer/` (`brief.md`, `plan.md`), `docs/adr/README.md`, and `pyproject.toml` `import-linter` contracts.

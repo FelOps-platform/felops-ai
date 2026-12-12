@@ -38,7 +38,6 @@ def _valid_payload(**overrides) -> dict:
 @pytest.fixture(autouse=True)
 def _isolate_database_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
     for key in list(os.environ):
         if key.startswith("DATABASE__"):
             monkeypatch.delenv(key, raising=False)

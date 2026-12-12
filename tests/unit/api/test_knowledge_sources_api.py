@@ -27,7 +27,6 @@ HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 def backend_token(monkeypatch, tmp_path: Path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", TOKEN)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
     for key in list(os.environ):
         if key.startswith("DATABASE__"):
             monkeypatch.delenv(key, raising=False)

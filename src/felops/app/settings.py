@@ -10,14 +10,12 @@ Merges configuration from:
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import (
-    AliasChoices,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -37,8 +35,6 @@ from felops.adapters.postgres.config import PostgresConfig, redact_dsn, validate
 from felops.ports.llm import ProviderCaps
 
 if TYPE_CHECKING:
-    from pydantic.fields import FieldInfo
-
     from felops.adapters.connector import BackendConnectorConfig
     from felops.adapters.embedding import TeiConfig
     from felops.adapters.ingestion._docx_config import DocxParserConfig
@@ -547,7 +543,7 @@ class DatabaseSettings(BaseModel):
         """Build ``PostgresConfig`` from merged YAML + env settings."""
         raw_url = self.url.get_secret_value() if self.url is not None else None
         if _is_placeholder(raw_url):
-            raise ValueError("DATABASE__URL (or DATABASE_URL) is missing or contains a placeholder")
+            raise ValueError("DATABASE__URL is missing or contains a placeholder")
         assert raw_url is not None
         return PostgresConfig(
             dsn=raw_url,
@@ -559,86 +555,6 @@ class DatabaseSettings(BaseModel):
             max_idle=self.max_idle,
             max_lifetime=self.max_lifetime,
         )
-
-
-def _secret_to_str(value: Any) -> str | None:
-    if isinstance(value, SecretStr):
-        return value.get_secret_value()
-    if isinstance(value, str):
-        return value
-    return None
-
-
-class _DatabaseUrlPrioritySource(PydanticBaseSettingsSource):
-    """Ensure ``DATABASE__URL`` beats ``DATABASE_URL`` within each settings source."""
-
-    def __init__(self, inner: PydanticBaseSettingsSource) -> None:
-        super().__init__(inner.settings_cls, getattr(inner, "_init_state", None))
-        self._inner = inner
-
-    def _set_current_state(self, state: dict[str, Any]) -> None:
-        super()._set_current_state(state)
-        self._inner._set_current_state(state)
-
-    def _set_settings_sources_data(self, states: dict[str, dict[str, Any]]) -> None:
-        super()._set_settings_sources_data(states)
-        self._inner._set_settings_sources_data(states)
-
-    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
-        return self._inner.get_field_value(field, field_name)
-
-    def field_is_complex(self, field: FieldInfo) -> bool:
-        return self._inner.field_is_complex(field)
-
-    def prepare_field_value(
-        self, field_name: str, field: FieldInfo, value: Any, value_is_complex: bool
-    ) -> Any:
-        return self._inner.prepare_field_value(field_name, field, value, value_is_complex)
-
-    def decode_complex_value(self, field_name: str, field: FieldInfo, value: Any) -> Any:
-        return self._inner.decode_complex_value(field_name, field, value)
-
-    def __call__(self) -> dict[str, Any]:
-        data = dict(self._inner())
-        raw_flat = data.pop("database_url", None)
-        flat_url = _blank_to_none(raw_flat)
-        flat_str = _secret_to_str(flat_url)
-
-        db = data.get("database")
-        if isinstance(db, Mapping):
-            db_copy = dict(db)
-            has_nested_key = "url" in db_copy
-            raw_nested = db_copy.get("url")
-            nested_url = _blank_to_none(raw_nested)
-            nested_str = _secret_to_str(nested_url)
-            if flat_url is not None:
-                if nested_url is None or (
-                    _is_placeholder(nested_str) and not _is_placeholder(flat_str)
-                ):
-                    db_copy["url"] = flat_url
-                    data["database"] = db_copy
-            elif has_nested_key and raw_nested is not None and nested_url is None:
-                db_copy.pop("url", None)
-                if db_copy:
-                    data["database"] = db_copy
-                else:
-                    data.pop("database", None)
-        elif isinstance(db, DatabaseSettings):
-            if flat_url is not None:
-                nested_str = _secret_to_str(db.url)
-                if db.url is None or (
-                    _is_placeholder(nested_str) and not _is_placeholder(flat_str)
-                ):
-                    coerced = (
-                        flat_url if isinstance(flat_url, SecretStr) else SecretStr(str(flat_url))
-                    )
-                    data["database"] = DatabaseSettings.model_validate(
-                        {**db.model_dump(), "url": coerced}
-                    )
-        elif db is None and flat_url is not None:
-            data["database"] = {"url": flat_url}
-
-        return data
 
 
 class Settings(BaseSettings):
@@ -662,19 +578,9 @@ class Settings(BaseSettings):
     auth: AuthSettings = Field(default_factory=AuthSettings)
     backend: BackendSettings = Field(default_factory=BackendSettings)
     database: DatabaseSettings = Field(default_factory=DatabaseSettings)
-    database_url: OptionalSecretStr = Field(
-        default=None,
-        validation_alias=AliasChoices("database_url", "DATABASE_URL"),
-        exclude=True,
-        repr=False,
-    )
 
     @model_validator(mode="after")
-    def _resolve_database_settings(self) -> Settings:
-        if self.database.url is None and self.database_url is not None:
-            self.database = DatabaseSettings.model_validate(
-                {**self.database.model_dump(), "url": self.database_url}
-            )
+    def _validate_database_backend(self) -> Settings:
         if self.database.checkpointer_backend == "postgres":
             self.database.to_postgres_config()
         return self
@@ -686,9 +592,9 @@ class Settings(BaseSettings):
         **sources: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         return (
-            _DatabaseUrlPrioritySource(sources["init_settings"]),
-            _DatabaseUrlPrioritySource(sources["env_settings"]),
-            _DatabaseUrlPrioritySource(sources["dotenv_settings"]),
+            sources["init_settings"],
+            sources["env_settings"],
+            sources["dotenv_settings"],
             YamlConfigSettingsSource(settings_cls, yaml_file=resolve_config_path()),
-            _DatabaseUrlPrioritySource(sources["file_secret_settings"]),
+            sources["file_secret_settings"],
         )

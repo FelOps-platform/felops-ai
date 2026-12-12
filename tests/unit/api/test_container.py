@@ -86,7 +86,6 @@ _ENV_PREFIXES = (
 def _isolate_developer_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("FELOPS_CONFIG_PATH", raising=False)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
     for key in list(os.environ):
         if key.startswith(_ENV_PREFIXES):
             monkeypatch.delenv(key, raising=False)
@@ -1654,7 +1653,7 @@ def test_lifespan_closes_postgres_and_clears_state_if_startup_fails(
 def test_lifespan_memory_backend_ignores_database_url_without_opening_postgres(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DATABASE_URL", "postgresql://felops:pw@127.0.0.1:1/felops")
+    monkeypatch.setenv("DATABASE__URL", "postgresql://felops:pw@127.0.0.1:1/felops")
     monkeypatch.setenv("DATABASE__CHECKPOINTER_BACKEND", "memory")
 
     async def _forbid_open(self: PostgresPool) -> None:

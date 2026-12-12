@@ -144,9 +144,6 @@ def _resolve_postgres_dsn() -> str:
     nested = os.getenv("DATABASE__URL", "").strip()
     if nested:
         return nested
-    flat = os.getenv("DATABASE_URL", "").strip()
-    if flat:
-        return flat
     return _DEFAULT_POSTGRES_DSN
 
 

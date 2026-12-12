@@ -53,7 +53,6 @@ def _isolate_developer_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     reads ``.env`` from the working directory (M1).
     """
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
     for key in list(os.environ):
         if key.startswith("DATABASE__"):
             monkeypatch.delenv(key, raising=False)

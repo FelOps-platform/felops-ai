@@ -51,7 +51,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `DatabaseSettings.checkpointer_backend` supports `auto`, `postgres`, and `memory`. `auto`
   wires LangGraph's `AsyncPostgresSaver` (with `JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)`)
   over the shared `PostgresPool` (`psycopg_pool.AsyncConnectionPool`, preserving existing DSN `options=`
-  and serializing concurrent `open()`/`close()` calls) when `DATABASE__URL` or `DATABASE_URL` is
+  and serializing concurrent `open()`/`close()` calls) when `DATABASE__URL` is
   configured, and falls back to `InMemorySaver` otherwise; `memory` skips `PostgresPool` creation
   unless a pool is explicitly injected. Forward-only SQL migrations (`felops_schema_migrations`,
   autocommit guard, session advisory lock with leak-proof close on unlock failure, `SET LOCAL
@@ -77,9 +77,8 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   runs the startup sync before serving, and the client is closed on shutdown. When `BACKEND__URL`
   is omitted, the graph runs RAG-only without proposing unexecutable tools.
 - **Settings** ([`settings.py`](../src/felops/app/settings.py)): priority is constructor arguments,
-  environment, root `.env`, [`config/default.yaml`](../config/default.yaml), then file secrets;
-  within each source, nested `__` keys (`DATABASE__URL`) beat flat `DATABASE_URL` while OS env
-  strictly overrides `.env` ([#145](https://github.com/FelOps-platform/felops-ai/pull/145)). Groups:
+  environment (nested with `__`), root `.env`, [`config/default.yaml`](../config/default.yaml),
+  then file secrets ([#145](https://github.com/FelOps-platform/felops-ai/pull/145)). Groups:
   `embedding`, `vector`, `ingestion` (`fetch`, `pdf`, `docx`, `url`, `vision`, `image_store`),
   `llm`, `prompts`, `tools`, `auth`, `backend`, `database`.
   `docker/.env` is read only by Compose and the [`Makefile`](../Makefile), never by the app.

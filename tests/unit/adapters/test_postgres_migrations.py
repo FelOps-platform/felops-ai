@@ -376,7 +376,6 @@ def test_migrate_main_exit_codes(
     tmp_path: Path,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("DATABASE__URL", raising=False)
 
     with caplog.at_level(logging.ERROR, logger="felops.app.migrate"):
