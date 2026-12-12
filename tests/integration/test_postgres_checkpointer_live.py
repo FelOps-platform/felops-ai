@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import langgraph.checkpoint.serde._msgpack as _msgpack
@@ -27,6 +28,7 @@ from qdrant_client import AsyncQdrantClient
 from felops.adapters.ingestion.chunker import FixedSizeChunker
 from felops.adapters.postgres import (
     MigrationChecksumError,
+    MigrationError,
     PostgresConfig,
     PostgresPool,
     applied_migrations,
@@ -113,7 +115,15 @@ def _load_env_file(path: Path) -> None:
                 os.environ.setdefault(*parsed)
 
 
-_load_env_file(_ENV_FILE)
+_ENV_LOADED = False
+_POSTGRES_PROBE_CACHE: dict[str, str | None] = {}
+
+
+def _ensure_live_env_loaded() -> None:
+    global _ENV_LOADED
+    if not _ENV_LOADED:
+        _load_env_file(_ENV_FILE)
+        _ENV_LOADED = True
 
 
 def _valid_api_key(value: str) -> bool:
@@ -130,6 +140,7 @@ def _valid_api_key(value: str) -> bool:
 
 
 def _resolve_postgres_dsn() -> str:
+    _ensure_live_env_loaded()
     nested = os.getenv("DATABASE__URL", "").strip()
     if nested:
         return nested
@@ -140,6 +151,28 @@ def _resolve_postgres_dsn() -> str:
 
 
 async def _probe_postgres(dsn: str) -> None:
+    if dsn in _POSTGRES_PROBE_CACHE:
+        cached_skip = _POSTGRES_PROBE_CACHE[dsn]
+        if cached_skip is not None:
+            pytest.skip(cached_skip)
+        return
+
+    parsed = urlsplit(dsn)
+    host = parsed.hostname or "localhost"
+    try:
+        port = parsed.port or 5432
+    except ValueError:
+        port = 5432
+
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=0.5)
+        writer.close()
+        await writer.wait_closed()
+    except Exception as exc:  # pragma: no cover - external service availability
+        reason = f"Postgres is not reachable at {redact_dsn(dsn)}: {type(exc).__name__}"
+        _POSTGRES_PROBE_CACHE[dsn] = reason
+        pytest.skip(reason)
+
     pool: PostgresPool | None = None
     try:
         cfg = PostgresConfig(
@@ -153,11 +186,16 @@ async def _probe_postgres(dsn: str) -> None:
         await pool.open()
         healthy = await pool.health_check()
         if not healthy:
-            pytest.skip(f"Postgres health check failed at {redact_dsn(dsn)}")
+            reason = f"Postgres health check failed at {redact_dsn(dsn)}"
+            _POSTGRES_PROBE_CACHE[dsn] = reason
+            pytest.skip(reason)
+        _POSTGRES_PROBE_CACHE[dsn] = None
     except pytest.skip.Exception:
         raise
     except Exception as exc:  # pragma: no cover - external service availability
-        pytest.skip(f"Postgres is not reachable at {redact_dsn(dsn)}: {type(exc).__name__}")
+        reason = f"Postgres is not reachable at {redact_dsn(dsn)}: {type(exc).__name__}"
+        _POSTGRES_PROBE_CACHE[dsn] = reason
+        pytest.skip(reason)
     finally:
         if pool is not None:
             await pool.close()
@@ -223,11 +261,6 @@ async def _shutdown_container(container: Container | None) -> None:
         close_fn = getattr(adapter, "close", None)
         if callable(close_fn):
             await close_fn()
-
-
-class _FixtureTextFetcher:
-    async def fetch(self, ref: str) -> bytes:
-        return Path(ref).read_bytes()
 
 
 class _FakeRetriever:
@@ -338,8 +371,9 @@ async def test_postgres_pool_and_migrations_lifecycle_live(tmp_path: Path) -> No
             "CREATE TABLE should_rollback (id INTEGER PRIMARY KEY);\nTHIS IS INVALID SQL SYNTAX;\n",
             encoding="utf-8",
         )
-        with pytest.raises(psycopg.Error):
+        with pytest.raises(MigrationError, match="0003_broken") as err_info:
             await run_migrations(schema_pool_1, migrations_dir=tmp_path)
+        assert isinstance(err_info.value.__cause__, psycopg.Error)
 
         rows_after_error = await applied_migrations(schema_pool_1)
         assert [row["version"] for row in rows_after_error] == [1, 2]
@@ -724,6 +758,11 @@ async def test_cross_restart_durability_and_agent_config_semantics_live() -> Non
             "customer_support": ["lookup_order", "refund_order"]
         }
         assert len(after_turn_3.values["execution_trace"]) == 6
+        assert len(llm.calls) == 3
+        assert config_v1.name in llm.calls[0].messages[0].content
+        assert config_v1.name in llm.calls[1].messages[0].content
+        assert config_v2.name in llm.calls[2].messages[0].content
+        assert config_v1.name not in llm.calls[2].messages[0].content
     finally:
         if pool_1 is not None:
             await pool_1.close()
@@ -915,6 +954,7 @@ async def test_interrupt_pause_and_resume_across_restart_live() -> None:
 
 @pytest.mark.asyncio
 async def test_live_end_to_end_postgres_tei_qdrant_llm_restart_durability() -> None:
+    _ensure_live_env_loaded()
     api_key = os.getenv("LLM__API_KEY", "").strip()
     if not _valid_api_key(api_key):
         pytest.skip("LLM__API_KEY is missing or is a placeholder")
@@ -986,7 +1026,6 @@ async def test_live_end_to_end_postgres_tei_qdrant_llm_restart_durability() -> N
         pipeline = IngestionPipeline(
             container_1.embedding,
             container_1.vector_store,
-            text_fetcher=_FixtureTextFetcher(),
             chunker=FixedSizeChunker(),
         )
         collection_may_exist = True

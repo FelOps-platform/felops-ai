@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Task 3.1 in progress on `gamalosama1/3.1-task`, 12 December 2026)
+## Verified technical state (updated for Task 3.1 on `gamalosama1/3.1-task`, 13 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -50,10 +50,15 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **Checkpoints** ([`adapters/postgres/`](../src/felops/adapters/postgres/), [`migrate.py`](../src/felops/app/migrate.py)):
   `DatabaseSettings.checkpointer_backend` supports `auto`, `postgres`, and `memory`. `auto`
   wires LangGraph's `AsyncPostgresSaver` (with `JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)`)
-  over the shared `PostgresPool` (`psycopg_pool.AsyncConnectionPool`) when `DATABASE__URL` or
-  `DATABASE_URL` is configured, and falls back to `InMemorySaver` otherwise. Forward-only SQL
-  migrations (`felops_schema_migrations`, advisory lock, SHA-256 checksum checks) run via
-  `uv run python -m felops.app.migrate` and on startup when enabled.
+  over the shared `PostgresPool` (`psycopg_pool.AsyncConnectionPool`, preserving existing DSN `options=`
+  and serializing concurrent `open()`/`close()` calls) when `DATABASE__URL` or `DATABASE_URL` is
+  configured, and falls back to `InMemorySaver` otherwise; `memory` skips `PostgresPool` creation
+  unless a pool is explicitly injected. Forward-only SQL migrations (`felops_schema_migrations`,
+  autocommit guard, session advisory lock with leak-proof close on unlock failure, `SET LOCAL
+  statement_timeout = 0`, SHA-256 checksum checks) run via `uv run python -m felops.app.migrate`
+  and on startup when enabled. Postgres vendors (`psycopg`, `psycopg_pool`,
+  `langgraph_checkpoint_postgres`) are forbidden across `services`, `orchestrator`, `domain`,
+  `ports`, and `api` via `import-linter` (`7` contracts) and deferred off import paths.
 - **Wiring** ([`container.py`](../src/felops/app/container.py), [`main.py`](../src/felops/api/main.py)):
   the file prompt store when the prompts root exists, LiteLLM when a real key and provider are set,
   TEI embeddings and Qdrant when their URLs are set, `PostgresPool` (`Container.postgres`) and
@@ -72,11 +77,11 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   runs the startup sync before serving, and the client is closed on shutdown. When `BACKEND__URL`
   is omitted, the graph runs RAG-only without proposing unexecutable tools.
 - **Settings** ([`settings.py`](../src/felops/app/settings.py)): priority is constructor arguments,
-  environment (nested with `__`, plus flat `DATABASE_URL` fallback when `DATABASE__URL` is unset),
-  the root `.env`, then [`config/default.yaml`](../config/default.yaml)
-  ([#145](https://github.com/FelOps-platform/felops-ai/pull/145)). Groups: `embedding`, `vector`,
-  `ingestion` (`fetch`, `pdf`, `docx`, `url`, `vision`, `image_store`), `llm`, `prompts`, `tools`,
-  `auth`, `backend`, `database`.
+  environment, root `.env`, [`config/default.yaml`](../config/default.yaml), then file secrets;
+  within each source, nested `__` keys (`DATABASE__URL`) beat flat `DATABASE_URL` while OS env
+  strictly overrides `.env` ([#145](https://github.com/FelOps-platform/felops-ai/pull/145)). Groups:
+  `embedding`, `vector`, `ingestion` (`fetch`, `pdf`, `docx`, `url`, `vision`, `image_store`),
+  `llm`, `prompts`, `tools`, `auth`, `backend`, `database`.
   `docker/.env` is read only by Compose and the [`Makefile`](../Makefile), never by the app.
 - **Prompts** ([`file_store.py`](../src/felops/adapters/prompts/file_store.py)): files under
   [`prompts/`](../prompts/) keyed by `sub_agent_id`, falling back to `prompts/platform/`; the version
@@ -195,11 +200,11 @@ was not read.
 | 2.9 | Retrieval eval seed | Done ([brief](work/2.9-retrieval-eval-seed/brief.md), [plan](work/2.9-retrieval-eval-seed/plan.md)) | [#31](https://github.com/FelOps-platform/felops-ai/issues/31) | [#160](https://github.com/FelOps-platform/felops-ai/pull/160) |
 | 2.10 | Catalog sync | Done ([brief](work/2.10-catalog-sync/brief.md), [plan](work/2.10-catalog-sync/plan.md)) | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | [#158](https://github.com/FelOps-platform/felops-ai/pull/158) |
 
-**P3, Approval and resume:** one done, one in progress (`gamalosama1/3.1-task`), one in review, eight not started, one superseded.
+**P3, Approval and resume:** one done, one implemented on `gamalosama1/3.1-task` (pending PR), one in review, eight not started, one superseded.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
-| 3.1 | Postgres checkpointer | In Progress ([brief](work/3.1-postgres-checkpointer/brief.md), [plan](work/3.1-postgres-checkpointer/plan.md)) | [#32](https://github.com/FelOps-platform/felops-ai/issues/32) | – |
+| 3.1 | Postgres checkpointer | Implemented on `gamalosama1/3.1-task` (pending PR; [brief](work/3.1-postgres-checkpointer/brief.md), [plan](work/3.1-postgres-checkpointer/plan.md)) | [#32](https://github.com/FelOps-platform/felops-ai/issues/32) | – |
 | 3.2 | `approval_gate` | Not started | [#33](https://github.com/FelOps-platform/felops-ai/issues/33) | – |
 | 3.3 | Policy v1: `requires_approval` | Done | [#34](https://github.com/FelOps-platform/felops-ai/issues/34) | [#133](https://github.com/FelOps-platform/felops-ai/pull/133) |
 | 3.4 | Approval decision endpoint | Not started | [#35](https://github.com/FelOps-platform/felops-ai/issues/35) | – |

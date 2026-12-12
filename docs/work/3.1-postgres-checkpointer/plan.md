@@ -1,6 +1,6 @@
 # Implementation plan: Shared Postgres pool, migrations, and checkpointer (Task 3.1)
 
-- **Status:** In Progress
+- **Status:** Done
 - **Created:** 2026-12-12 · **Task:** 3.1 · **Brief:** [brief.md](brief.md) · **Issue:** [#32](https://github.com/FelOps-platform/felops-ai/issues/32)
 
 ## 1. Goal & key decisions
@@ -17,7 +17,7 @@ Introduce one shared async Postgres connection pool, a lightweight versioned SQL
 | Single Postgres driver | `psycopg[binary]==3.3.10`, `psycopg-pool==3.3.4`, `langgraph-checkpoint-postgres==3.3.0` | `AsyncPostgresSaver` requires `psycopg` v3; standardizing one driver avoids dual `asyncpg` + `psycopg` pools (PR `#135` must align to this pool on rebase). |
 | Pool parameters | `AsyncConnectionPool(open=False, kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row})`; explicit `conn.transaction()` for multi-statement app SQL | `open=False` avoids sockets during construction; `autocommit=True` and `dict_row` are required by `AsyncPostgresSaver.setup()` (`CREATE INDEX CONCURRENTLY` and `row["v"]`); `prepare_threshold=0` keeps PgBouncer compatibility. |
 | Schema & migrations | Lightweight numbered SQL runner (`felops_schema_migrations`, advisory lock, SHA-256 checksum) + LangGraph-owned `AsyncPostgresSaver.setup()` | Minimal zero-ORM migration runner for FelOps tables (`3.5`, `3.6`, `3.11`, `4.4`) while letting LangGraph own checkpoint DDL (`CONCURRENTLY` indexes included). |
-| Settings resolution | `DatabaseSettings` with `AliasChoices` giving `DATABASE__URL` precedence over `DATABASE_URL`; `checkpointer_backend`: `auto` \| `postgres` \| `memory` | Honors FelOps `SECTION__KEY` conventions alongside Compose's existing `DATABASE_URL` env var; `auto` keeps zero-Postgres unit tests on `InMemorySaver`. |
+| Settings resolution | `Settings` wraps per-source resolution (`_DatabaseUrlPrioritySource`) so `init > env > dotenv > yaml > file_secret`, with `DATABASE__URL` > `DATABASE_URL` within each source; `checkpointer_backend`: `auto` \| `postgres` \| `memory` | Honors FelOps `SECTION__KEY` conventions alongside Compose's `DATABASE_URL` / `DATABASE__URL` env overrides without `.env` `DATABASE__URL` clobbering OS `DATABASE_URL`; `auto` keeps zero-Postgres unit tests on `InMemorySaver`. |
 | Lifespan LIFO teardown | Push `postgres.close` onto `AsyncExitStack` **first**, before adapter closes, `event_bus.close`, and `message_service.shutdown` | `AsyncExitStack` unwinds LIFO, guaranteeing `message_service.shutdown()` cancels and awaits in-flight graph tasks before the pool closes. |
 | M8 catalog persistence | Defer Postgres catalog table for V1 ([ADR-0008](../../adr/ADR-0008-shared-postgres-pool-migrations-and-checkpointer.md)) | Task `2.10` startup `GET /catalog?full=true` with seed fallback and `PUT /catalog` is sufficient for V1; Contract §1 and Design §4.3 wording flagged for Backend sync. |
 
@@ -29,7 +29,7 @@ Introduce one shared async Postgres connection pool, a lightweight versioned SQL
 - **Pre-deploy:**
   - Add `database` defaults to `config/default.yaml` and `DatabaseSettings` to `src/felops/app/settings.py`.
   - Document `DATABASE__URL` / `DATABASE_URL` and `DATABASE__CHECKPOINTER_BACKEND` in `.env.example`.
-  - `docker/docker-compose.yml` already provides `postgres:16` (`pgdata` volume) and sets `DATABASE_URL` on `api`.
+  - `docker/docker-compose.yml` provides `postgres:16` (`pgdata` volume) and sets both `DATABASE_URL` and `DATABASE__URL` on `api` so root `.env` overrides cannot break Compose networking.
   - Optional pre-rollout CLI: `uv run python -m felops.app.migrate` (also runs idempotently on startup when `database.run_migrations_on_startup` is enabled).
   - No Backend API or shared contract doc changes (`docs/new_version/` stays untouched in Task `3.1`).
 
@@ -38,15 +38,15 @@ Introduce one shared async Postgres connection pool, a lightweight versioned SQL
 ### Settings, backend selector & redaction (`app/settings.py`)
 
 - **`DatabaseSettings`:**
-  - `url: OptionalSecretStr = Field(default=None, validation_alias=AliasChoices("url", "DATABASE__URL", "DATABASE_URL"))` so constructor kwargs / `DATABASE__URL` take precedence over flat `DATABASE_URL` (supporting Docker Compose and `.env` overrides without duplicating config).
+  - `Settings.settings_customise_sources` wraps `init_settings`, `env_settings`, `dotenv_settings`, and `file_secret_settings` in `_DatabaseUrlPrioritySource`, ensuring constructor kwargs > OS env > `.env` > YAML > file secrets while giving `DATABASE__URL` precedence over flat `DATABASE_URL` within each source.
   - `checkpointer_backend: Literal["auto", "postgres", "memory"] = "auto"`.
-  - Bounded pool and lifecycle fields: `min_size` (`>= 1`), `max_size` (`>= min_size`), `connect_timeout` (`> 0`), `pool_timeout` (`> 0`), `max_idle` (`> 0`), `max_lifetime` (`> 0`), `run_migrations_on_startup: bool = True`, `setup_checkpointer_on_startup: bool = True`.
+  - Bounded pool and lifecycle fields: `min_size` (`>= 1`), `max_size` (`>= min_size`), `connect_timeout` (`> 0`), `pool_timeout` (`> 0`), `statement_timeout_ms` (`> 0`), `max_idle` (`> 0`), `max_lifetime` (`> 0`), `run_migrations_on_startup: bool = True`, `setup_checkpointer_on_startup: bool = True`.
 - **Fail-fast pre-socket validation:** Reject invalid URL schemes (anything other than `postgresql` or `postgres`), missing hosts, placeholder URLs/credentials, and invalid pool bounds (`max_size < min_size`) during settings/config resolution before opening sockets.
 - **Backend selection:**
-  - `memory` forces `InMemorySaver`.
+  - `memory` forces `InMemorySaver` and skips `PostgresPool` creation (when `postgres` is not explicitly injected), enabling zero-Postgres boot even when `DATABASE_URL` is exported.
   - `postgres` requires a valid non-placeholder `database.url`, raising `ValueError` on boot if absent.
   - `auto` selects Postgres when `database.url` is configured and `InMemorySaver` otherwise.
-- **Secret hygiene (`AC-8`):** Provide a `redact_dsn()` helper that masks any URL password (`***`) before logging, error formatting, or `repr()` construction; `SecretStr` keeps credentials out of default model representations.
+- **Secret hygiene (`AC-8`):** Provide a `redact_dsn()` helper that masks URL userinfo passwords plus `password=` and `sslpassword=` query parameters (`***`) before logging, error formatting, or `repr()` construction; `SecretStr` keeps credentials out of default model representations.
 
 ### Shared Postgres pool & migrations (`adapters/postgres/`, `app/migrate.py`)
 
@@ -79,7 +79,7 @@ Introduce one shared async Postgres connection pool, a lightweight versioned SQL
 
 ```mermaid
 flowchart TD
-    S["Settings (DatabaseSettings)"] -->|memory or auto without URL| M["InMemorySaver(STATE_TYPES)"]
+    S["Settings (DatabaseSettings)"] -->|"memory (no injected pool) or auto without URL"| M["InMemorySaver(STATE_TYPES)"]
     S -->|postgres or auto with URL| P["PostgresPool(open=False)"]
     P -->|lifespan startup| O["1. await pool.open()"]
     O --> MIG["2. await run_migrations(pool)"]
@@ -94,7 +94,7 @@ flowchart TD
   - Because `AsyncExitStack` unwinds LIFO, `message_service.shutdown()` cancels and awaits every background graph task before the Postgres pool closes, eliminating in-flight pool-closed errors on shutdown.
   - Startup opens the pool, runs pending SQL migrations (when enabled), constructs `AsyncPostgresSaver` inside the active loop, runs `await checkpointer.setup()` (when enabled), and only then runs `sync_catalog_on_startup` and `yield`.
 - **Layering enforcement (`AC-8`):**
-  - `pyproject.toml` `import-linter` forbidden contracts block `psycopg`, `psycopg_pool`, and `langgraph_checkpoint_postgres` in `felops.services`, `felops.orchestrator`, `felops.domain`, and `felops.ports`.
+  - `pyproject.toml` `import-linter` forbidden contracts block `psycopg`, `psycopg_pool`, and `langgraph_checkpoint_postgres` in `felops.services`, `felops.orchestrator`, `felops.domain`, `felops.ports`, and `felops.api` (`API does not import Postgres vendors`, 7 contracts total). `api/deps.py` keeps `PostgresPool` under `if TYPE_CHECKING:` and `app/container.py` defers Postgres adapter imports until Postgres is active.
 
 ## 4. Delivery roadmap
 
@@ -136,7 +136,7 @@ flowchart TD
   - **Credential leakage in logs/exceptions/repr:** Mitigated by `SecretStr` on `DatabaseSettings.url` and `redact_dsn()` formatting across pool `repr()`, logs, and validation errors.
   - **M8 shared doc alignment:** Deferred catalog Postgres persistence is documented in `ADR-0008` and flagged for the Backend contract-sync PR so shared docs (`ai-service-contract.md` §1, `ai_system_design_and_architecture.md` §4.3) are updated jointly.
 - **Deploy order:** Ensure `DATABASE__URL` (or `DATABASE_URL`) points at reachable Postgres → optionally run `uv run python -m felops.app.migrate` → deploy API container (`lifespan` opens pool, runs idempotent SQL migrations and `AsyncPostgresSaver.setup()`, then starts serving).
-- **Rollback:** Set `DATABASE__CHECKPOINTER_BACKEND=memory` for an immediate config rollback to `InMemorySaver` without dropping data, or `git revert` the Slice PRs. Additive Postgres tables remain harmless if left in place; deleting Postgres volumes or tables requires explicit authorization.
+- **Rollback:** Set `DATABASE__CHECKPOINTER_BACKEND=memory` for an immediate config rollback to `InMemorySaver` (which also skips `PostgresPool` construction when `postgres` is not explicitly injected) without dropping data, or `git revert` the Slice PRs. Additive Postgres tables remain harmless if left in place; deleting Postgres volumes or tables requires explicit authorization.
 
 ## 6. Session notes
 
@@ -145,3 +145,6 @@ flowchart TD
   - `uv run pytest tests/integration/test_postgres_checkpointer_live.py -v` passed **6/6** live tests against real `postgres:16`, TEI (`BAAI/bge-m3`), Qdrant, and live LLM (`AC-1`–`AC-6`, including strict msgpack `AgentState` round-trip, cross-restart durability & `agent_config` V1/V2 semantics, workspace isolation, `interrupt()`/`Command(resume=...)` across restart, and full Container restart E2E). Note: top-level `StrEnum` channel `handoff` is inlined by `AsyncPostgresSaver` as JSONB string and rehydrated to `HandoffReason` by `AgentState.model_validate`.
   - Unreachable-Postgres skip check (`DATABASE__URL` on closed port, no `LLM__API_KEY`) skipped **6/6** live Postgres tests cleanly; `env -u LLM__API_KEY -u DATABASE_URL -u DATABASE__URL uv run pytest -q` passed **2183 passed, 51 skipped**; `uv run pytest -m "not live" -q` passed **2178 passed, 34 skipped, 22 deselected**.
   - `uv run ruff check .`, `uv run lint-imports` (`6 kept, 0 broken`), `docker compose -f docker/docker-compose.yml --env-file /dev/null config --quiet`, and `bash bin/check-agent-workflow.sh` all passed. Top-level brief/plan status remains `In Progress` pending Docker API restart verification and final review.
+- **2026-12-13 (Deep-review fixes `H1`–`H5`, `M1`–`M4`, `L1`–`L3`, `L6`–`L7` on `gamalosama1/3.1-task`):**
+  - Fixed per-source `DATABASE__URL > DATABASE_URL` precedence via `_DatabaseUrlPrioritySource` and overrode both `DATABASE_URL` and `DATABASE__URL` on Compose `api` (`H1`); guarded `PostgresPool.open()`/`close()` with `asyncio.Lock` and `BaseException` cleanup and moved `pool.open()` inside `try/finally` in `migrate.py` (`H2`, `M2`); preserved DSN `options=` in `_build_pool_options` and added `SET LOCAL statement_timeout = 0` inside each migration transaction (`H3`); added `autocommit` validation, leak-proof `conn.close()` on advisory unlock error/cancellation, and `MigrationError` context wrapping `psycopg.Error` (`H4`, `M4`); skipped `PostgresPool` construction when `checkpointer_backend="memory"` and `postgres is None` (`H5`); added `sslpassword=` redaction (`M1`); deferred Postgres imports in `app/container.py` and `api/deps.py` (`TYPE_CHECKING`) with the 7th `import-linter` contract `API does not import Postgres vendors` (`M3`); hardened `test_postgres_checkpointer_live.py` with cached fast TCP skip probe, lazy `.env` loading, prompt-level `agent_config` assertions, and dead helper cleanup (`L1`, `L2`, `L6`, `L7`); synced `ADR-0008`, `brief.md`, `plan.md`, `project-context.md`, and `tree.txt` (`L3`).
+  - Verified: `uv run ruff check .`, `uv run lint-imports` (`7 kept, 0 broken`), `docker compose -f docker/docker-compose.yml --env-file /dev/null config --quiet`, `bash bin/check-agent-workflow.sh`; fast unreachable-Postgres skip (`6 skipped in 0.99s`); `uv run pytest -m "not live" -q` (`2190 passed, 34 skipped, 22 deselected`); `env -u LLM__API_KEY -u DATABASE_URL -u DATABASE__URL uv run pytest -q` (`2195 passed, 51 skipped`); `uv run python -m felops.app.migrate` (`applied=[], checkpointer_ready=True`); and `uv run pytest tests/integration/test_postgres_checkpointer_live.py -v` (`6 passed in 11.93s`).

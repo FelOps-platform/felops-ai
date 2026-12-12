@@ -837,6 +837,55 @@ def test_database_url_precedence_and_dotenv_isolation(
     assert explicit.database.url.get_secret_value() == "postgresql://explicit:pw5@db:5432/app"
 
 
+def test_os_env_database_url_overrides_dotenv_nested_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DATABASE__URL=postgresql://dotenv_nested:pw_dotenv@localhost:5432/felops\n"
+        "DATABASE_URL=postgresql://dotenv_flat:pw_flat@localhost:5432/felops\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("DATABASE__URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://os_flat:pw_env@postgres:5432/felops")
+
+    from_os_flat = Settings(_env_file=env_file)
+    assert from_os_flat.database.url is not None
+    assert (
+        from_os_flat.database.url.get_secret_value()
+        == "postgresql://os_flat:pw_env@postgres:5432/felops"
+    )
+
+    # Placeholder OS DATABASE__URL still defers to valid OS DATABASE_URL.
+    monkeypatch.setenv("DATABASE__URL", "placeholder")
+    placeholder_os_nested = Settings(_env_file=env_file)
+    assert placeholder_os_nested.database.url is not None
+    assert (
+        placeholder_os_nested.database.url.get_secret_value()
+        == "postgresql://os_flat:pw_env@postgres:5432/felops"
+    )
+
+    # Non-placeholder OS DATABASE__URL overrides OS DATABASE_URL and .env.
+    monkeypatch.setenv("DATABASE__URL", "postgresql://os_nested:pw_env2@postgres:5432/felops")
+    from_os_nested = Settings(_env_file=env_file)
+    assert from_os_nested.database.url is not None
+    assert (
+        from_os_nested.database.url.get_secret_value()
+        == "postgresql://os_nested:pw_env2@postgres:5432/felops"
+    )
+
+    # Constructor database_url beats OS env and .env.
+    explicit_flat = Settings(
+        _env_file=env_file,
+        database_url="postgresql://init_flat:pw_init@db:5432/felops",
+    )
+    assert explicit_flat.database.url is not None
+    assert (
+        explicit_flat.database.url.get_secret_value()
+        == "postgresql://init_flat:pw_init@db:5432/felops"
+    )
+
+
 @pytest.mark.parametrize("url", [None, "", "   ", "placeholder", "changeme", "your_url_here"])
 def test_database_postgres_backend_rejects_missing_or_placeholder_url(
     url: str | None,
@@ -931,6 +980,14 @@ def test_database_settings_bounds_and_to_postgres_config() -> None:
         (
             "postgresql://user@db.internal:5432/felops?sslmode=require&password=SUPER_SECRET_PW",
             "postgresql://user@db.internal:5432/felops?sslmode=require&password=***",
+        ),
+        (
+            "postgresql://user@db.internal:5432/felops?sslmode=require&sslpassword=SUPER_SECRET_PW",
+            "postgresql://user@db.internal:5432/felops?sslmode=require&sslpassword=***",
+        ),
+        (
+            "postgresql://user@db.internal:5432/felops?SSLPassword=SUPER_SECRET_PW",
+            "postgresql://user@db.internal:5432/felops?SSLPassword=***",
         ),
         ("not a dsn", "<invalid-dsn>"),
         ("", "<invalid-dsn>"),

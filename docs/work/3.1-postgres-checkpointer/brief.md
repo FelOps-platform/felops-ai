@@ -1,6 +1,6 @@
 # Feature brief: Shared Postgres pool, migrations, and checkpointer (Task 3.1)
 
-- **Status:** In Progress
+- **Status:** Done
 - **Created:** 2026-12-12 · **Plan:** [plan.md](plan.md) · **Issue:** [#32](https://github.com/FelOps-platform/felops-ai/issues/32)
 
 ## Context & goal
@@ -41,8 +41,8 @@ Introducing a shared async Postgres connection pool, a lightweight versioned SQL
 - [x] **AC-4 (Restart durability & `agent_config` semantics):** Conversation messages, `agent_config`, `effective_tools`, and execution trace survive a full pool, process, or container restart; Turn 2 without a new `agent_config` preserves Turn 1's copy, whereas Turn 2 with an updated `agent_config` replaces and persists the new copy.
 - [x] **AC-5 (Workspace isolation):** Identical `conversation_id` values under two different `workspace_id`s produce isolated `{workspace_id}:{conversation_id}` checkpoints with zero cross-workspace leakage.
 - [x] **AC-6 (Pause/resume durability):** A graph paused with `interrupt()` survives full pool and graph teardown and restart, and resumes cleanly via `Command(resume=...)` with its `agent_config` intact.
-- [x] **AC-7 (Backend selector & config validation):** `database.checkpointer_backend` supports `auto`, `postgres`, and `memory`: `auto` selects Postgres when `database.url` (or `DATABASE_URL`) is configured and `InMemorySaver` otherwise; `postgres` fails fast if the URL is missing or a placeholder; `memory` forces `InMemorySaver`. Invalid URL schemes or pool bounds fail fast before opening sockets.
-- [x] **AC-8 (Layering & secret hygiene):** `import-linter` forbids `psycopg`, `psycopg_pool`, and `langgraph_checkpoint_postgres` in `services`, `orchestrator`, `domain`, and `ports`; the DSN password never appears in `repr()`, logs, or exceptions.
+- [x] **AC-7 (Backend selector & config validation):** `database.checkpointer_backend` supports `auto`, `postgres`, and `memory`: `auto` selects Postgres when `database.url` (or `DATABASE_URL`) is configured and `InMemorySaver` otherwise; `postgres` fails fast if the URL is missing or a placeholder; `memory` forces `InMemorySaver` and skips `PostgresPool` creation when `postgres` is not explicitly injected. Invalid URL schemes or pool bounds fail fast before opening sockets.
+- [x] **AC-8 (Layering & secret hygiene):** `import-linter` forbids `psycopg`, `psycopg_pool`, and `langgraph_checkpoint_postgres` in `services`, `orchestrator`, `domain`, `ports`, and `api`; the DSN password (including `sslpassword=`) never appears in `repr()`, logs, or exceptions.
 
 ## References
 

@@ -7,13 +7,15 @@ from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 _ALLOWED_SCHEMES = frozenset({"postgresql", "postgres"})
+_REDACTED_QUERY_KEYS = frozenset({"password", "sslpassword"})
 
 
 def redact_dsn(dsn: str) -> str:
     """Return a credential-safe representation of a Postgres DSN.
 
-    Masks any password in the URL userinfo or ``password=`` query parameter
-    with ``***``; returns ``"<invalid-dsn>"`` for unparseable or malformed DSNs.
+    Masks any password in the URL userinfo or ``password=`` / ``sslpassword=``
+    query parameters with ``***``; returns ``"<invalid-dsn>"`` for unparseable
+    or malformed DSNs.
     """
     if not isinstance(dsn, str):
         return "<invalid-dsn>"
@@ -47,9 +49,10 @@ def redact_dsn(dsn: str) -> str:
     query = parsed.query
     if query:
         pairs = parse_qsl(query, keep_blank_values=True)
-        if any(key.casefold() == "password" for key, _ in pairs):
+        if any(key.casefold() in _REDACTED_QUERY_KEYS for key, _ in pairs):
             redacted_pairs = [
-                (key, "***" if key.casefold() == "password" else val) for key, val in pairs
+                (key, "***" if key.casefold() in _REDACTED_QUERY_KEYS else val)
+                for key, val in pairs
             ]
             query = urlencode(redacted_pairs, safe="*")
 

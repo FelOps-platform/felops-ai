@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from contextlib import asynccontextmanager
@@ -12,6 +13,7 @@ from psycopg.rows import dict_row
 
 from felops.adapters.postgres import PostgresConfig, PostgresPool, redact_dsn
 from felops.adapters.postgres import pool as pool_module
+from felops.adapters.postgres.pool import _build_pool_options
 
 
 def test_postgres_config_validates_dsn_and_bounds_without_leaking_password() -> None:
@@ -30,6 +32,10 @@ def test_postgres_config_validates_dsn_and_bounds_without_leaking_password() -> 
     assert "SUPER_SECRET_PW" not in repr(cfg)
     assert redact_dsn("postgres://felops:SUPER_SECRET_PW@db.internal/felops") == (
         "postgres://felops:***@db.internal/felops"
+    )
+    assert (
+        redact_dsn("postgresql://felops@db.internal:5432/felops?sslpassword=SUPER_SECRET_PW")
+        == "postgresql://felops@db.internal:5432/felops?sslpassword=***"
     )
 
     for bad_dsn in (
@@ -230,3 +236,116 @@ async def test_postgres_pool_open_close_connection_transaction_and_health_check(
     await pool.close()  # idempotent
     assert pool.is_open is False
     assert pool.raw_pool.close_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("dsn", "timeout_ms", "expected_options"),
+    [
+        (
+            "postgresql://felops:pw@db:5432/felops",
+            15_000,
+            "-c statement_timeout=15000",
+        ),
+        (
+            "postgresql://felops:pw@db:5432/felops?options=-c%20search_path%3Dcustom",
+            15_000,
+            "-c search_path=custom -c statement_timeout=15000",
+        ),
+        (
+            "postgresql://felops:pw@db:5432/felops?options=-c%20statement_timeout%3D5000",
+            15_000,
+            "-c statement_timeout=5000",
+        ),
+        (
+            "postgresql://felops:pw@db:5432/felops?options=--statement_timeout%3D5000",
+            15_000,
+            "--statement_timeout=5000",
+        ),
+        (
+            "postgresql://felops:pw@db:5432/felops?options=endpoint%3Dep-123",
+            15_000,
+            "endpoint=ep-123 -c statement_timeout=15000",
+        ),
+    ],
+)
+def test_postgres_pool_preserves_dsn_options(
+    dsn: str,
+    timeout_ms: int,
+    expected_options: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _build_pool_options(dsn, timeout_ms) == expected_options
+
+    captured_init: dict[str, Any] = {}
+
+    class _FakeRawPool:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_init.update(kwargs)
+            self.closed = True
+
+    monkeypatch.setattr(pool_module, "AsyncConnectionPool", _FakeRawPool)
+    PostgresPool(PostgresConfig(dsn=dsn, statement_timeout_ms=timeout_ms))
+    assert captured_init["kwargs"]["options"] == expected_options
+
+
+@pytest.mark.asyncio
+async def test_postgres_pool_concurrent_open_serialized_and_cancel_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+
+    class _ConcurrentFakeRawPool:
+        def __init__(self) -> None:
+            self.closed = True
+            self.open_calls = 0
+            self.close_calls = 0
+            self.in_open = False
+
+        async def open(self, *, wait: bool = False, timeout: float = 30.0) -> None:
+            if self.in_open:
+                raise AssertionError("concurrent raw pool.open() is forbidden")
+            self.in_open = True
+            self.open_calls += 1
+            started.set()
+            try:
+                await proceed.wait()
+                self.closed = False
+            finally:
+                self.in_open = False
+
+        async def close(self, *, timeout: float = 5.0) -> None:
+            self.close_calls += 1
+            self.closed = True
+
+    monkeypatch.setattr(pool_module, "AsyncConnectionPool", lambda **kw: _ConcurrentFakeRawPool())
+    pool = PostgresPool(PostgresConfig(dsn="postgresql://felops:pw@db:5432/felops"))
+
+    t1 = asyncio.create_task(pool.open())
+    await started.wait()
+    t2 = asyncio.create_task(pool.open())
+    await asyncio.sleep(0)
+    proceed.set()
+    await asyncio.gather(t1, t2)
+
+    assert pool.is_open is True
+    assert pool.raw_pool.open_calls == 1
+    assert pool.raw_pool.close_calls == 0
+
+    # Cancelling open() cleans up underlying raw pool and re-raises CancelledError untouched.
+    cancel_pool = PostgresPool(PostgresConfig(dsn="postgresql://felops:pw@db:5432/felops"))
+    cancel_started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def _blocking_open(*, wait: bool = False, timeout: float = 30.0) -> None:
+        cancel_started.set()
+        await never.wait()
+
+    monkeypatch.setattr(cancel_pool.raw_pool, "open", _blocking_open)
+    task = asyncio.create_task(cancel_pool.open())
+    await cancel_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancel_pool.is_open is False
+    assert cancel_pool.raw_pool.close_calls == 1

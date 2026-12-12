@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import hmac
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 from fastapi import Depends, HTTPException, Path, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langgraph.graph.state import CompiledStateGraph
 
-from felops.adapters.postgres import PostgresPool
 from felops.app.settings import Settings
 from felops.domain.workspace import WorkspaceContext, coerce_domain_id, workspace_ctx_var
 from felops.ports.connector import Connector
@@ -17,6 +16,9 @@ from felops.ports.vector import VectorStore
 from felops.services.event_bus import EventBus
 from felops.services.knowledge_sources import KnowledgeSourceService
 from felops.services.message_service import MessageService
+
+if TYPE_CHECKING:
+    from felops.adapters.postgres import PostgresPool
 
 security = HTTPBearer(auto_error=False)
 AgentIdPath = Annotated[str, Path(description="Agent identifier", min_length=1, max_length=255)]

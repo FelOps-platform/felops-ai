@@ -55,7 +55,9 @@ known-first-party = ["evals"]
 [tool.pytest.ini_options]
 pythonpath = [".", "src"]
 testpaths = ["tests"]
-markers = ["live: live LLM API round-trip tests (requires LLM__API_KEY)"]
+markers = [
+    "live: live external service integration tests (requires LLM__API_KEY, Postgres, TEI, or Qdrant)",
+]
 
 [tool.importlinter]
 root_package = "felops"
@@ -180,5 +182,16 @@ forbidden_modules = [
     "trafilatura",
     "courlan",
     "htmldate",
+]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "API does not import Postgres vendors"
+type = "forbidden"
+source_modules = ["felops.api"]
+forbidden_modules = [
+    "psycopg",
+    "psycopg_pool",
+    "langgraph_checkpoint_postgres",
 ]
 allow_indirect_imports = true

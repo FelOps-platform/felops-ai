@@ -28,7 +28,7 @@ Without one shared Postgres driver, connection pool lifecycle, and migration con
   - Runs idempotently at startup (configurable) and via `python -m felops.app.migrate`.
   - Leaves LangGraph checkpoint tables owned by idempotent `AsyncPostgresSaver.setup()` rather than duplicating upstream DDL in custom SQL files.
 - **M8 catalog persistence deferred for V1:** Do **not** add a Postgres `catalog` table in Task `3.1`. Task `2.10` (`#158`) already initializes `ToolRegistry` via startup `GET /catalog?full=true` with fail-soft fallback to the packaged seed catalog and applies live `PUT /catalog` pushes, which is sufficient for V1 single-process deployments ([ADR-0005](ADR-0005-backend-catalog-and-effective-tools.md)). Revisit only if multi-replica coordination or Backend-offline cold-start freshness becomes required. Keep [Contract §1](../new_version/ai-service-contract.md) and [Design §4.3](../new_version/ai_system_design_and_architecture.md) unchanged here and flag the wording for the consolidated Backend contract-sync PR.
-- **Layering boundary (`ADR-0001`):** Enforce via `import-linter` in `pyproject.toml` that `psycopg`, `psycopg_pool`, and `langgraph_checkpoint_postgres` are forbidden in `felops.services`, `felops.orchestrator`, `felops.domain`, and `felops.ports`.
+- **Layering boundary (`ADR-0001`):** Enforce via `import-linter` in `pyproject.toml` that `psycopg`, `psycopg_pool`, and `langgraph_checkpoint_postgres` are forbidden in `felops.services`, `felops.orchestrator`, `felops.domain`, `felops.ports`, and `felops.api` (`API does not import Postgres vendors`).
 
 ## Alternatives considered
 
@@ -68,13 +68,13 @@ Without one shared Postgres driver, connection pool lifecycle, and migration con
 ### Operations
 
 - Migration: Set `DATABASE__URL` (or `DATABASE_URL`) and optional `DATABASE__CHECKPOINTER_BACKEND` (`auto` | `postgres` | `memory`). Startup runs pending SQL migrations and `AsyncPostgresSaver.setup()` idempotently by default, or operators can run `uv run python -m felops.app.migrate` prior to rollout.
-- Rollback: Application code rolls back via `git revert` (setting `DATABASE__CHECKPOINTER_BACKEND=memory` restores `InMemorySaver` without dropping tables). Schema tables remain harmlessly additive; dropping data requires explicit authorization per `AGENTS.md`.
+- Rollback: Application code rolls back via `git revert` (setting `DATABASE__CHECKPOINTER_BACKEND=memory` restores `InMemorySaver` and skips `PostgresPool` creation when `postgres` is not explicitly injected, allowing zero-Postgres rollback without dropping tables). Schema tables remain harmlessly additive; dropping data requires explicit authorization per `AGENTS.md`.
 - Monitoring: Log migration versions applied, `checkpointer_backend` selected at startup, pool open/close lifecycle events, and redacted connection targets only (never passwords).
 - Documentation: Tracked in `docs/work/3.1-postgres-checkpointer/` (`brief.md`, `plan.md`), `docs/adr/README.md`, and `pyproject.toml` `import-linter` contracts.
 
 ## Follow-ups
 
-- [ ] Complete Task `3.1` Slices 2–4: settings, shared `PostgresPool` and migration runner, `AsyncPostgresSaver` wiring, and restart/isolation/pause-resume verification.
+- [x] Complete Task `3.1` Slices 2–4: settings, shared `PostgresPool` and migration runner, `AsyncPostgresSaver` wiring, and restart/isolation/pause-resume verification.
 - [ ] Rebase and align open PR [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (Task `3.6` idempotency ledger) onto the shared `psycopg` pool and numbered SQL migration runner.
 - [ ] Flag the M8 V1 catalog persistence deferral in the consolidated Backend contract-sync PR so `ai-service-contract.md` §1 and `ai_system_design_and_architecture.md` §4.3 reflect V1 reality.
 - [ ] Build Tasks `3.5` (`jobs`), `3.11` (`knowledge_sources`), and `4.4` (`events`) schemas as numbered forward-only `.sql` migrations on this runner.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -33,6 +34,8 @@ class _FakeCursor:
 
 class _FakeMigrationConn:
     def __init__(self) -> None:
+        self.autocommit = True
+        self.closed = False
         self.table_exists = False
         self.applied: dict[int, dict[str, Any]] = {}
         self._snapshot: dict[int, dict[str, Any]] | None = None
@@ -40,7 +43,12 @@ class _FakeMigrationConn:
         self.calls: list[tuple[str, Any]] = []
         self.lock_held = False
         self.fail_on_sql_substring: str | None = None
+        self.fail_on_sql_exc: Exception | None = None
         self.fail_on_unlock = False
+        self.unlock_exc: BaseException | None = None
+
+    async def close(self) -> None:
+        self.closed = True
 
     @asynccontextmanager
     async def transaction(self):
@@ -67,9 +75,16 @@ class _FakeMigrationConn:
 
         if normalized.startswith("SELECT pg_advisory_unlock("):
             assert params == (MIGRATION_ADVISORY_LOCK_KEY,)
+            if self.unlock_exc is not None:
+                raise self.unlock_exc
             if self.fail_on_unlock:
                 raise RuntimeError("unlock failed")
             self.lock_held = False
+            return _FakeCursor()
+
+        if normalized == "SET LOCAL statement_timeout = 0":
+            assert params is None
+            assert self.in_tx is True
             return _FakeCursor()
 
         if normalized.startswith("CREATE TABLE IF NOT EXISTS felops_schema_migrations"):
@@ -98,6 +113,8 @@ class _FakeMigrationConn:
         assert params is None
         assert self.in_tx is True
         if self.fail_on_sql_substring and self.fail_on_sql_substring in query:
+            if self.fail_on_sql_exc is not None:
+                raise self.fail_on_sql_exc
             raise RuntimeError("simulated SQL failure")
         return _FakeCursor()
 
@@ -178,12 +195,16 @@ async def test_run_migrations_idempotent_multi_statement_checksum_and_rollback(
     assert pool.conn.lock_held is False
     assert [m["version"] for m in await applied_migrations(pool)] == [1, 2]
 
-    # Verify multi-statement migration executed in simple query mode (params=None).
+    # Verify multi-statement migration executed in simple query mode (params=None)
+    # and disabled statement_timeout inside the migration transaction.
     sql_calls = [
-        (q, p) for q, p in pool.conn.calls if "CREATE TABLE t1" in q
+        (idx, q, p)
+        for idx, (q, p) in enumerate(pool.conn.calls)
+        if "CREATE TABLE t1" in q
     ]
     assert len(sql_calls) == 1
-    assert sql_calls[0][1] is None
+    assert sql_calls[0][2] is None
+    assert pool.conn.calls[sql_calls[0][0] - 1] == ("SET LOCAL statement_timeout = 0", None)
 
     # Re-running is idempotent.
     second = await run_migrations(pool, migrations_dir=tmp_path)
@@ -205,18 +226,60 @@ async def test_run_migrations_idempotent_multi_statement_checksum_and_rollback(
     assert pool.conn.lock_held is False
     assert [m["version"] for m in await applied_migrations(pool)] == [1, 2]
 
-    # Unlock failure must NOT mask the original SQL error.
+    # Unlock failure must NOT mask the original SQL error and closes tainted connection.
     pool.conn.fail_on_unlock = True
     with pytest.raises(RuntimeError, match="simulated SQL failure"):
         await run_migrations(pool, migrations_dir=tmp_path)
+    assert pool.conn.closed is True
 
     # Missing applied migration on disk raises MigrationError.
+    pool.conn.closed = False
     pool.conn.fail_on_unlock = False
     (tmp_path / "0003_broken.sql").unlink()
     (tmp_path / "0002_seed.sql").unlink()
     with pytest.raises(MigrationError, match="missing on disk"):
         await run_migrations(pool, migrations_dir=tmp_path)
     assert pool.conn.lock_held is False
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_autocommit_psycopg_error_and_unlock_cleanup(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "0003_broken.sql").write_text("BAD SQL;\n", encoding="utf-8")
+
+    # Non-autocommit connection rejected before taking advisory lock.
+    non_ac_pool = _FakeMigrationPool()
+    non_ac_pool.conn.autocommit = False
+    with pytest.raises(MigrationError, match="autocommit"):
+        await run_migrations(non_ac_pool, migrations_dir=tmp_path)
+    assert non_ac_pool.conn.calls == []
+
+    # psycopg.Error during SQL apply wraps into MigrationError naming 0003_broken.
+    pg_err_pool = _FakeMigrationPool()
+    pg_err_pool.conn.fail_on_sql_substring = "BAD SQL"
+    pg_err_pool.conn.fail_on_sql_exc = psycopg.errors.SyntaxError("bad syntax")
+    with pytest.raises(MigrationError, match="0003_broken") as err_info:
+        await run_migrations(pg_err_pool, migrations_dir=tmp_path)
+    assert isinstance(err_info.value.__cause__, psycopg.errors.SyntaxError)
+    assert pg_err_pool.conn.lock_held is False
+
+    # Unlock CancelledError closes connection and preserves active error or propagates cancellation.
+    cancel_on_ok_pool = _FakeMigrationPool()
+    (tmp_path / "0003_broken.sql").write_text("SELECT 3;\n", encoding="utf-8")
+    cancel_on_ok_pool.conn.unlock_exc = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await run_migrations(cancel_on_ok_pool, migrations_dir=tmp_path)
+    assert cancel_on_ok_pool.conn.closed is True
+
+    cancel_on_err_pool = _FakeMigrationPool()
+    (tmp_path / "0003_broken.sql").write_text("BAD SQL;\n", encoding="utf-8")
+    cancel_on_err_pool.conn.fail_on_sql_substring = "BAD SQL"
+    cancel_on_err_pool.conn.fail_on_sql_exc = psycopg.errors.SyntaxError("bad syntax")
+    cancel_on_err_pool.conn.unlock_exc = asyncio.CancelledError()
+    with pytest.raises(MigrationError, match="0003_broken"):
+        await run_migrations(cancel_on_err_pool, migrations_dir=tmp_path)
+    assert cancel_on_err_pool.conn.closed is True
 
 
 @pytest.mark.asyncio
@@ -291,6 +354,20 @@ async def test_migrate_cli_runs_migrations_and_checkpointer_setup(
     with pytest.raises(MigrationChecksumError):
         await migrate_module.run_migrate(settings=settings)
     assert events == ["open", "run_migrations_fail", "close"]
+
+    # Pool still closes when pool.open() fails or is cancelled
+    for open_exc in (ConnectionError("connect failed"), asyncio.CancelledError()):
+        events.clear()
+
+        class _FailingOpenPool(_StubPool):
+            async def open(self) -> None:
+                events.append("open_fail")
+                raise open_exc
+
+        monkeypatch.setattr(migrate_module, "PostgresPool", _FailingOpenPool)
+        with pytest.raises(type(open_exc)):
+            await migrate_module.run_migrate(settings=settings)
+        assert events == ["open_fail", "close"]
 
 
 def test_migrate_main_exit_codes(

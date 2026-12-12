@@ -22,8 +22,8 @@ async def run_migrate(settings: Settings | None = None) -> list[int]:
     resolved_settings = settings if settings is not None else Settings()
     config = resolved_settings.database.to_postgres_config()
     pool = PostgresPool(config)
-    await pool.open()
     try:
+        await pool.open()
         applied = await run_migrations(pool)
         checkpointer_ready = False
         if resolved_settings.database.checkpointer_backend != "memory":

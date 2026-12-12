@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
@@ -14,13 +14,6 @@ from felops.adapters.connector import BackendCatalogClient, BackendConnector
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.ingestion.chunker import FixedSizeChunker
 from felops.adapters.ingestion.fetcher import HttpSourceFetcher
-from felops.adapters.postgres import (
-    PostgresConfig,
-    PostgresPool,
-    build_postgres_checkpointer,
-    run_migrations,
-    setup_postgres_checkpointer,
-)
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
 from felops.app.settings import Settings, VisionConfig
@@ -43,6 +36,10 @@ from felops.services.message_service import MessageService
 from felops.services.policy import PolicyEngine
 from felops.services.retrieval.dense import DenseRetriever
 from felops.services.tool_registry import ToolRegistry
+
+if TYPE_CHECKING:
+    from felops.adapters.postgres.config import PostgresConfig
+    from felops.adapters.postgres.pool import PostgresPool
 
 logger = logging.getLogger(__name__)
 
@@ -149,8 +146,10 @@ def init_container(
     # startup failures never leave unclosed httpx/Qdrant clients behind.
     db_settings = resolved_settings.database
     postgres_config: PostgresConfig | None = None
-    if postgres is None and (
-        db_settings.checkpointer_backend == "postgres" or db_settings.url is not None
+    if (
+        postgres is None
+        and db_settings.checkpointer_backend != "memory"
+        and (db_settings.checkpointer_backend == "postgres" or db_settings.url is not None)
     ):
         postgres_config = db_settings.to_postgres_config()
     wants_postgres_checkpointer = (
@@ -240,15 +239,22 @@ def init_container(
 
         resolved_llm = LiteLLMProvider(**llm_config)
 
-    resolved_postgres = (
-        postgres
-        if postgres is not None
-        else (PostgresPool(postgres_config) if postgres_config is not None else None)
-    )
+    resolved_postgres: PostgresPool | None
+    if postgres is not None:
+        resolved_postgres = postgres
+    elif postgres_config is not None:
+        from felops.adapters.postgres.pool import PostgresPool
+
+        resolved_postgres = PostgresPool(postgres_config)
+    else:
+        resolved_postgres = None
+
     resolved_checkpointer: BaseCheckpointSaver | None
     if checkpointer is not None:
         resolved_checkpointer = checkpointer
     elif wants_postgres_checkpointer:
+        from felops.adapters.postgres.checkpointer import build_postgres_checkpointer
+
         assert resolved_postgres is not None
         resolved_checkpointer = build_postgres_checkpointer(resolved_postgres)
     else:
@@ -416,9 +422,13 @@ async def startup_container(container: Container) -> None:
     await container.postgres.open()
     db_settings = container.settings.database
     if db_settings.run_migrations_on_startup:
+        from felops.adapters.postgres.migrations import run_migrations
+
         await run_migrations(container.postgres)
     if db_settings.setup_checkpointer_on_startup:
         from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
         if isinstance(container.checkpointer, AsyncPostgresSaver):
+            from felops.adapters.postgres.checkpointer import setup_postgres_checkpointer
+
             await setup_postgres_checkpointer(container.checkpointer)

@@ -2,19 +2,40 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
+import re
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
 
 from psycopg import AsyncConnection
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from felops.adapters.postgres.config import PostgresConfig
 
 logger = logging.getLogger(__name__)
+
+_STATEMENT_TIMEOUT_OPT_RE = re.compile(r"(?:^|[\s-]|-c)statement_timeout\s*=", re.IGNORECASE)
+
+
+def _build_pool_options(dsn: str, statement_timeout_ms: int) -> str:
+    """Preserve DSN ``options=`` params and append default ``statement_timeout`` if absent."""
+    existing_options = ""
+    try:
+        raw_options = conninfo_to_dict(dsn).get("options")
+    except Exception:
+        raw_options = None
+    if isinstance(raw_options, str):
+        existing_options = raw_options.strip()
+    if existing_options:
+        if _STATEMENT_TIMEOUT_OPT_RE.search(existing_options):
+            return existing_options
+        return f"{existing_options} -c statement_timeout={statement_timeout_ms}"
+    return f"-c statement_timeout={statement_timeout_ms}"
 
 
 class PostgresPool:
@@ -27,6 +48,7 @@ class PostgresPool:
     def __init__(self, config: PostgresConfig) -> None:
         self._config = config
         self._is_open = False
+        self._lifecycle_lock = asyncio.Lock()
         # AsyncPostgresSaver.setup() runs CREATE INDEX CONCURRENTLY (requires
         # autocommit=True) and indexes rows by column name (dict_row).
         # prepare_threshold=0 keeps transaction-pooler (PgBouncer) compatibility.
@@ -43,7 +65,7 @@ class PostgresPool:
                 "prepare_threshold": 0,
                 "row_factory": dict_row,
                 "connect_timeout": max(1, math.ceil(config.connect_timeout)),
-                "options": f"-c statement_timeout={config.statement_timeout_ms}",
+                "options": _build_pool_options(config.dsn, config.statement_timeout_ms),
             },
         )
 
@@ -77,39 +99,44 @@ class PostgresPool:
 
     async def open(self) -> None:
         """Open the pool and wait for ``min_size`` connections (idempotent)."""
-        if self.is_open:
-            return
-        try:
-            await self._pool.open(wait=True, timeout=self._config.pool_timeout)
-        except Exception as exc:
-            self._is_open = False
+        async with self._lifecycle_lock:
+            if self.is_open:
+                return
             try:
-                await self._pool.close()
-            except Exception:
-                pass
-            logger.error(
-                "Failed to open Postgres pool for %s (%s)",
+                await self._pool.open(wait=True, timeout=self._config.pool_timeout)
+            except BaseException as exc:
+                self._is_open = False
+                try:
+                    await self._pool.close()
+                except BaseException:
+                    pass
+                if isinstance(exc, Exception):
+                    logger.error(
+                        "Failed to open Postgres pool for %s (%s)",
+                        self.redacted_dsn,
+                        type(exc).__name__,
+                    )
+                    raise ConnectionError(
+                        f"Failed to open Postgres pool for {self.redacted_dsn}: "
+                        f"{type(exc).__name__}"
+                    ) from None
+                raise
+            self._is_open = True
+            logger.info(
+                "Opened Postgres pool for %s (min_size=%d, max_size=%d)",
                 self.redacted_dsn,
-                type(exc).__name__,
+                self._config.min_size,
+                self._config.max_size,
             )
-            raise ConnectionError(
-                f"Failed to open Postgres pool for {self.redacted_dsn}: {type(exc).__name__}"
-            ) from None
-        self._is_open = True
-        logger.info(
-            "Opened Postgres pool for %s (min_size=%d, max_size=%d)",
-            self.redacted_dsn,
-            self._config.min_size,
-            self._config.max_size,
-        )
 
     async def close(self) -> None:
         """Close the pool and release its background workers (idempotent)."""
-        if not self._is_open and bool(getattr(self._pool, "closed", True)):
-            return
-        self._is_open = False
-        await self._pool.close()
-        logger.info("Closed Postgres pool for %s", self.redacted_dsn)
+        async with self._lifecycle_lock:
+            if not self._is_open and bool(getattr(self._pool, "closed", True)):
+                return
+            self._is_open = False
+            await self._pool.close()
+            logger.info("Closed Postgres pool for %s", self.redacted_dsn)
 
     @asynccontextmanager
     async def connection(self) -> AsyncIterator[AsyncConnection[Any]]:

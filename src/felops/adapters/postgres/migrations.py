@@ -126,7 +126,10 @@ async def run_migrations(
     newly_applied: list[int] = []
 
     async with pool.connection() as conn:
+        if not getattr(conn, "autocommit", True):
+            raise MigrationError("run_migrations requires an autocommit connection")
         await conn.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_ADVISORY_LOCK_KEY,))
+        active_exc: BaseException | None = None
         try:
             await conn.execute(_CREATE_MIGRATIONS_TABLE_SQL)
             cur = await conn.execute(
@@ -156,30 +159,50 @@ async def run_migrations(
             for migration in migrations:
                 if migration.version in applied_versions:
                     continue
-                async with conn.transaction():
-                    if migration.sql.strip():
-                        # Omit params so psycopg v3 executes in simple query mode
-                        # and supports multi-statement SQL migration files.
-                        await conn.execute(migration.sql)
-                    await conn.execute(
-                        "INSERT INTO felops_schema_migrations (version, name, checksum) "
-                        "VALUES (%s, %s, %s)",
-                        (migration.version, migration.name, migration.checksum),
-                    )
+                try:
+                    async with conn.transaction():
+                        await conn.execute("SET LOCAL statement_timeout = 0")
+                        if migration.sql.strip():
+                            # Omit params so psycopg v3 executes in simple query mode
+                            # and supports multi-statement SQL migration files.
+                            await conn.execute(migration.sql)
+                        await conn.execute(
+                            "INSERT INTO felops_schema_migrations (version, name, checksum) "
+                            "VALUES (%s, %s, %s)",
+                            (migration.version, migration.name, migration.checksum),
+                        )
+                except psycopg.Error as exc:
+                    raise MigrationError(
+                        f"Failed applying migration {migration.version:04d}_{migration.name}: "
+                        f"{type(exc).__name__}"
+                    ) from exc
                 newly_applied.append(migration.version)
                 logger.info(
                     "Applied Postgres migration %04d_%s",
                     migration.version,
                     migration.name,
                 )
+        except BaseException as exc:
+            active_exc = exc
+            raise
         finally:
             try:
                 await conn.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_ADVISORY_LOCK_KEY,))
-            except Exception as exc:
-                logger.warning(
-                    "Failed to release Postgres migration advisory lock (%s)",
-                    type(exc).__name__,
-                )
+            except BaseException as unlock_exc:
+                close_fn = getattr(conn, "close", None)
+                if callable(close_fn):
+                    try:
+                        await close_fn()
+                    except BaseException:
+                        pass
+                if isinstance(unlock_exc, Exception):
+                    logger.warning(
+                        "Failed to release Postgres migration advisory lock (%s); "
+                        "closed connection to release session lock",
+                        type(unlock_exc).__name__,
+                    )
+                elif active_exc is None:
+                    raise
 
     return newly_applied
 

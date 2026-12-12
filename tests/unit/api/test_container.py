@@ -1420,7 +1420,7 @@ async def test_init_container_postgres_backend_selection(monkeypatch: pytest.Mon
     assert isinstance(pg_explicit.postgres, PostgresPool)
     assert isinstance(pg_explicit.checkpointer, AsyncPostgresSaver)
 
-    # memory backend with URL -> PostgresPool stays on Container while graph uses InMemorySaver
+    # memory backend with URL -> zero-Postgres by default (postgres=None, InMemorySaver)
     mem_with_url = init_container(
         settings=Settings(
             _env_file=None,
@@ -1430,15 +1430,37 @@ async def test_init_container_postgres_backend_selection(monkeypatch: pytest.Mon
             },
         )
     )
-    assert isinstance(mem_with_url.postgres, PostgresPool)
-    assert mem_with_url.postgres.is_open is False
+    assert mem_with_url.postgres is None
     assert isinstance(mem_with_url.checkpointer, InMemorySaver)
 
-    # Explicit checkpointer and postgres overrides are preserved
+    # memory backend with placeholder URL also succeeds without Postgres
+    mem_with_placeholder = init_container(
+        settings=Settings(
+            _env_file=None,
+            database={
+                "url": "placeholder",
+                "checkpointer_backend": "memory",
+            },
+        )
+    )
+    assert mem_with_placeholder.postgres is None
+    assert isinstance(mem_with_placeholder.checkpointer, InMemorySaver)
+
+    # Explicit checkpointer and postgres overrides are preserved (even in memory mode)
     explicit_cp = InMemorySaver()
     explicit_pool = PostgresPool(
         PostgresConfig(dsn="postgresql://felops:pw@127.0.0.1:1/felops")
     )
+    mem_explicit_pool = init_container(
+        settings=Settings(
+            _env_file=None,
+            database={"checkpointer_backend": "memory"},
+        ),
+        postgres=explicit_pool,
+    )
+    assert mem_explicit_pool.postgres is explicit_pool
+    assert isinstance(mem_explicit_pool.checkpointer, InMemorySaver)
+
     overridden = init_container(
         settings=Settings(
             _env_file=None,
@@ -1458,6 +1480,9 @@ async def test_init_container_postgres_backend_selection(monkeypatch: pytest.Mon
 async def test_startup_container_respects_flags_and_noop_without_postgres(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import felops.adapters.postgres.checkpointer as pg_checkpointer_module
+    import felops.adapters.postgres.migrations as pg_migrations_module
+
     calls: list[str] = []
 
     no_pg = init_container(settings=_unconfigured_settings(monkeypatch))
@@ -1470,8 +1495,8 @@ async def test_startup_container_respects_flags_and_noop_without_postgres(
     async def _fake_setup_cp(cp: object) -> None:
         calls.append("setup_cp")
 
-    monkeypatch.setattr(container_module, "run_migrations", _fake_run_migrations)
-    monkeypatch.setattr(container_module, "setup_postgres_checkpointer", _fake_setup_cp)
+    monkeypatch.setattr(pg_migrations_module, "run_migrations", _fake_run_migrations)
+    monkeypatch.setattr(pg_checkpointer_module, "setup_postgres_checkpointer", _fake_setup_cp)
 
     pool = PostgresPool(PostgresConfig(dsn="postgresql://felops:pw@127.0.0.1:1/felops"))
     monkeypatch.setattr(pool, "open", lambda: _async_record(calls, "open"))
@@ -1523,6 +1548,8 @@ async def _async_record(events: list[str], label: str) -> None:
 def test_lifespan_startup_order_and_lifo_teardown_closes_postgres_last(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import felops.adapters.postgres.checkpointer as pg_checkpointer_module
+    import felops.adapters.postgres.migrations as pg_migrations_module
     import felops.api.main as main_module
 
     events: list[str] = []
@@ -1569,8 +1596,8 @@ def test_lifespan_startup_order_and_lifo_teardown_closes_postgres_last(
 
     monkeypatch.setattr(PostgresPool, "open", _fake_open)
     monkeypatch.setattr(PostgresPool, "close", _fake_close)
-    monkeypatch.setattr(container_module, "run_migrations", _fake_run_migrations)
-    monkeypatch.setattr(container_module, "setup_postgres_checkpointer", _fake_setup_cp)
+    monkeypatch.setattr(pg_migrations_module, "run_migrations", _fake_run_migrations)
+    monkeypatch.setattr(pg_checkpointer_module, "setup_postgres_checkpointer", _fake_setup_cp)
     monkeypatch.setattr(main_module, "sync_catalog_on_startup", _fake_sync_catalog)
     monkeypatch.setattr(MessageService, "shutdown", _tracked_msg_shutdown)
     monkeypatch.setattr(EventBus, "close", _tracked_bus_close)
@@ -1597,6 +1624,8 @@ def test_lifespan_startup_order_and_lifo_teardown_closes_postgres_last(
 def test_lifespan_closes_postgres_and_clears_state_if_startup_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import felops.adapters.postgres.migrations as pg_migrations_module
+
     events: list[str] = []
     monkeypatch.setenv("DATABASE__URL", "postgresql://felops:pw@127.0.0.1:1/felops")
 
@@ -1612,7 +1641,7 @@ def test_lifespan_closes_postgres_and_clears_state_if_startup_fails(
 
     monkeypatch.setattr(PostgresPool, "open", _fake_open)
     monkeypatch.setattr(PostgresPool, "close", _fake_close)
-    monkeypatch.setattr(container_module, "run_migrations", _failing_migrations)
+    monkeypatch.setattr(pg_migrations_module, "run_migrations", _failing_migrations)
 
     with pytest.raises(RuntimeError, match="migration failed"):
         with TestClient(app):
@@ -1620,6 +1649,37 @@ def test_lifespan_closes_postgres_and_clears_state_if_startup_fails(
 
     assert events == ["postgres.open", "run_migrations_fail", "postgres.close"]
     assert app.state.postgres is None
+
+
+def test_lifespan_memory_backend_ignores_database_url_without_opening_postgres(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://felops:pw@127.0.0.1:1/felops")
+    monkeypatch.setenv("DATABASE__CHECKPOINTER_BACKEND", "memory")
+
+    async def _forbid_open(self: PostgresPool) -> None:
+        raise AssertionError("PostgresPool.open should not be called in memory mode")
+
+    monkeypatch.setattr(PostgresPool, "open", _forbid_open)
+
+    with TestClient(app):
+        assert app.state.postgres is None
+        assert isinstance(app.state.container.checkpointer, InMemorySaver)
+
+
+def test_importing_app_and_api_modules_does_not_load_postgres_vendors() -> None:
+    script = (
+        "import sys\n"
+        "import felops.app.settings\n"
+        "import felops.app.container\n"
+        "import felops.api.deps\n"
+        "import felops.api.main\n"
+        "forbidden = ('psycopg', 'psycopg_pool', 'langgraph_checkpoint_postgres', "
+        "'langgraph.checkpoint.postgres')\n"
+        "loaded = [name for name in sys.modules if name.startswith(forbidden)]\n"
+        "assert not loaded, f'Unexpected Postgres vendor modules loaded: {loaded}'\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
 
 
 def test_get_postgres_uninitialized_raises() -> None:
