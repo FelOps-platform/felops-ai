@@ -28,7 +28,7 @@ felops-ai/
 ├── scripts/                        # one-command demos and failure drills
 │   └── demo_p1.sh                  # P1 — end-to-end RAG demo
 │
-├── evals/                          # measured gate for every swap (§5). CI blocks regressions here.
+├── evals/                          # measured gate for every swap (§5). CI runs offline checks; live regression gating is P8 (8.4, 8.7).
 │   ├── README.md                   # P2·2.9 — offline/live usage, provenance and baseline workflow
 │   ├── __init__.py                 # P2·2.9 — run_suite, compare (§4 Evaluation Harness seam)
 │   ├── retrieval/                  # P2·2.9 — dataset loader, metrics, runner, comparison, CLI
@@ -46,6 +46,7 @@ felops-ai/
 ├── console/                        # empty till P5·5.2 — the demo surface for the presentation
 │
 ├── docs/                           # architecture, contracts, ADRs, work records
+│   ├── .gitkeep                    # placeholder
 │   ├── adr/                        # ADR-0001..ADR-0007, README.md
 │   ├── new_version/                # ai_system_design_and_architecture.md, ai-service-contract.md, Execution Plan
 │   ├── templates/                  # ADR-template.md, feature-template.md, implementation-plan-template.md
@@ -55,7 +56,8 @@ felops-ai/
 │   │   ├── 2.7-document-parsers/   # brief.md, plan.md (Part 1 PDF #152, Part 2 DOCX #156)
 │   │   ├── 2.8-web-url-parser/     # brief.md, plan.md (Web URL parser #157)
 │   │   ├── 2.9-retrieval-eval-seed/  # brief.md, plan.md (bilingual retrieval eval seed & live BGE-M3 baseline #31)
-│   │   └── 2.10-catalog-sync/      # brief.md, plan.md (catalog sync: PUT /catalog + startup pull)
+│   │   ├── 2.10-catalog-sync/      # brief.md, plan.md (catalog sync: PUT /catalog + startup pull)
+│   │   └── pre-p3-hardening/       # plan.md (H1/H2, M1–M6, L1–L2, L4–L6 fixes; deferred items)
 │   ├── project-context.md          # verified technical state on dev
 │   └── tree.txt                    # repository structure map (this file)
 │

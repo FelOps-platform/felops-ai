@@ -1,6 +1,6 @@
 # Feature brief: Retrieval eval seed (Task 2.9)
 
-- **Status:** Done
+- **Status:** Done ([#160](https://github.com/FelOps-platform/felops-ai/pull/160))
 - **Created:** 2026-12-11 · **Plan:** [plan.md](plan.md) · **Issue:** [#31](https://github.com/FelOps-platform/felops-ai/issues/31)
 
 ## Context & goal
