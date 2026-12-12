@@ -83,3 +83,15 @@ ingestion:
     max_concurrency: 3
   image_store:
     root: data/ingested_images
+
+database:
+  checkpointer_backend: auto
+  min_size: 1
+  max_size: 10
+  connect_timeout: 10.0
+  pool_timeout: 10.0
+  statement_timeout_ms: 30000
+  max_idle: 300.0
+  max_lifetime: 3600.0
+  run_migrations_on_startup: true
+  setup_checkpointer_on_startup: true
