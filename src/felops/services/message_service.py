@@ -404,8 +404,6 @@ class MessageService:
             return False
 
         data = dict(trace_event.data)
-        if event_type is EventType.MESSAGE_FINAL:
-            self._finish(job, JobStatus.DONE)
 
         if event_type is EventType.MESSAGE_FINAL and channel != "whatsapp" and not streamed:
             text = data.get("text")
