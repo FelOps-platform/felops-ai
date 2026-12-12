@@ -11,6 +11,7 @@ payload key cannot spoof another namespace.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -315,6 +316,49 @@ class TestCollectionLifecycle:
             assert {hit.id for hit in hits} == {"item-1", "item-2"}
         finally:
             await first.close()
+
+    @pytest.mark.asyncio
+    async def test_search_before_upsert_still_creates_indexes_once(self) -> None:
+        class RecordingClient:
+            """Pre-existing collection written by another process."""
+
+            def __init__(self) -> None:
+                self.exists_calls = 0
+                self.create_collection_calls = 0
+                self.indexed_fields: list[str] = []
+                self.upsert_calls = 0
+
+            async def collection_exists(self, collection_name: str) -> bool:
+                self.exists_calls += 1
+                return True
+
+            async def query_points(self, **kwargs: object) -> object:
+                return SimpleNamespace(points=[])
+
+            async def create_collection(self, **kwargs: object) -> None:
+                self.create_collection_calls += 1
+
+            async def create_payload_index(
+                self, *, collection_name: str, field_name: str, field_schema: object
+            ) -> None:
+                self.indexed_fields.append(field_name)
+
+            async def upsert(self, **kwargs: object) -> None:
+                self.upsert_calls += 1
+
+        client = RecordingClient()
+        store = QdrantVectorStore(QdrantConfig(collection_name="shared"), client=client)
+
+        # A read caches the collection as existing before any write happens.
+        assert await store.search(_NS, _query(), k=10) == []
+        assert client.indexed_fields == []
+
+        await store.upsert(_NS, [_item("item-1")])
+        assert client.create_collection_calls == 0
+        assert client.indexed_fields == ["workspace_id", "agent_id", "source_id"]
+
+        await store.upsert(_NS, [_item("item-2")])
+        assert client.indexed_fields == ["workspace_id", "agent_id", "source_id"]
 
 
 # ---------------------------------------------------------------------------

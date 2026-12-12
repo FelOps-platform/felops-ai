@@ -38,20 +38,48 @@ from felops.orchestrator.nodes._message_utils import latest_human_text
 _WHITESPACE_RE = re.compile(r"\s+")
 _ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
 
-# Explicit human-assistance requests.
+# Explicit human-assistance requests. Bare mentions of a human, agent, or
+# representative are not requests and must remain eligible for question/RAG.
 _ASSISTANCE_TERMS: tuple[str, ...] = (
-    "human",
-    "agent",
-    "representative",
-    "support agent",
-    "speak to someone",
+    "i want to talk to a human",
+    "i want to talk to someone",
+    "i want to speak to a human",
+    "i want to speak to someone",
+    "let me speak to a representative",
+    "can i speak to someone",
+    "i need a support agent",
+    "i need a human",
+    "i need an agent",
+    "connect me to an agent",
+    "connect me with an agent",
+    "connect me to a human",
+    "give me a human",
     "talk to a human",
-    "موظف",
-    "إنسان",
-    "انسان",
-    "شخص",
-    "ممثل",
-    "خدمة العملاء",
+    "speak to a human",
+    "talk to someone",
+    "speak to someone",
+    "talk to a person",
+    "speak to a person",
+    "talk to an agent",
+    "speak to an agent",
+    "talk to a representative",
+    "speak to a representative",
+    "أريد التحدث مع موظف",
+    "أريد إنسان",
+    "أريد انسان",
+    "أحتاج ممثل خدمة العملاء",
+    "أريد موظف",
+    "اريد موظف",
+    "أبغى موظف",
+    "ابغى موظف",
+    "أبي موظف",
+    "ابي موظف",
+    "أكلم موظف",
+    "اكلم موظف",
+    "أتكلم مع موظف",
+    "اتكلم مع موظف",
+    "أتحدث مع موظف",
+    "اتحدث مع موظف",
     "التحدث مع موظف",
 )
 
@@ -72,15 +100,30 @@ _TASK_TERMS: tuple[str, ...] = (
     "lookup",
     "check my order",
     "track my order",
-    "ألغ",
-    "الغ",
-    "إلغاء",
-    "الغاء",
-    "غيّر",
-    "غير",
-    "عدّل",
-    "عدل",
-    "تعديل",
+    "ألغ طلبي",
+    "ألغي طلبي",
+    "ألغ الطلب",
+    "ألغي الطلب",
+    "إلغاء طلبي",
+    "إلغاء الطلب",
+    "الغاء الطلب",
+    "تغيير عنواني",
+    "تغيير العنوان",
+    "تعديل عنواني",
+    "تعديل العنوان",
+    "تعديل الطلب",
+    "غيّر عنوان",
+    "عدّل عنوان",
+    "غيّر عنواني",
+    "غير عنواني",
+    "غيّر العنوان",
+    "غير العنوان",
+    "عدّل عنواني",
+    "عدل عنواني",
+    "عدّل طلبي",
+    "عدل طلبي",
+    "غيّر طلبي",
+    "غير طلبي",
     "احجز",
     "أرسل",
     "ارسل",
@@ -165,41 +208,44 @@ def _english_pattern(term: str) -> re.Pattern[str]:
     return re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
 
 
+@lru_cache(maxsize=None)
+def _arabic_pattern(term: str) -> re.Pattern[str]:
+    """Match whole Arabic terms, allowing attached proclitics at token starts."""
+    tokens: list[str] = []
+    for token in term.split():
+        # Treat an authored article as optional so it also matches the bare
+        # noun and contracted forms such as للطلب. Prefixes cover common
+        # conjunctions and prepositions (including combinations like وبالـ).
+        stem = token[2:] if token.startswith("ال") else token
+        tokens.append(rf"[وفبكل]{{0,3}}(?:ال)?{re.escape(stem)}")
+    phrase = r"\s+".join(tokens)
+    return re.compile(rf"(?<!\w){phrase}(?!\w)", re.IGNORECASE)
+
+
+def _term_pattern(term: str) -> re.Pattern[str]:
+    return _arabic_pattern(term) if _is_arabic_term(term) else _english_pattern(term)
+
+
 def _contains_any(text: str, terms: tuple[str, ...]) -> bool:
     for term in terms:
-        if _is_arabic_term(term):
-            if term in text:
-                return True
-        elif _english_pattern(term).search(text) is not None:
+        if _term_pattern(term).search(text) is not None:
             return True
     return False
 
 
 def _starts_with_any(text: str, terms: tuple[str, ...]) -> bool:
     for term in terms:
-        if _is_arabic_term(term):
-            if text.startswith(term):
-                return True
-        elif _english_pattern(term).match(text) is not None:
+        if _term_pattern(term).match(text) is not None:
             return True
     return False
 
 
 def _term_alternation(terms: tuple[str, ...]) -> str:
-    """Regex alternation of task terms, longest first.
-
-    English terms get word boundaries so ``send`` never matches inside
-    ``sender``; Arabic terms stay plain substrings because clitics such as
-    ``و``/``ال`` attach directly to the word.
-    """
-    parts: list[str] = []
-    for term in sorted(terms, key=len, reverse=True):
-        escaped = re.escape(term)
-        if _is_arabic_term(term):
-            parts.append(escaped)
-        else:
-            parts.append(rf"(?<!\w){escaped}(?!\w)")
-    return "|".join(parts)
+    """Regex alternation of whole terms, longest first."""
+    return "|".join(
+        _term_pattern(term).pattern
+        for term in sorted(terms, key=len, reverse=True)
+    )
 
 
 # A second-person request ("can you …", "ممكن …") followed directly by a task
@@ -252,13 +298,13 @@ def router(state: AgentState) -> dict[str, Any]:
 
     lowered = text.lower()
 
+    is_question = _looks_like_question(lowered)
+
     if _contains_any(lowered, _ASSISTANCE_TERMS):
         return {
             "route": "greeting",
             "handoff": HandoffReason.ASSISTANCE_REQUESTED,
         }
-
-    is_question = _looks_like_question(lowered)
 
     has_task_intent = _contains_any(lowered, _TASK_TERMS)
     if has_task_intent and (not is_question or _is_polite_request(lowered)):

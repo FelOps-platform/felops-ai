@@ -76,18 +76,6 @@ def _resolve_tool_registry(
     return ToolRegistry.from_files(catalog_path, subagents_dir)
 
 
-def _resolve_connector(
-    settings: Settings,
-    connector: Connector | None,
-) -> Connector | None:
-    if connector is not None or settings.backend.url is None:
-        return connector
-    config = settings.backend.to_backend_connector_config(
-        ai_identity_token=settings.auth.ai_identity_token,
-    )
-    return BackendConnector(config)
-
-
 def _resolve_vision_config(
     settings: Settings,
     vision_client: VisionClient | None,
@@ -357,7 +345,10 @@ def init_container(
         message_service=MessageService(
             graph,
             event_bus=resolved_event_bus,
-            tool_registry=resolved_tool_registry,
+            # Keep the registry on the container for config:validate, but hide it
+            # from MessageService when the graph cannot execute tools so
+            # checkpointed effective_tools stay empty in RAG-only mode.
+            tool_registry=resolved_tool_registry if tools_wired else None,
         ),
         event_bus=resolved_event_bus,
         embedding=resolved_embedding,

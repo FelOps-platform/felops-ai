@@ -22,11 +22,13 @@ def _state(
     citations: list[dict[str, str]] | None = None,
     policy_decision: Decision | None = None,
     turn_tool_calls: list[ToolCall] | None = None,
+    locale: str = "en",
 ) -> AgentState:
     return AgentState(
         workspace_id="ws-1",
         agent_id="agent-1",
         sub_agent_id="customer_support",
+        locale=locale,
         messages=[HumanMessage(content="Hello")] if messages is None else messages,
         guardrails_blocked=guardrails_blocked,
         handoff=handoff,
@@ -163,6 +165,17 @@ def test_priority_3_low_confidence_never_exposes_uncertain_draft_en_and_ar() -> 
     assert ar_citations == []
 
 
+def test_script_neutral_fallback_uses_locale_and_keeps_english_default() -> None:
+    node = make_responder_node(llm_configured=True)
+    ar_text, _ = _assert_contract(
+        node(_state(messages=[HumanMessage(content="#1042")], locale="ar-EG"))
+    )
+    assert "لا تتوفر" in ar_text
+
+    en_text, _ = _assert_contract(node(_state(messages=[HumanMessage(content="#1042")])))
+    assert "verified information" in en_text
+
+
 def test_priority_4_other_handoff_reason_en_and_ar() -> None:
     node = make_responder_node(llm_configured=True)
     en_state = _state(
@@ -296,6 +309,14 @@ def test_handoff_requested_emitted_for_low_confidence() -> None:
     result = node(_state(handoff=HandoffReason.LOW_CONFIDENCE))
     _assert_contract(result)
     _assert_handoff_event(result, reason=HandoffReason.LOW_CONFIDENCE)
+
+
+def test_low_confidence_fallback_emits_handoff_requested_without_existing_handoff() -> None:
+    node = make_responder_node(llm_configured=True)
+    result = node(_state(messages=[HumanMessage(content="Unanswerable question?")]))
+    _assert_contract(result)
+    _assert_handoff_event(result, reason=HandoffReason.LOW_CONFIDENCE)
+    assert result["handoff"] == HandoffReason.LOW_CONFIDENCE
 
 
 def test_handoff_requested_emitted_for_tool_failed() -> None:
@@ -493,3 +514,33 @@ def test_graph_v2_policy_outcomes_and_tool_draft_en_and_ar() -> None:
         )
     )
     assert "approval" in switched_en.lower()
+
+
+def test_duplicate_tool_call_reply_uses_the_prior_successful_result() -> None:
+    node = make_responder_node(llm_configured=True)
+    prior = ToolCall(
+        call_id="call-1",
+        tool_id="lookup_order",
+        arguments={"order_number": "#1042"},
+        params_hash="sha256:prior",
+        idem_key="idem-prior",
+        outcome={
+            "status": "succeeded",
+            "data": {"status": "shipped", "tracking_number": "TRK8812"},
+        },
+    )
+    text, _ = _assert_contract(
+        node(
+            _state(
+                route="task",
+                policy_decision=Decision(
+                    decision=PolicyDecision.DENY,
+                    reason="duplicate_tool_call",
+                ),
+                turn_tool_calls=[prior],
+            )
+        )
+    )
+    assert "authorized" not in text.lower()
+    assert "shipped" in text
+    assert "TRK8812" in text

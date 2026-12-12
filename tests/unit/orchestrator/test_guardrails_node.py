@@ -57,6 +57,7 @@ class TestStaleStateReset:
         stale = AgentState(
             workspace_id="ws-test",
             agent_id="agent-test",
+            locale="ar",
             messages=[HumanMessage(content="next turn")],
             route="question",
             retrieved_context=[
@@ -70,6 +71,8 @@ class TestStaleStateReset:
             needs_clarification=True,
         )
         update = guardrails_in(stale)
+        assert stale.locale == "ar"
+        assert "locale" not in update
         assert update["route"] is None
         assert update["retrieved_context"] == []
         assert update["draft_answer"] is None

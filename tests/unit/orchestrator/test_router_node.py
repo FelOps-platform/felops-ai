@@ -10,7 +10,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 from felops.domain.agent import HandoffReason
 from felops.domain.state import AgentState
-from felops.orchestrator.nodes.router import router
+from felops.orchestrator.nodes.router import _contains_any, router
 
 _QA_SEED = Path(__file__).resolve().parents[3] / "fixtures" / "qa" / "qa_seed.jsonl"
 
@@ -253,6 +253,96 @@ class TestAssistanceRequest:
         result = router(_state("cancel my order and give me a human"))
         assert result["route"] == "greeting"
         assert result["handoff"] == HandoffReason.ASSISTANCE_REQUESTED
+
+
+class TestTermBoundaryCollisions:
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("Does a human review refund requests?", "question"),
+            ("Does an agent review refund requests?", "question"),
+            ("هل يراجع شخص ما الطلب؟", "question"),
+            ("What is your policy on personal data?", "question"),
+            ("ما سياسة البيانات الشخصية؟", "question"),
+            ("هل الأطعمة الغذائية قابلة للإرجاع؟", "question"),
+            ("المنتج غير متاح", "question"),
+            ("معدل الطلبات", "question"),
+            ("البيانات الشخصية", "question"),
+            ("I want to change my address", "task"),
+            ("أريد تغيير عنواني", "task"),
+            ("cancel my order", "task"),
+            ("ألغي طلبي", "task"),
+            ("I want to talk to a human", "handoff"),
+            ("أريد التحدث مع موظف", "handoff"),
+            ("connect me to an agent", "handoff"),
+            ("Can I talk to a human?", "handoff"),
+            ("أبغى أكلم موظف", "handoff"),
+            ("غيّر عنواني من فضلك", "task"),
+            ("هل غير متاح الدفع عند الاستلام؟", "question"),
+        ],
+        ids=[
+            "human-policy-question",
+            "agent-policy-question",
+            "person-question",
+            "personal-data-question-en",
+            "personal-data-question-ar",
+            "food-question",
+            "غير-collision",
+            "عدل-collision",
+            "شخص-collision",
+            "change-address-en",
+            "change-address-ar",
+            "cancel-order-en",
+            "cancel-order-ar",
+            "human-request-en",
+            "human-request-ar",
+            "connect-agent-en",
+            "talk-to-human-question-form",
+            "human-request-ar-dialect",
+            "change-address-ar-imperative",
+            "ghayr-mutah-question",
+        ],
+    )
+    def test_boundary_collisions_and_explicit_intents(self, text, expected):
+        result = router(_state(text))
+
+        if expected == "handoff":
+            assert result == {
+                "route": "greeting",
+                "handoff": HandoffReason.ASSISTANCE_REQUESTED,
+            }
+        else:
+            assert result == {"route": expected}
+
+    @pytest.mark.parametrize(
+        ("text", "term"),
+        [
+            ("this is a history book", "hi"),
+            ("the agentic system is ready", "agent"),
+            ("البيانات الشخصية", "شخص"),
+            ("الأطعمة الغذائية", "الغ"),
+            ("معدل الطلبات", "عدل"),
+        ],
+    )
+    def test_terms_do_not_match_inside_unrelated_words(self, text, term):
+        assert not _contains_any(text, (term,))
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "وموظف",
+            "فموظف",
+            "بموظف",
+            "كموظف",
+            "لموظف",
+            "الموظف",
+            "والموظف",
+            "بالموظف",
+            "وللموظف",
+        ],
+    )
+    def test_arabic_terms_allow_attached_proclitics(self, text):
+        assert _contains_any(text, ("موظف",))
 
 
 class TestMessageScanning:
