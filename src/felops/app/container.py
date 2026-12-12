@@ -76,18 +76,6 @@ def _resolve_tool_registry(
     return ToolRegistry.from_files(catalog_path, subagents_dir)
 
 
-def _resolve_connector(
-    settings: Settings,
-    connector: Connector | None,
-) -> Connector | None:
-    if connector is not None or settings.backend.url is None:
-        return connector
-    config = settings.backend.to_backend_connector_config(
-        ai_identity_token=settings.auth.ai_identity_token,
-    )
-    return BackendConnector(config)
-
-
 def _resolve_vision_config(
     settings: Settings,
     vision_client: VisionClient | None,
