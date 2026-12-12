@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -24,6 +26,15 @@ from felops.services.event_bus import EventBus
 
 _EVENT_URL = "/workspaces/{workspace_id}/conversations/{conversation_id}/events"
 _MESSAGE_URL = "/workspaces/{workspace_id}/conversations/{conversation_id}/messages"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_database_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    for key in list(os.environ):
+        if key.startswith("DATABASE__"):
+            monkeypatch.delenv(key, raising=False)
 
 
 @pytest_asyncio.fixture

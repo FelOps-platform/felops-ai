@@ -320,7 +320,9 @@ async def test_init_container_wired_graph_emits_tool_events_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for key in list(os.environ):
-        if key.startswith(("LLM__", "EMBEDDING__", "VECTOR__", "BACKEND__", "AUTH__", "TOOLS__")):
+        if key.startswith(
+            ("LLM__", "EMBEDDING__", "VECTOR__", "BACKEND__", "AUTH__", "TOOLS__", "DATABASE__")
+        ) or key == "DATABASE_URL":
             monkeypatch.delenv(key, raising=False)
 
     llm = ScriptedLLM(

@@ -1,0 +1,150 @@
+"""Shared async PostgreSQL connection pool wrapper."""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from typing import Any
+
+from psycopg import AsyncConnection
+from psycopg.rows import DictRow, dict_row
+from psycopg_pool import AsyncConnectionPool
+
+from felops.adapters.postgres.config import PostgresConfig
+
+logger = logging.getLogger(__name__)
+
+
+class PostgresPool:
+    """Lifecycle-managed wrapper around ``psycopg_pool.AsyncConnectionPool``.
+
+    Constructing ``PostgresPool`` sets ``open=False`` so no sockets are opened
+    until ``await pool.open()`` is called inside a running asyncio event loop.
+    """
+
+    def __init__(self, config: PostgresConfig) -> None:
+        self._config = config
+        self._is_open = False
+        # AsyncPostgresSaver.setup() runs CREATE INDEX CONCURRENTLY (requires
+        # autocommit=True) and indexes rows by column name (dict_row).
+        # prepare_threshold=0 keeps transaction-pooler (PgBouncer) compatibility.
+        self._pool: AsyncConnectionPool[AsyncConnection[DictRow]] = AsyncConnectionPool(
+            conninfo=config.dsn,
+            min_size=config.min_size,
+            max_size=config.max_size,
+            timeout=config.pool_timeout,
+            max_idle=config.max_idle,
+            max_lifetime=config.max_lifetime,
+            open=False,
+            kwargs={
+                "autocommit": True,
+                "prepare_threshold": 0,
+                "row_factory": dict_row,
+                "connect_timeout": max(1, math.ceil(config.connect_timeout)),
+                "options": f"-c statement_timeout={config.statement_timeout_ms}",
+            },
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"PostgresPool(dsn={self.redacted_dsn!r}, "
+            f"min_size={self._config.min_size}, "
+            f"max_size={self._config.max_size}, "
+            f"is_open={self.is_open})"
+        )
+
+    @property
+    def config(self) -> PostgresConfig:
+        """Return the validated pool configuration."""
+        return self._config
+
+    @property
+    def raw_pool(self) -> AsyncConnectionPool[AsyncConnection[DictRow]]:
+        """Return the underlying ``AsyncConnectionPool``."""
+        return self._pool
+
+    @property
+    def redacted_dsn(self) -> str:
+        """Return the target DSN with any password masked."""
+        return self._config.redacted_dsn
+
+    @property
+    def is_open(self) -> bool:
+        """Return True when the pool has been opened and not yet closed."""
+        return self._is_open and not bool(getattr(self._pool, "closed", False))
+
+    async def open(self) -> None:
+        """Open the pool and wait for ``min_size`` connections (idempotent)."""
+        if self.is_open:
+            return
+        try:
+            await self._pool.open(wait=True, timeout=self._config.pool_timeout)
+        except Exception as exc:
+            self._is_open = False
+            try:
+                await self._pool.close()
+            except Exception:
+                pass
+            logger.error(
+                "Failed to open Postgres pool for %s (%s)",
+                self.redacted_dsn,
+                type(exc).__name__,
+            )
+            raise ConnectionError(
+                f"Failed to open Postgres pool for {self.redacted_dsn}: {type(exc).__name__}"
+            ) from None
+        self._is_open = True
+        logger.info(
+            "Opened Postgres pool for %s (min_size=%d, max_size=%d)",
+            self.redacted_dsn,
+            self._config.min_size,
+            self._config.max_size,
+        )
+
+    async def close(self) -> None:
+        """Close the pool and release its background workers (idempotent)."""
+        if not self._is_open and bool(getattr(self._pool, "closed", True)):
+            return
+        self._is_open = False
+        await self._pool.close()
+        logger.info("Closed Postgres pool for %s", self.redacted_dsn)
+
+    @asynccontextmanager
+    async def connection(self) -> AsyncIterator[AsyncConnection[Any]]:
+        """Borrow an autocommit connection from the open pool."""
+        if not self.is_open:
+            raise RuntimeError(
+                f"PostgresPool for {self.redacted_dsn} is not open; call await pool.open() first"
+            )
+        async with self._pool.connection(timeout=self._config.pool_timeout) as conn:
+            yield conn
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[AsyncConnection[Any]]:
+        """Borrow a connection wrapped in an explicit transaction block."""
+        async with self.connection() as conn:
+            async with conn.transaction():
+                yield conn
+
+    async def health_check(self) -> bool:
+        """Execute ``SELECT 1`` to verify pool connectivity."""
+        if not self.is_open:
+            return False
+        try:
+            async with self.connection() as conn:
+                cur = await conn.execute("SELECT 1 AS ok")
+                row = await cur.fetchone()
+            if row is None:
+                return False
+            if isinstance(row, Mapping):
+                return row.get("ok") == 1
+            return row[0] == 1
+        except Exception as exc:
+            logger.warning(
+                "Postgres health check failed for %s (%s)",
+                self.redacted_dsn,
+                type(exc).__name__,
+            )
+            return False

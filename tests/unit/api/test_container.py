@@ -22,6 +22,7 @@ from felops.adapters.ingestion import (
     LightweightPdfParser,
     LocalFileImageStore,
 )
+from felops.adapters.postgres import PostgresConfig, PostgresPool
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
 from felops.api.deps import (
@@ -30,10 +31,16 @@ from felops.api.deps import (
     get_event_bus,
     get_graph,
     get_message_service,
+    get_postgres,
     get_vector_store,
 )
 from felops.api.main import app
-from felops.app.container import Container, _resolve_vision_client, init_container
+from felops.app.container import (
+    Container,
+    _resolve_vision_client,
+    init_container,
+    startup_container,
+)
 from felops.app.settings import (
     IngestionDocxSettings,
     IngestionFetchSettings,
@@ -71,6 +78,7 @@ _ENV_PREFIXES = (
     "AUTH__",
     "BACKEND__",
     "TOOLS__",
+    "DATABASE__",
 )
 
 
@@ -78,6 +86,7 @@ _ENV_PREFIXES = (
 def _isolate_developer_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("FELOPS_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     for key in list(os.environ):
         if key.startswith(_ENV_PREFIXES):
             monkeypatch.delenv(key, raising=False)
@@ -1335,3 +1344,286 @@ def test_lifespan_startup_sync_against_in_process_mock_backend_and_closes_httpx_
         }
 
     assert created_clients[0].is_closed is True
+
+
+def test_init_container_validates_database_config_before_instantiating_clients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    instantiated: list[str] = []
+
+    monkeypatch.setattr(
+        container_module, "TeiEmbeddingModel", lambda *a, **kw: instantiated.append("tei")
+    )
+    monkeypatch.setattr(
+        container_module, "QdrantVectorStore", lambda *a, **kw: instantiated.append("qdrant")
+    )
+    monkeypatch.setattr(
+        container_module, "BackendConnector", lambda *a, **kw: instantiated.append("connector")
+    )
+    monkeypatch.setattr(
+        container_module,
+        "BackendCatalogClient",
+        lambda *a, **kw: instantiated.append("catalog_source"),
+    )
+
+    placeholder_settings = Settings(_env_file=None, database={"url": "placeholder"})
+    with pytest.raises(ValueError, match="DATABASE__URL"):
+        init_container(settings=placeholder_settings)
+    assert instantiated == []
+
+    # Valid Postgres URL in auto mode called synchronously outside an event loop
+    # also fails before instantiating external clients.
+    sync_pg_settings = Settings(
+        _env_file=None,
+        database={"url": "postgresql://felops:pw@127.0.0.1:5432/felops"},
+    )
+    with pytest.raises(RuntimeError, match="running asyncio event loop"):
+        init_container(settings=sync_pg_settings)
+    assert instantiated == []
+
+
+@pytest.mark.asyncio
+async def test_init_container_postgres_backend_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+    # auto without URL -> InMemorySaver and postgres=None
+    auto_no_url = init_container(settings=_unconfigured_settings(monkeypatch))
+    assert auto_no_url.postgres is None
+    assert isinstance(auto_no_url.checkpointer, InMemorySaver)
+
+    # auto with URL -> unopened PostgresPool + AsyncPostgresSaver
+    auto_with_url = init_container(
+        settings=Settings(
+            _env_file=None,
+            database={
+                "url": "postgresql://felops:pw@127.0.0.1:1/felops",
+                "checkpointer_backend": "auto",
+            },
+        )
+    )
+    assert isinstance(auto_with_url.postgres, PostgresPool)
+    assert auto_with_url.postgres.is_open is False
+    assert isinstance(auto_with_url.checkpointer, AsyncPostgresSaver)
+
+    # postgres backend with URL -> PostgresPool + AsyncPostgresSaver
+    pg_explicit = init_container(
+        settings=Settings(
+            _env_file=None,
+            database={
+                "url": "postgresql://felops:pw@127.0.0.1:1/felops",
+                "checkpointer_backend": "postgres",
+            },
+        )
+    )
+    assert isinstance(pg_explicit.postgres, PostgresPool)
+    assert isinstance(pg_explicit.checkpointer, AsyncPostgresSaver)
+
+    # memory backend with URL -> PostgresPool stays on Container while graph uses InMemorySaver
+    mem_with_url = init_container(
+        settings=Settings(
+            _env_file=None,
+            database={
+                "url": "postgresql://felops:pw@127.0.0.1:1/felops",
+                "checkpointer_backend": "memory",
+            },
+        )
+    )
+    assert isinstance(mem_with_url.postgres, PostgresPool)
+    assert mem_with_url.postgres.is_open is False
+    assert isinstance(mem_with_url.checkpointer, InMemorySaver)
+
+    # Explicit checkpointer and postgres overrides are preserved
+    explicit_cp = InMemorySaver()
+    explicit_pool = PostgresPool(
+        PostgresConfig(dsn="postgresql://felops:pw@127.0.0.1:1/felops")
+    )
+    overridden = init_container(
+        settings=Settings(
+            _env_file=None,
+            database={
+                "url": "postgresql://felops:pw@127.0.0.1:1/other",
+                "checkpointer_backend": "postgres",
+            },
+        ),
+        postgres=explicit_pool,
+        checkpointer=explicit_cp,
+    )
+    assert overridden.postgres is explicit_pool
+    assert overridden.checkpointer is explicit_cp
+
+
+@pytest.mark.asyncio
+async def test_startup_container_respects_flags_and_noop_without_postgres(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    no_pg = init_container(settings=_unconfigured_settings(monkeypatch))
+    await startup_container(no_pg)
+
+    async def _fake_run_migrations(pool: PostgresPool) -> list[int]:
+        calls.append("migrate")
+        return [1]
+
+    async def _fake_setup_cp(cp: object) -> None:
+        calls.append("setup_cp")
+
+    monkeypatch.setattr(container_module, "run_migrations", _fake_run_migrations)
+    monkeypatch.setattr(container_module, "setup_postgres_checkpointer", _fake_setup_cp)
+
+    pool = PostgresPool(PostgresConfig(dsn="postgresql://felops:pw@127.0.0.1:1/felops"))
+    monkeypatch.setattr(pool, "open", lambda: _async_record(calls, "open"))
+
+    c_all = init_container(
+        settings=Settings(
+            _env_file=None,
+            database={"url": "postgresql://felops:pw@127.0.0.1:1/felops"},
+        ),
+        postgres=pool,
+    )
+    await startup_container(c_all)
+    assert calls == ["open", "migrate", "setup_cp"]
+
+    calls.clear()
+    c_flags_off = init_container(
+        settings=Settings(
+            _env_file=None,
+            database={
+                "url": "postgresql://felops:pw@127.0.0.1:1/felops",
+                "run_migrations_on_startup": False,
+                "setup_checkpointer_on_startup": False,
+            },
+        ),
+        postgres=pool,
+    )
+    await startup_container(c_flags_off)
+    assert calls == ["open"]
+
+    calls.clear()
+    c_memory = init_container(
+        settings=Settings(
+            _env_file=None,
+            database={
+                "url": "postgresql://felops:pw@127.0.0.1:1/felops",
+                "checkpointer_backend": "memory",
+            },
+        ),
+        postgres=pool,
+    )
+    await startup_container(c_memory)
+    assert calls == ["open", "migrate"]
+
+
+async def _async_record(events: list[str], label: str) -> None:
+    events.append(label)
+
+
+def test_lifespan_startup_order_and_lifo_teardown_closes_postgres_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import felops.api.main as main_module
+
+    events: list[str] = []
+    monkeypatch.setenv("DATABASE__URL", "postgresql://felops:pw@127.0.0.1:1/felops")
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+
+    async def _fake_open(self: PostgresPool) -> None:
+        events.append("postgres.open")
+        self._is_open = True
+
+    async def _fake_close(self: PostgresPool) -> None:
+        events.append("postgres.close")
+        self._is_open = False
+
+    async def _fake_run_migrations(pool: PostgresPool) -> list[int]:
+        events.append("run_migrations")
+        return [1]
+
+    async def _fake_setup_cp(cp: object) -> None:
+        events.append("checkpointer.setup")
+
+    async def _fake_sync_catalog(source: object, registry: object) -> bool:
+        events.append("sync_catalog_on_startup")
+        return False
+
+    orig_msg_shutdown = MessageService.shutdown
+    orig_bus_close = EventBus.close
+    orig_emb_close = TeiEmbeddingModel.close
+
+    async def _tracked_msg_shutdown(self: MessageService) -> None:
+        events.append("message_service.shutdown")
+        await orig_msg_shutdown(self)
+
+    async def _tracked_bus_close(self: EventBus) -> None:
+        events.append("event_bus.close")
+        await orig_bus_close(self)
+
+    async def _tracked_emb_close(self: TeiEmbeddingModel) -> None:
+        events.append("embedding.close")
+        await orig_emb_close(self)
+
+    monkeypatch.setattr(PostgresPool, "open", _fake_open)
+    monkeypatch.setattr(PostgresPool, "close", _fake_close)
+    monkeypatch.setattr(container_module, "run_migrations", _fake_run_migrations)
+    monkeypatch.setattr(container_module, "setup_postgres_checkpointer", _fake_setup_cp)
+    monkeypatch.setattr(main_module, "sync_catalog_on_startup", _fake_sync_catalog)
+    monkeypatch.setattr(MessageService, "shutdown", _tracked_msg_shutdown)
+    monkeypatch.setattr(EventBus, "close", _tracked_bus_close)
+    monkeypatch.setattr(TeiEmbeddingModel, "close", _tracked_emb_close)
+
+    with TestClient(app):
+        assert isinstance(app.state.postgres, PostgresPool)
+        req = Request({"type": "http", "app": app})
+        assert get_postgres(req) is app.state.postgres
+        assert events == [
+            "postgres.open",
+            "run_migrations",
+            "checkpointer.setup",
+            "sync_catalog_on_startup",
+        ]
+
+    assert app.state.postgres is None
+    assert events.index("message_service.shutdown") < events.index("event_bus.close")
+    assert events.index("event_bus.close") < events.index("embedding.close")
+    assert events.index("embedding.close") < events.index("postgres.close")
+    assert events[-1] == "postgres.close"
+
+
+def test_lifespan_closes_postgres_and_clears_state_if_startup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    monkeypatch.setenv("DATABASE__URL", "postgresql://felops:pw@127.0.0.1:1/felops")
+
+    async def _fake_open(self: PostgresPool) -> None:
+        events.append("postgres.open")
+
+    async def _fake_close(self: PostgresPool) -> None:
+        events.append("postgres.close")
+
+    async def _failing_migrations(pool: PostgresPool) -> list[int]:
+        events.append("run_migrations_fail")
+        raise RuntimeError("migration failed")
+
+    monkeypatch.setattr(PostgresPool, "open", _fake_open)
+    monkeypatch.setattr(PostgresPool, "close", _fake_close)
+    monkeypatch.setattr(container_module, "run_migrations", _failing_migrations)
+
+    with pytest.raises(RuntimeError, match="migration failed"):
+        with TestClient(app):
+            pass
+
+    assert events == ["postgres.open", "run_migrations_fail", "postgres.close"]
+    assert app.state.postgres is None
+
+
+def test_get_postgres_uninitialized_raises() -> None:
+    empty_app = FastAPI()
+    req = Request({"type": "http", "app": empty_app})
+    with pytest.raises(RuntimeError, match="PostgresPool has not been initialized"):
+        get_postgres(req)

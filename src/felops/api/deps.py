@@ -7,6 +7,7 @@ from fastapi import Depends, HTTPException, Path, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langgraph.graph.state import CompiledStateGraph
 
+from felops.adapters.postgres import PostgresPool
 from felops.app.settings import Settings
 from felops.domain.workspace import WorkspaceContext, coerce_domain_id, workspace_ctx_var
 from felops.ports.connector import Connector
@@ -120,6 +121,13 @@ def get_connector(request: Request) -> Connector:
     if connector is None:
         raise RuntimeError("Connector has not been initialized on app.state.")
     return connector
+
+
+def get_postgres(request: Request) -> PostgresPool:
+    postgres = getattr(request.app.state, "postgres", None)
+    if postgres is None:
+        raise RuntimeError("PostgresPool has not been initialized on app.state.")
+    return postgres
 
 
 def get_knowledge_sources(request: Request) -> KnowledgeSourceService:

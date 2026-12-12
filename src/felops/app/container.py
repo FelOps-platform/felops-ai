@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -13,6 +14,13 @@ from felops.adapters.connector import BackendCatalogClient, BackendConnector
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.ingestion.chunker import FixedSizeChunker
 from felops.adapters.ingestion.fetcher import HttpSourceFetcher
+from felops.adapters.postgres import (
+    PostgresConfig,
+    PostgresPool,
+    build_postgres_checkpointer,
+    run_migrations,
+    setup_postgres_checkpointer,
+)
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
 from felops.app.settings import Settings, VisionConfig
@@ -55,6 +63,7 @@ class Container:
     tool_registry: ToolRegistryPort | None = None
     policy_evaluator: PolicyEvaluator | None = None
     executor: ToolExecutor | None = None
+    postgres: PostgresPool | None = None
 
 
 def _resolve_tool_registry(
@@ -110,6 +119,7 @@ def init_container(
     settings: Settings | None = None,
     *,
     checkpointer: BaseCheckpointSaver | None = None,
+    postgres: PostgresPool | None = None,
     embedding: EmbeddingModel | None = None,
     vector_store: VectorStore | None = None,
     connector: Connector | None = None,
@@ -126,7 +136,8 @@ def init_container(
 ) -> Container:
     """Build the process-level container once.
 
-    Checkpointer construction is owned by build_graph().  When
+    Checkpointer construction falls back to ``InMemorySaver`` inside
+    ``build_graph()`` unless Postgres checkpointing is active. When
     ``settings.embedding.url`` is configured and no ``embedding`` adapter is
     supplied, a ``TeiEmbeddingModel`` is wired from
     ``settings.embedding.to_tei_config()``.
@@ -136,6 +147,26 @@ def init_container(
 
     # Validate all external adapter configs before instantiating clients so
     # startup failures never leave unclosed httpx/Qdrant clients behind.
+    db_settings = resolved_settings.database
+    postgres_config: PostgresConfig | None = None
+    if postgres is None and (
+        db_settings.checkpointer_backend == "postgres" or db_settings.url is not None
+    ):
+        postgres_config = db_settings.to_postgres_config()
+    wants_postgres_checkpointer = (
+        checkpointer is None
+        and db_settings.checkpointer_backend in ("auto", "postgres")
+        and (postgres is not None or postgres_config is not None)
+    )
+    if wants_postgres_checkpointer:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError as exc:
+            raise RuntimeError(
+                "Postgres checkpointer requires a running asyncio event loop; "
+                "call init_container() inside an async context or FastAPI lifespan"
+            ) from exc
+
     prompts_root = resolved_settings.prompts.resolve_root()
     llm_config: dict[str, Any] | None = None
     if llm is None:
@@ -209,6 +240,20 @@ def init_container(
 
         resolved_llm = LiteLLMProvider(**llm_config)
 
+    resolved_postgres = (
+        postgres
+        if postgres is not None
+        else (PostgresPool(postgres_config) if postgres_config is not None else None)
+    )
+    resolved_checkpointer: BaseCheckpointSaver | None
+    if checkpointer is not None:
+        resolved_checkpointer = checkpointer
+    elif wants_postgres_checkpointer:
+        assert resolved_postgres is not None
+        resolved_checkpointer = build_postgres_checkpointer(resolved_postgres)
+    else:
+        resolved_checkpointer = None
+
     resolved_embedding = (
         embedding
         if embedding is not None
@@ -253,7 +298,7 @@ def init_container(
         resolved_retriever = DenseRetriever(resolved_embedding, resolved_vector_store)
 
     graph = build_graph(
-        checkpointer=checkpointer,
+        checkpointer=resolved_checkpointer,
         llm=resolved_llm,
         prompt_store=resolved_prompt_store,
         retriever=resolved_retriever,
@@ -360,4 +405,20 @@ def init_container(
         tool_registry=resolved_tool_registry,
         policy_evaluator=resolved_policy,
         executor=resolved_executor,
+        postgres=resolved_postgres,
     )
+
+
+async def startup_container(container: Container) -> None:
+    """Open the shared Postgres pool and run startup migrations and checkpointer DDL."""
+    if container.postgres is None:
+        return
+    await container.postgres.open()
+    db_settings = container.settings.database
+    if db_settings.run_migrations_on_startup:
+        await run_migrations(container.postgres)
+    if db_settings.setup_checkpointer_on_startup:
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+        if isinstance(container.checkpointer, AsyncPostgresSaver):
+            await setup_postgres_checkpointer(container.checkpointer)

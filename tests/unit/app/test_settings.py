@@ -10,6 +10,7 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from felops.app.settings import (
+    DatabaseSettings,
     EmbeddingSettings,
     IngestionDocxSettings,
     IngestionFetchSettings,
@@ -19,6 +20,7 @@ from felops.app.settings import (
     IngestionVisionSettings,
     Settings,
     VisionConfig,
+    redact_dsn,
 )
 from felops.ports.llm import ProviderCaps
 
@@ -31,12 +33,14 @@ _ENV_PREFIXES = (
     "AUTH__",
     "BACKEND__",
     "TOOLS__",
+    "DATABASE__",
 )
 
 
 @pytest.fixture(autouse=True)
 def _clear_external_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FELOPS_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     for key in list(os.environ):
         if key.startswith(_ENV_PREFIXES):
             monkeypatch.delenv(key, raising=False)
@@ -731,3 +735,186 @@ def test_ingestion_url_settings_env_overrides_and_round_trip(
         UrlParserConfig(max_html_elements=0)
     with pytest.raises(ValueError, match="favor_recall"):
         UrlParserConfig(favor_recall=True, favor_precision=True)
+
+
+def test_database_settings_defaults_without_yaml_section() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.database.url is None
+    assert settings.database.redacted_url is None
+    assert settings.database.checkpointer_backend == "auto"
+    assert settings.database.min_size == 1
+    assert settings.database.max_size == 10
+    assert settings.database.connect_timeout == 10.0
+    assert settings.database.pool_timeout == 10.0
+    assert settings.database.statement_timeout_ms == 30_000
+    assert settings.database.max_idle == 300.0
+    assert settings.database.max_lifetime == 3600.0
+    assert settings.database.run_migrations_on_startup is True
+    assert settings.database.setup_checkpointer_on_startup is True
+
+
+def test_database_url_precedence_and_dotenv_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DATABASE_URL=postgresql://dotenv_flat:pw1@db:5432/app\n"
+        "DATABASE__URL=postgresql://dotenv_nested:pw2@db:5432/app\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    # _env_file=None stays hermetic even when .env sits in cwd.
+    hermetic = Settings(_env_file=None)
+    assert hermetic.database.url is None
+
+    # .env loads DATABASE__URL over DATABASE_URL.
+    from_dotenv = Settings(_env_file=env_file)
+    assert from_dotenv.database.url is not None
+    assert from_dotenv.database.url.get_secret_value() == "postgresql://dotenv_nested:pw2@db:5432/app"
+
+    # Flat DATABASE_URL works when DATABASE__URL is unset.
+    monkeypatch.setenv("DATABASE_URL", "postgresql://flat:pw3@db:5432/app")
+    flat_only = Settings(_env_file=None)
+    assert flat_only.database.url is not None
+    assert flat_only.database.url.get_secret_value() == "postgresql://flat:pw3@db:5432/app"
+
+    # Blank DATABASE__URL falls back to DATABASE_URL.
+    monkeypatch.setenv("DATABASE__URL", "   ")
+    blank_nested = Settings(_env_file=None)
+    assert blank_nested.database.url is not None
+    assert blank_nested.database.url.get_secret_value() == "postgresql://flat:pw3@db:5432/app"
+
+    # Non-blank DATABASE__URL strictly beats DATABASE_URL.
+    monkeypatch.setenv("DATABASE__URL", "postgresql://nested:pw4@db:5432/app")
+    nested_wins = Settings(_env_file=None)
+    assert nested_wins.database.url is not None
+    assert nested_wins.database.url.get_secret_value() == "postgresql://nested:pw4@db:5432/app"
+
+    # Explicit constructor argument beats all env vars.
+    explicit = Settings(
+        _env_file=None,
+        database={"url": "postgresql://explicit:pw5@db:5432/app"},
+    )
+    assert explicit.database.url is not None
+    assert explicit.database.url.get_secret_value() == "postgresql://explicit:pw5@db:5432/app"
+
+
+@pytest.mark.parametrize("url", [None, "", "   ", "placeholder", "changeme", "your_url_here"])
+def test_database_postgres_backend_rejects_missing_or_placeholder_url(
+    url: str | None,
+) -> None:
+    with pytest.raises(ValidationError, match="DATABASE__URL"):
+        Settings(
+            _env_file=None,
+            database={"url": url, "checkpointer_backend": "postgres"},
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "mysql://user:SUPER_SECRET_PW@localhost:5432/felops",
+        "http://user:SUPER_SECRET_PW@localhost:5432/felops",
+        "postgresql://user:SUPER_SECRET_PW@/felops",
+        "postgresql://user:SUPER_SECRET_PW@localhost:0/felops",
+        "postgresql://user:SUPER_SECRET_PW@localhost:notaport/felops",
+    ],
+)
+def test_database_url_validation_rejects_invalid_dsn_without_leaking_password(
+    bad_url: str,
+) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(_env_file=None, database={"url": bad_url})
+    assert "SUPER_SECRET_PW" not in str(exc_info.value)
+
+
+def test_database_settings_bounds_and_to_postgres_config() -> None:
+    with pytest.raises(ValidationError, match="max_size"):
+        DatabaseSettings(min_size=8, max_size=4)
+
+    for bad_float in (math.inf, -math.inf, math.nan, 0.0, -1.0):
+        with pytest.raises(ValidationError):
+            DatabaseSettings(connect_timeout=bad_float)
+        with pytest.raises(ValidationError):
+            DatabaseSettings(pool_timeout=bad_float)
+        with pytest.raises(ValidationError):
+            DatabaseSettings(max_idle=bad_float)
+        with pytest.raises(ValidationError):
+            DatabaseSettings(max_lifetime=bad_float)
+
+    db_settings = DatabaseSettings(
+        url="postgresql://felops:SUPER_SECRET_PW@db.internal:5432/felops",
+        checkpointer_backend="postgres",
+        min_size=2,
+        max_size=12,
+        connect_timeout=5.5,
+        pool_timeout=7.5,
+        statement_timeout_ms=15_000,
+        max_idle=120.0,
+        max_lifetime=1800.0,
+        run_migrations_on_startup=False,
+        setup_checkpointer_on_startup=False,
+    )
+    cfg = db_settings.to_postgres_config()
+    assert cfg.dsn == "postgresql://felops:SUPER_SECRET_PW@db.internal:5432/felops"
+    assert cfg.redacted_dsn == "postgresql://felops:***@db.internal:5432/felops"
+    assert cfg.min_size == 2
+    assert cfg.max_size == 12
+    assert cfg.connect_timeout == 5.5
+    assert cfg.pool_timeout == 7.5
+    assert cfg.statement_timeout_ms == 15_000
+    assert cfg.max_idle == 120.0
+    assert cfg.max_lifetime == 1800.0
+
+
+@pytest.mark.parametrize(
+    ("raw_dsn", "expected"),
+    [
+        (
+            "postgresql://user:SUPER_SECRET_PW@db.internal:5432/felops?sslmode=require",
+            "postgresql://user:***@db.internal:5432/felops?sslmode=require",
+        ),
+        (
+            "postgresql://user@db.internal:5432/felops",
+            "postgresql://user@db.internal:5432/felops",
+        ),
+        (
+            "postgresql://user:@db.internal:5432/felops",
+            "postgresql://user:***@db.internal:5432/felops",
+        ),
+        (
+            "postgresql://:SUPER_SECRET_PW@db.internal:5432/felops",
+            "postgresql://:***@db.internal:5432/felops",
+        ),
+        (
+            "postgresql://user:SUPER_SECRET_PW@[::1]:5432/felops",
+            "postgresql://user:***@[::1]:5432/felops",
+        ),
+        (
+            "postgresql://user@db.internal:5432/felops?sslmode=require&password=SUPER_SECRET_PW",
+            "postgresql://user@db.internal:5432/felops?sslmode=require&password=***",
+        ),
+        ("not a dsn", "<invalid-dsn>"),
+        ("", "<invalid-dsn>"),
+        ("   ", "<invalid-dsn>"),
+        ("postgresql://user:SUPER_SECRET_PW@host:badport/felops", "<invalid-dsn>"),
+        ("postgresql:///felops", "<invalid-dsn>"),
+    ],
+)
+def test_redact_dsn_cases(raw_dsn: str, expected: str) -> None:
+    assert redact_dsn(raw_dsn) == expected
+
+
+def test_database_url_is_secret_str_and_never_leaks_on_serialization() -> None:
+    settings = Settings(
+        _env_file=None,
+        database={"url": "postgresql://felops:SUPER_SECRET_PW@db.internal:5432/felops"},
+    )
+    assert isinstance(settings.database.url, SecretStr)
+    assert settings.database.redacted_url == "postgresql://felops:***@db.internal:5432/felops"
+    assert "SUPER_SECRET_PW" not in repr(settings)
+    assert "SUPER_SECRET_PW" not in repr(settings.database)
+    assert "SUPER_SECRET_PW" not in str(settings.model_dump())
+    assert "SUPER_SECRET_PW" not in settings.model_dump_json()
