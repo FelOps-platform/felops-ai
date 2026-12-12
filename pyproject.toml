@@ -15,6 +15,9 @@ dependencies = [
     "pyyaml==6.0.3",
     "langchain-core==1.6.12",
     "langgraph==1.2.16",
+    "langgraph-checkpoint-postgres==3.3.0",
+    "psycopg[binary]==3.3.10",
+    "psycopg-pool==3.3.4",
     "jsonschema==4.26.0",
     "litellm==1.106.4",
     "qdrant-client==1.18.0",
@@ -88,6 +91,9 @@ forbidden_modules = [
     "trafilatura",
     "courlan",
     "htmldate",
+    "psycopg",
+    "psycopg_pool",
+    "langgraph_checkpoint_postgres",
 ]
 
 [[tool.importlinter.contracts]]
@@ -113,6 +119,9 @@ forbidden_modules = [
     "trafilatura",
     "courlan",
     "htmldate",
+    "psycopg",
+    "psycopg_pool",
+    "langgraph_checkpoint_postgres",
 ]
 
 [[tool.importlinter.contracts]]
@@ -133,6 +142,9 @@ forbidden_modules = [
     "trafilatura",
     "courlan",
     "htmldate",
+    "psycopg",
+    "psycopg_pool",
+    "langgraph_checkpoint_postgres",
 ]
 
 [[tool.importlinter.contracts]]
@@ -155,6 +167,9 @@ forbidden_modules = [
     "trafilatura",
     "courlan",
     "htmldate",
+    "psycopg",
+    "psycopg_pool",
+    "langgraph_checkpoint_postgres",
 ]
 
 [[tool.importlinter.contracts]]
