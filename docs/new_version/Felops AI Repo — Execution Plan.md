@@ -86,7 +86,7 @@
 | 3.6 | Idempotency ledger (Postgres) in executor for all tool calls | §4 Executor | C | 3 | 2.2 | Duplicate calls return stored execution |
 | 3.7 | Tool outcome handling: process rich Backend execution results (succeeded/failed, data, error) | §4 Executor | C | 3 | 2.1 | Success and error paths |
 | 3.8 | Planner v0: up to 2 steps, caps, + failed-step `tool_failed` check | Design §4 Planner, §6.5 | A | 4 | 2.4 | `plan.created`; failed step hands off |
-| 3.9 | Tool failure path: straight to `handoff=tool_failed` on Backend error | §6.5 | A | 2 | 3.7 | Agent never claims success |
+| 3.9 | Tool failure path: straight to `handoff=tool_failed` on Backend error (partly delivered in 2.4; remaining: verify end-to-end after approval resume, 3.4) | §6.5 | A | 2 | 3.7 | Agent never claims success |
 | 3.10 | Webhook sender to Backend (all Contract §9 webhooks; `usage.recorded` wired in `5.4`) | Design §7.1; Contract §2, §9 | D | 2 | 3.5 | Sink receives |
 | 3.11 | Ingestion status machine (Postgres), retry, delete, agent purge & dedupe | Design §2.2, §8.5; Contract §6.2–6.3; ADR-0007 | B | 4 | 2.7, 2.8, 3.1, 3.10 | Failed source retries; webhooks sent |
 | 3.12 | Chunking v1: heading-aware | §8.5 | B | 3 | 3.11 | Headings in metadata |
