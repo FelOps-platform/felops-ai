@@ -1,8 +1,8 @@
 """Frozen value objects for the retrieval evaluation harness (Task 2.9).
 
-Every model is immutable so reports and dataset records can be shared and
-serialized without accidental mutation.  The report schema is versioned by
-``SCHEMA_VERSION`` so a committed baseline can be validated after upgrades.
+``frozen=True`` prevents model-field reassignment, while list and dict payloads
+remain shallowly mutable. The report schema is versioned by ``SCHEMA_VERSION``
+so a committed baseline can be validated after upgrades.
 """
 
 from __future__ import annotations
@@ -23,6 +23,20 @@ def _require_nonblank(value: str, field_name: str | None) -> str:
     if not value.strip():
         raise ValueError(f"{field_name or 'value'} must not be blank")
     return value
+
+
+def _validate_ks(value: object) -> tuple[int, ...]:
+    """Validate positive, unique cutoffs and return them in ascending order."""
+    if not isinstance(value, (tuple, list)):
+        raise ValueError("ks must be a sequence of positive integers")
+    if not value:
+        raise ValueError("ks must not be empty")
+    for k in value:
+        if isinstance(k, bool) or not isinstance(k, int) or k <= 0:
+            raise ValueError("ks values must be positive integers")
+    if len(set(value)) != len(value):
+        raise ValueError("ks values must be unique")
+    return tuple(sorted(value))
 
 
 class SectionSpan(BaseModel, frozen=True):
@@ -91,16 +105,7 @@ class RetrievalEvalConfig(BaseModel, frozen=True):
     @field_validator("ks", mode="before")
     @classmethod
     def validate_ks(cls, value: object) -> tuple[int, ...]:
-        if not isinstance(value, (tuple, list)):
-            raise ValueError("ks must be a sequence of positive integers")
-        if not value:
-            raise ValueError("ks must not be empty")
-        for k in value:
-            if isinstance(k, bool) or not isinstance(k, int) or k <= 0:
-                raise ValueError("ks values must be positive integers")
-        if len(set(value)) != len(value):
-            raise ValueError("ks values must be unique")
-        return tuple(sorted(value))
+        return _validate_ks(value)
 
     @field_validator("agent_id", "workspace_prefix", "fixtures_root")
     @classmethod
@@ -193,6 +198,11 @@ class EvalProvenance(BaseModel, frozen=True):
     fixtures_root: str
     corpus_stats: dict[CorpusLocale, CorpusStats]
 
+    @field_validator("ks", mode="before")
+    @classmethod
+    def validate_ks(cls, value: object) -> tuple[int, ...]:
+        return _validate_ks(value)
+
 
 class EvalReport(BaseModel, frozen=True):
     """Versioned retrieval eval report written to JSON and compared later."""
@@ -201,6 +211,7 @@ class EvalReport(BaseModel, frozen=True):
     suite: str = "retrieval"
     generated_at: str
     git_sha: str | None = None
+    git_dirty: bool | None = None
     provenance: EvalProvenance
     slices: dict[str, SliceMetrics]
     queries: list[QueryEvalResult]

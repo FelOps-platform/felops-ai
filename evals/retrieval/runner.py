@@ -54,10 +54,10 @@ _GIT_TIMEOUT_SECONDS = 2.0
 
 
 def _current_git_sha() -> str | None:
-    """Return the short HEAD SHA, or ``None`` when git is unavailable."""
+    """Return the full HEAD SHA, or ``None`` when git is unavailable."""
     try:
         completed = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
+            ["git", "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
             check=False,
@@ -70,6 +70,24 @@ def _current_git_sha() -> str | None:
         return None
     sha = completed.stdout.strip()
     return sha or None
+
+
+def _is_git_dirty() -> bool | None:
+    """Return whether the worktree has changes, or ``None`` when git fails."""
+    try:
+        completed = subprocess.run(
+            ["git", "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_GIT_TIMEOUT_SECONDS,
+            cwd=_REPO_ROOT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return bool(completed.stdout.strip())
 
 
 class _RecordingChunker:
@@ -149,6 +167,37 @@ def _chunk_config_value(chunker: Chunker, attribute: str) -> int | None:
         return None
     value = getattr(config, attribute)
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _infer_vector_store_mode(vector_store: VectorStore) -> str:
+    """Describe Qdrant local/remote modes without importing its client types."""
+    store_type_name = type(vector_store).__name__
+    if store_type_name != "QdrantVectorStore":
+        return store_type_name
+
+    client = getattr(vector_store, "_client", None)
+    if client is None:
+        return store_type_name
+    client_type_name = type(client).__name__
+    init_options = getattr(client, "init_options", {})
+    if not isinstance(init_options, dict):
+        init_options = {}
+    inner_client = getattr(client, "_client", None)
+    inner_type_name = type(inner_client).__name__
+    if (
+        init_options.get("location") == ":memory:"
+        or inner_type_name in {"QdrantLocal", "AsyncQdrantLocal"}
+    ):
+        return "qdrant-memory"
+    if (
+        client_type_name == "AsyncQdrantClient"
+        and (
+            bool(init_options.get("url"))
+            or inner_type_name in {"QdrantRemote", "AsyncQdrantRemote"}
+        )
+    ):
+        return "qdrant"
+    return store_type_name
 
 
 async def run_retrieval_eval(
@@ -249,7 +298,9 @@ async def run_retrieval_eval(
         embedding_model_id=embedding_model.model_id,
         embedding_dim=embedding_model.dim,
         vector_store_mode=(
-            vector_store_mode if vector_store_mode is not None else type(vector_store).__name__
+            vector_store_mode
+            if vector_store_mode is not None
+            else _infer_vector_store_mode(vector_store)
         ),
         retriever=type(retriever).__name__,
         chunker=_chunker_name(active_chunker),
@@ -263,6 +314,7 @@ async def run_retrieval_eval(
     return EvalReport(
         generated_at=datetime.now(UTC).isoformat(),
         git_sha=await asyncio.to_thread(_current_git_sha),
+        git_dirty=await asyncio.to_thread(_is_git_dirty),
         provenance=provenance,
         slices=aggregate_slices(query_results, cfg.ks),
         queries=query_results,

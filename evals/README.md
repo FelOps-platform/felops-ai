@@ -65,13 +65,24 @@ EMBEDDING__URL=http://localhost:8081 VECTOR__URL=http://localhost:6333 \
 The first live run may wait for the ~2.27 GB BGE-M3 weights to download into
 TEI; `GET /health` reports readiness.
 
-Every live run uses a unique `felops_eval_<hex>` collection and deletes only
-that collection in `finally:`; `felops_knowledge` and any other collection are
-never touched. `--in-memory-qdrant` runs against an in-process Qdrant instead
-and cannot be combined with `--save-baseline`.
+Every live run confirms its `felops_eval_<hex>` collection is exclusively owned
+before use, then deletes only that collection in `finally:`; `felops_knowledge`
+and any other collection are never touched. `--in-memory-qdrant` runs against an
+in-process Qdrant instead and cannot be combined with `--save-baseline`. It
+skips only the Qdrant probe: the TEI `/health` probe still runs, respecting
+`Settings.embedding.timeout`.
 
 Useful flags: `--k 1 3 5`, `--output PATH`, `--compare PATH`, `--tolerance
 FLOAT`, `--fail-on-regression`, `--json`.
+
+## Python API and custom adapters
+
+`evals.run_suite(name, cfg)` and `evals.compare(baseline, candidate)` expose the
+harness as a library, and `run_retrieval_eval(...)` accepts a `chunker`, a
+`retriever_factory`, and a `vector_store_mode` label so downstream tasks can
+swap those seams without touching the runner. When injecting a custom vector
+store, note that `QdrantVectorStore` creates its collection lazily inside
+`upsert()`; there is no public `ensure_collection` method to call beforehand.
 
 ## Tests
 
@@ -94,11 +105,21 @@ EMBEDDING__URL=http://localhost:8081 VECTOR__URL=http://localhost:6333 \
   uv run pytest tests/integration/test_retrieval_eval_live.py
 ```
 
+`tests/integration/test_retrieval_eval_live.py` gates itself with
+`pytest.mark.skipif` on `EMBEDDING__URL` and `VECTOR__URL`, matching
+`test_tei_embedding_live.py` and `test_qdrant_vector_store_live.py`. It is not
+marked `@pytest.mark.live`, so the default offline suite skips it cleanly when
+the live stack is absent.
+
 ## Downstream upgrade seams
 
-- **3.12** — heading-aware chunking: reports section hits from
-  `chunk.metadata["heading"]` without changing the harness.
-- **4.9** — Arabic normalization: compare against the `ar_variants` roll-up.
+- **3.12** — heading-aware chunking: `evals/retrieval/metrics.py` already
+  honours `chunk.metadata["heading"]`, so the harness needs no scoring change.
+  Task 3.12 must also forward `TextChunk.heading` through the
+  `IngestionPipeline` payload and `DenseRetriever._CITATION_METADATA_FIELDS`
+  before live runs actually observe it.
+- **4.9** — Arabic normalization: compare against the `ar_variants` roll-up, and
+  normalize heading text before comparison alongside query and document text.
 - **5.1** — hybrid BM25 + RRF: pass a different `retriever_factory`.
 - **8.1** — reranker: same seam, compare with `--fail-on-regression`.
 - **8.4 / 8.7** — full eval suites and the CI regression gate build on

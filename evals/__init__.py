@@ -45,6 +45,7 @@ async def run_suite(
     ) = None,
     in_memory_qdrant: bool = False,
     settings: Settings | None = None,
+    vector_store_mode: str | None = None,
 ) -> EvalReport:
     """Run a named eval suite (Design §4 facade).
 
@@ -67,6 +68,7 @@ async def run_suite(
             chunker=chunker,
             retriever_factory=retriever_factory,
             config=cfg,
+            vector_store_mode=vector_store_mode,
         )
 
     from evals.retrieval.cli import run_live_eval

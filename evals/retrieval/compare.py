@@ -50,6 +50,8 @@ class ComparisonReport(BaseModel, frozen=True):
     checked_ks: tuple[int, ...]
     warnings: list[str]
     slices: dict[str, SliceComparison]
+    missing_candidate_slices: tuple[str, ...] = ()
+    missing_baseline_slices: tuple[str, ...] = ()
     has_regression: bool
 
 
@@ -81,6 +83,28 @@ def _metric_delta(
         delta=delta,
         regressed=delta < (-tolerance - _EPSILON),
     )
+
+
+def _recompute_slice_mrr(
+    report: EvalReport,
+    slice_name: str,
+    *,
+    level: Literal["doc", "section"],
+    k_max: int,
+) -> float | None:
+    """Compute MRR at ``k_max`` from query ranks for one atomic or rollup slice."""
+    atomic_slices = ROLLUP_SLICES.get(slice_name, ())
+    ranks = [
+        query.doc_first_rank if level == "doc" else query.section_first_rank
+        for query in report.queries
+        if query.slice_name == slice_name or query.slice_name in atomic_slices
+    ]
+    if not ranks:
+        return None
+    return sum(
+        1.0 / rank if rank is not None and rank <= k_max else 0.0
+        for rank in ranks
+    ) / len(ranks)
 
 
 def compare(
@@ -125,13 +149,17 @@ def compare(
         raise ValueError("baseline and candidate reports share no comparable slices")
 
     slice_comparisons: dict[str, SliceComparison] = {}
+    missing_candidate_slices: list[str] = []
+    missing_baseline_slices: list[str] = []
     for name in selected:
         baseline_slice = baseline.slices.get(name)
         candidate_slice = candidate.slices.get(name)
         if baseline_slice is None:
+            missing_baseline_slices.append(name)
             warnings.append(f"slice {name!r} is missing from the baseline report")
             continue
         if candidate_slice is None:
+            missing_candidate_slices.append(name)
             warnings.append(f"slice {name!r} is missing from the candidate report")
             continue
         if baseline_slice.query_count != candidate_slice.query_count:
@@ -156,15 +184,47 @@ def compare(
                         tolerance=tolerance,
                     )
                 )
-            deltas.append(
-                _metric_delta(
-                    metric="MRR",
-                    level=level,
-                    baseline=baseline_summary.mrr,
-                    candidate=candidate_summary.mrr,
-                    tolerance=tolerance,
+            if baseline_summary.mrr_k == candidate_summary.mrr_k:
+                deltas.append(
+                    _metric_delta(
+                        metric="MRR",
+                        level=level,
+                        baseline=baseline_summary.mrr,
+                        candidate=candidate_summary.mrr,
+                        tolerance=tolerance,
+                    )
                 )
-            )
+            else:
+                common_mrr_k = max(checked_ks)
+                baseline_mrr = _recompute_slice_mrr(
+                    baseline, name, level=level, k_max=common_mrr_k
+                )
+                candidate_mrr = _recompute_slice_mrr(
+                    candidate, name, level=level, k_max=common_mrr_k
+                )
+                if baseline_mrr is not None and candidate_mrr is not None:
+                    deltas.append(
+                        _metric_delta(
+                            metric=f"MRR@{common_mrr_k}",
+                            level=level,
+                            baseline=baseline_mrr,
+                            candidate=candidate_mrr,
+                            tolerance=tolerance,
+                        )
+                    )
+                    warning = (
+                        f"MRR recomputed at k={common_mrr_k} due to mrr_k mismatch "
+                        f"(baseline={baseline_summary.mrr_k}, "
+                        f"candidate={candidate_summary.mrr_k})"
+                    )
+                else:
+                    warning = (
+                        "MRR skipped due to mrr_k mismatch "
+                        f"(baseline={baseline_summary.mrr_k}, "
+                        f"candidate={candidate_summary.mrr_k}) without per-query ranks"
+                    )
+                if warning not in warnings:
+                    warnings.append(warning)
 
         slice_comparisons[name] = SliceComparison(
             slice_name=name,
@@ -182,7 +242,10 @@ def compare(
         checked_ks=checked_ks,
         warnings=warnings,
         slices=slice_comparisons,
-        has_regression=any(item.has_regression for item in slice_comparisons.values()),
+        missing_candidate_slices=tuple(missing_candidate_slices),
+        missing_baseline_slices=tuple(missing_baseline_slices),
+        has_regression=bool(missing_candidate_slices)
+        or any(item.has_regression for item in slice_comparisons.values()),
     )
 
 
@@ -221,7 +284,8 @@ def format_report_table(report: EvalReport) -> str:
     lines = [
         f"Retrieval eval: {report.suite} (schema v{report.schema_version})",
         (
-            f"  generated={report.generated_at}  git={report.git_sha or 'unknown'}  "
+            f"  generated={report.generated_at}  "
+            f"git={report.git_sha[:12] if report.git_sha else 'unknown'}  "
             f"ks={','.join(str(k) for k in ks)}  "
             f"section_overlap>={provenance.section_overlap_threshold:.2f}"
         ),
@@ -262,6 +326,11 @@ def format_comparison_table(comparison: ComparisonReport) -> str:
     ]
     for warning in comparison.warnings:
         lines.append(f"  warning: {warning}")
+    if comparison.missing_candidate_slices:
+        lines.append(
+            "  missing_candidate_slices: "
+            f"{', '.join(comparison.missing_candidate_slices)}"
+        )
     lines.extend(
         [
             f"  regression: {'yes' if comparison.has_regression else 'no'}",

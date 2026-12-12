@@ -149,6 +149,62 @@ def test_load_corpus_rejects_duplicate_doc_id(tmp_path: Path) -> None:
         load_corpus(root)
 
 
+@pytest.mark.parametrize(
+    "manifest_payload",
+    [
+        pytest.param([], id="root-is-list"),
+        pytest.param({}, id="documents-missing"),
+        pytest.param({"documents": []}, id="documents-empty"),
+        pytest.param({"documents": {}}, id="documents-not-list"),
+        pytest.param({"documents": "doc-a"}, id="documents-string"),
+    ],
+)
+def test_load_corpus_rejects_invalid_documents_manifest(
+    tmp_path: Path, manifest_payload: Any
+) -> None:
+    root = _write_fixtures(tmp_path)
+    (root / "kb" / "manifest.json").write_text(
+        json.dumps(manifest_payload), encoding="utf-8"
+    )
+
+    with pytest.raises(DatasetValidationError, match="non-empty list"):
+        load_corpus(root)
+
+
+def test_load_corpus_rejects_non_dict_manifest_entry(tmp_path: Path) -> None:
+    root = _write_fixtures(tmp_path, documents=["doc-a"])
+
+    with pytest.raises(DatasetValidationError, match="entries must be objects"):
+        load_corpus(root)
+
+
+def test_load_corpus_rejects_blank_doc_id(tmp_path: Path) -> None:
+    root = _write_fixtures(tmp_path, documents=[_manifest_entry(doc_id="   ")])
+
+    with pytest.raises(DatasetValidationError, match="blank doc_id"):
+        load_corpus(root)
+
+
+@pytest.mark.parametrize("missing_field", ["en_path", "ar_path"])
+def test_load_corpus_rejects_missing_path_field(
+    tmp_path: Path, missing_field: str
+) -> None:
+    entry = _manifest_entry()
+    del entry[missing_field]
+    root = _write_fixtures(tmp_path, documents=[entry])
+
+    with pytest.raises(DatasetValidationError, match=f"missing {missing_field}"):
+        load_corpus(root)
+
+
+def test_load_corpus_rejects_invalid_utf8_document(tmp_path: Path) -> None:
+    root = _write_fixtures(tmp_path)
+    (root / "kb" / "en" / "doc-a.txt").write_bytes(b"\xff\xfe")
+
+    with pytest.raises(DatasetValidationError, match="invalid en document"):
+        load_corpus(root)
+
+
 def test_load_corpus_rejects_heading_count_mismatch(tmp_path: Path) -> None:
     ar_text = "# عنوان\n\n## ألفا\n\nنص.\n\n## ثانية\n\nنص آخر.\n"
     root = _write_fixtures(tmp_path, ar_text=ar_text)
@@ -232,4 +288,49 @@ def test_load_eval_cases_wraps_invalid_utf8_qa_seed(tmp_path: Path) -> None:
     (root / "qa" / "qa_seed.jsonl").write_bytes(b"\xff\xfe")
 
     with pytest.raises(DatasetValidationError, match="cannot read qa seed"):
+        load_eval_cases(root)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("   \n\n", id="whitespace-only"),
+    ],
+)
+def test_load_eval_cases_rejects_empty_qa_seed(tmp_path: Path, payload: str) -> None:
+    root = _write_fixtures(tmp_path)
+    (root / "qa" / "qa_seed.jsonl").write_text(payload, encoding="utf-8")
+
+    with pytest.raises(DatasetValidationError, match="qa seed is empty"):
+        load_eval_cases(root)
+
+
+def test_load_eval_cases_rejects_malformed_qa_json(tmp_path: Path) -> None:
+    root = _write_fixtures(tmp_path)
+    (root / "qa" / "qa_seed.jsonl").write_text("{not json}\n", encoding="utf-8")
+
+    with pytest.raises(DatasetValidationError, match="invalid QA JSON on line 1"):
+        load_eval_cases(root)
+
+
+def test_load_eval_cases_rejects_non_dict_qa_line(tmp_path: Path) -> None:
+    root = _write_fixtures(tmp_path)
+    (root / "qa" / "qa_seed.jsonl").write_text("[]\n", encoding="utf-8")
+
+    with pytest.raises(DatasetValidationError, match="QA line 1 must be an object"):
+        load_eval_cases(root)
+
+
+def test_load_eval_cases_rejects_non_list_ar_variants(tmp_path: Path) -> None:
+    root = _write_fixtures(tmp_path, rows=[_qa_row(ar_variants="variant")])
+
+    with pytest.raises(DatasetValidationError, match="ar_variants must be a list"):
+        load_eval_cases(root)
+
+
+def test_load_eval_cases_rejects_non_string_ar_variant(tmp_path: Path) -> None:
+    root = _write_fixtures(tmp_path, rows=[_qa_row(ar_variants=[123])])
+
+    with pytest.raises(DatasetValidationError, match="ar_variants entries"):
         load_eval_cases(root)

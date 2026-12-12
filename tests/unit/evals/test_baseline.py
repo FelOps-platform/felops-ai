@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
-from evals.retrieval.metrics import aggregate_slices
+from evals.retrieval.metrics import (
+    aggregate_slices,
+    compute_recall_at_k,
+    compute_reciprocal_rank,
+)
 from evals.retrieval.runner import load_report
 from evals.retrieval.schema import SCHEMA_VERSION, EvalReport
 
@@ -49,6 +54,11 @@ def test_baseline_schema_and_suite(baseline: EvalReport) -> None:
     assert baseline.suite == "retrieval"
 
 
+def test_baseline_generated_at_is_valid_iso8601(baseline: EvalReport) -> None:
+    parsed = datetime.fromisoformat(baseline.generated_at)
+    assert parsed.tzinfo is not None
+
+
 def test_baseline_provenance_matches_live_bge_m3(baseline: EvalReport) -> None:
     provenance = baseline.provenance
     assert provenance.embedding_model_id == "BAAI/bge-m3"
@@ -80,6 +90,30 @@ def test_baseline_slice_query_counts(
     baseline: EvalReport, slice_name: str, expected: int
 ) -> None:
     assert baseline.slices[slice_name].query_count == expected
+
+
+def test_baseline_query_metrics_match_hits(baseline: EvalReport) -> None:
+    mrr_k = max(baseline.provenance.ks)
+    assert baseline.queries
+    for query in baseline.queries:
+        doc_flags = [hit.doc_hit for hit in query.hits]
+        section_flags = [hit.section_hit for hit in query.hits]
+
+        doc_rank, doc_rr = compute_reciprocal_rank(doc_flags, mrr_k)
+        section_rank, section_rr = compute_reciprocal_rank(section_flags, mrr_k)
+
+        assert query.doc_first_rank == doc_rank
+        assert query.section_first_rank == section_rank
+        assert query.doc_reciprocal_rank == pytest.approx(doc_rr)
+        assert query.section_reciprocal_rank == pytest.approx(section_rr)
+
+        for k in baseline.provenance.ks:
+            assert query.doc_recall_at_k[k] == pytest.approx(
+                compute_recall_at_k(doc_flags, k)
+            )
+            assert query.section_recall_at_k[k] == pytest.approx(
+                compute_recall_at_k(section_flags, k)
+            )
 
 
 def test_baseline_slice_keys_and_aggregation_match_queries(

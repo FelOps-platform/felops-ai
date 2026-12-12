@@ -35,6 +35,7 @@ from evals.retrieval.compare import (
     format_report_table,
 )
 from evals.retrieval.dataset import DatasetValidationError
+from evals.retrieval.metrics import ATOMIC_SLICES, ROLLUP_SLICES
 from evals.retrieval.runner import load_report, run_retrieval_eval, save_report
 from evals.retrieval.schema import EvalReport, RetrievalEvalConfig
 from felops.adapters.embedding.tei import TeiEmbeddingModel
@@ -118,11 +119,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def _probe_tei(url: str) -> None:
+async def _probe_tei(url: str, *, timeout: float = 5.0) -> None:
     """Fail fast when TEI does not answer ``GET /health`` with a 2xx."""
     health_url = f"{url.rstrip('/')}/health"
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.get(health_url)
     except httpx.HTTPError as exc:
         raise EvalEnvironmentError(
@@ -158,12 +159,13 @@ async def run_live_eval(
         raise EvalEnvironmentError(
             "VECTOR__URL is not set; cannot reach Qdrant. " + _LIVE_GUIDANCE
         )
-    await _probe_tei(embedding_url)
+    await _probe_tei(embedding_url, timeout=resolved_settings.embedding.timeout)
 
     qdrant_client: AsyncQdrantClient | None = None
     vector_store: QdrantVectorStore | None = None
     embedding_model: TeiEmbeddingModel | None = None
     collection_name: str | None = None
+    collection_owned = False
     vector_store_mode: str
 
     try:
@@ -189,7 +191,23 @@ async def run_live_eval(
                     f"Qdrant is not reachable at {qdrant_cfg.url}: "
                     f"{type(exc).__name__}. {_LIVE_GUIDANCE}"
                 ) from exc
-            collection_name = f"felops_eval_{uuid.uuid4().hex[:12]}"
+            for _ in range(5):
+                candidate_name = f"felops_eval_{uuid.uuid4().hex[:12]}"
+                try:
+                    exists = await qdrant_client.collection_exists(candidate_name)
+                except Exception as exc:  # pragma: no cover - external service failure
+                    raise EvalEnvironmentError(
+                        f"Qdrant is not reachable at {qdrant_cfg.url}: "
+                        f"{type(exc).__name__}. {_LIVE_GUIDANCE}"
+                    ) from exc
+                if not exists:
+                    collection_name = candidate_name
+                    collection_owned = True
+                    break
+            if not collection_owned:
+                raise EvalEnvironmentError(
+                    "could not allocate an unused ephemeral Qdrant collection name"
+                )
             vector_store = QdrantVectorStore(
                 QdrantConfig(
                     collection_name=collection_name,
@@ -216,6 +234,7 @@ async def run_live_eval(
             if (
                 qdrant_client is not None
                 and collection_name is not None
+                and collection_owned
                 and not in_memory_qdrant
             ):
                 try:
@@ -298,6 +317,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not set(baseline.provenance.ks) & set(config.ks):
             print(
                 "error: baseline and candidate ks values do not overlap",
+                file=sys.stderr,
+            )
+            return 2
+        if not set(baseline.slices) & set((*ATOMIC_SLICES, *ROLLUP_SLICES)):
+            print(
+                "error: baseline and candidate slices do not overlap",
                 file=sys.stderr,
             )
             return 2
