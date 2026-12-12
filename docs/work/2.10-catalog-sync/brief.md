@@ -1,6 +1,6 @@
 # Feature brief: Catalog sync (Task 2.10)
 
-- **Status:** In review
+- **Status:** Done ([#158](https://github.com/FelOps-platform/felops-ai/pull/158))
 - **Created:** 2026-12-11 · **Plan:** [plan.md](plan.md) · **Issue:** [#142](https://github.com/FelOps-platform/felops-ai/issues/142)
 
 ## Context & goal
@@ -32,14 +32,14 @@ This task closes that gap in both directions (contract §7): the Backend pushes 
 
 ## Acceptance criteria
 
-- [ ] **AC-1 (Push applies without restart):** An authenticated `PUT /catalog` carrying a valid full snapshot returns `200 {"applied": true}`, and subsequent effective-tool and argument-validation reads use the pushed definitions; repeating the same push still returns applied.
-- [ ] **AC-2 (Startup pull initializes the catalog):** With a Backend configured, startup fetches `GET /catalog?full=true` with the AI identity token, validates the snapshot, and completes initialization from it before the app serves traffic.
-- [ ] **AC-3 (Fail-soft startup):** A pull that fails on transient errors after bounded retries, or fails fast on a non-transient `4xx` (`408`/`429` retry) or invalid snapshot, logs the failure, leaves the seed catalog in place, and does not block startup; shutdown closes the catalog client.
-- [ ] **AC-4 (Atomic, redacted rejection):** The adapter validates snapshot shape and the registry validates JSON Schema before swapping; any invalid snapshot is rejected whole (redacted `422` on push, fail-soft to seed on pull) with no payload echoed back, and the previously serving snapshot stays untouched.
-- [ ] **AC-5 (Auth and unconfigured registry):** `PUT /catalog` requires the Backend identity token (`401` on mismatch), and answers `503` with `tool_registry_not_configured` when no registry is configured, matching the existing `config:validate` behavior.
-- [ ] **AC-6 (Predefined coverage and warnings):** A test asserts every predefined tool id in `config/subagents/*.json` exists in the catalog, and startup sync logs predefined ids that are missing or deprecated without rejecting the catalog or the boot.
-- [ ] **AC-7 (Pinned snapshot reads):** Each registry read (`effective_for`, `recompute`, `validate_args`) works from one snapshot for its whole call, so a push landing mid-read cannot mix old and new tool entries within that read.
-- [ ] **AC-8 (Layer contracts and checks):** The pull sits behind a port with HTTP only in the adapter layer, and ruff, import-linter, the offline pytest suite, and `bash bin/check-agent-workflow.sh` pass.
+- [x] **AC-1 (Push applies without restart):** An authenticated `PUT /catalog` carrying a valid full snapshot returns `200 {"applied": true}`, and subsequent effective-tool and argument-validation reads use the pushed definitions; repeating the same push still returns applied.
+- [x] **AC-2 (Startup pull initializes the catalog):** With a Backend configured, startup fetches `GET /catalog?full=true` with the AI identity token, validates the snapshot, and completes initialization from it before the app serves traffic.
+- [x] **AC-3 (Fail-soft startup):** A pull that fails on transient errors after bounded retries, or fails fast on a non-transient `4xx` (`408`/`429` retry) or invalid snapshot, logs the failure, leaves the seed catalog in place, and does not block startup; shutdown closes the catalog client.
+- [x] **AC-4 (Atomic, redacted rejection):** The adapter validates snapshot shape and the registry validates JSON Schema before swapping; any invalid snapshot is rejected whole (redacted `422` on push, fail-soft to seed on pull) with no payload echoed back, and the previously serving snapshot stays untouched.
+- [x] **AC-5 (Auth and unconfigured registry):** `PUT /catalog` requires the Backend identity token (`401` on mismatch), and answers `503` with `tool_registry_not_configured` when no registry is configured, matching the existing `config:validate` behavior.
+- [x] **AC-6 (Predefined coverage and warnings):** A test asserts every predefined tool id in `config/subagents/*.json` exists in the catalog, and startup sync logs predefined ids that are missing or deprecated without rejecting the catalog or the boot.
+- [x] **AC-7 (Pinned snapshot reads):** Each registry read (`effective_for`, `recompute`, `validate_args`) works from one snapshot for its whole call, so a push landing mid-read cannot mix old and new tool entries within that read.
+- [x] **AC-8 (Layer contracts and checks):** The pull sits behind a port with HTTP only in the adapter layer, and ruff, import-linter, the offline pytest suite, and `bash bin/check-agent-workflow.sh` pass.
 
 ## References
 

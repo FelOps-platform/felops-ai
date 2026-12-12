@@ -1,6 +1,6 @@
 # Implementation plan: Catalog sync (Task 2.10)
 
-- **Status:** In review
+- **Status:** Done ([#158](https://github.com/FelOps-platform/felops-ai/pull/158))
 - **Created:** 2026-12-11 · **Task:** 2.10 · **Brief:** [brief.md](brief.md) · **Issue:** [#142](https://github.com/FelOps-platform/felops-ai/issues/142)
 
 ## 1. Goal & key decisions
@@ -88,21 +88,21 @@ flowchart TD
 
 ### Slice 1 — Ports, pinned registry reads & sync service
 
-- [x] **Done (verified locally)** · **Depends on:** None · **Satisfies:** `AC-4 (registry half)`, `AC-6 (warnings)`, `AC-7`
+- [x] **Done (#158)** · **Depends on:** None · **Satisfies:** `AC-4 (registry half)`, `AC-6 (warnings)`, `AC-7`
 - **Scope:** Add `CatalogFetchError`/`CatalogSource` and widen `ToolRegistryPort`; implement pinned-snapshot reads, snapshot-accepting `apply_catalog`, `subagent_ids`, and `predefined_tool_ids` in `ToolRegistry`; add `services/catalog_sync.py` with find/warn/apply/startup-sync helpers.
 - **Areas:** `src/felops/ports/tools.py`, `src/felops/services/tool_registry.py`, `src/felops/services/catalog_sync.py`, `tests/unit/services/test_tool_registry.py`, `tests/unit/services/test_catalog_sync.py`.
 - **Verification:** Unit tests for per-call pinned reads and sequential swaps, validate-then-swap leaving the prior copy intact, missing/deprecated `P` reporting without raising, and fail-soft startup sync against a fake source; `uv run ruff check .`, `uv run lint-imports`.
 
 ### Slice 2 — Backend catalog client & `PUT /catalog` endpoint
 
-- [x] **Done (verified locally)** · **Depends on:** Slice 1 · **Satisfies:** `AC-1`, `AC-4`, `AC-5`
+- [x] **Done (#158)** · **Depends on:** Slice 1 · **Satisfies:** `AC-1`, `AC-4`, `AC-5`
 - **Scope:** Implement `BackendCatalogClient` (lazy owned client, `GET /catalog?full=true` with the AI identity token, bounded transient retries including `408`/`429`, non-retryable non-transient `4xx`/invalid snapshots); add the global `PUT /catalog` route and schemas with Backend-identity auth before JSON decoding (`500` when unset, `401` on mismatch), `200 {"applied": true}`, `503` when unconfigured, and redacted `422` on invalid JSON/payloads/schemas.
 - **Areas:** `src/felops/adapters/connector/catalog.py`, `src/felops/api/schemas/catalog.py`, `src/felops/api/routes/catalog.py`, `src/felops/api/main.py` (router registration), `tests/unit/adapters/test_backend_catalog_client.py`, `tests/unit/api/test_catalog.py`.
 - **Verification:** Mock-transport tests for retry classification, lazy client creation, and token use; API tests for applied pushes, duplicate pushes, auth-before-JSON-decoding (`401`/`500`), `422`/`503` mapping, prior-catalog-intact on rejection, and redaction; `uv run ruff check .`, `uv run lint-imports`, `bash bin/check-agent-workflow.sh`.
 
 ### Slice 3 — Startup wiring, integration tests & living docs
 
-- [x] **Done (verified locally)** · **Depends on:** Slice 2 · **Satisfies:** `AC-2`, `AC-3`, `AC-6`, `AC-8`
+- [x] **Done (#158)** · **Depends on:** Slice 2 · **Satisfies:** `AC-2`, `AC-3`, `AC-6`, `AC-8`
 - **Scope:** Wire `Container.catalog_source` from the validated connector config, run fail-soft sync in `lifespan` before `yield`, close the client on shutdown; add in-process mock-backend `ASGITransport` lifespan and push coverage for startup initialization and push updates; assert every `P` id in `config/subagents/*.json` exists in the catalog; update this plan's status, `docs/project-context.md`, and `docs/tree.txt`.
 - **Areas:** `src/felops/app/container.py`, `src/felops/api/main.py`, `tests/unit/adapters/test_backend_catalog_client.py`, `tests/unit/api/test_catalog.py`, `tests/unit/api/test_container.py`, `tests/unit/services/test_catalog_sync.py`, `docs/project-context.md`, `docs/tree.txt`, `docs/work/2.10-catalog-sync/`.
 - **Verification:** In-process mock-backend tests proving the catalog is initialized from `GET /catalog?full=true` at startup (and that the real `httpx.AsyncClient` closes on shutdown), that a down/invalid Backend still boots on the seed, and that pushed snapshots update later reads; full offline suite (`uv run pytest -m "not live"`), `uv run ruff check .`, `uv run lint-imports`, `bash bin/check-agent-workflow.sh`.
