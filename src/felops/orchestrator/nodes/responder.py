@@ -150,7 +150,8 @@ def _is_arabic_conversation(state: AgentState) -> bool:
         stripped_ids = _REFERENCE_ID_RE.sub("", text)
         if _LATIN_LETTER_RE.search(stripped_ids):
             return False
-    return False
+    locale = state.locale.lower()
+    return locale == "ar" or locale.startswith("ar-")
 
 
 def _tool_succeeded(state: AgentState) -> bool:

@@ -185,6 +185,7 @@ class MessageService:
             "sub_agent_id": DEFAULT_SUB_AGENT_ID,
             "audience": DEFAULT_AUDIENCE,
             "channel": command.channel,
+            "locale": command.locale,
             "conversation_id": command.conversation_id,
             "agent_config": run_config.model_copy(deep=True),
             "effective_tools": effective_tools,

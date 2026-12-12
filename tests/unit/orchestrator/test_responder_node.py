@@ -22,11 +22,13 @@ def _state(
     citations: list[dict[str, str]] | None = None,
     policy_decision: Decision | None = None,
     turn_tool_calls: list[ToolCall] | None = None,
+    locale: str = "en",
 ) -> AgentState:
     return AgentState(
         workspace_id="ws-1",
         agent_id="agent-1",
         sub_agent_id="customer_support",
+        locale=locale,
         messages=[HumanMessage(content="Hello")] if messages is None else messages,
         guardrails_blocked=guardrails_blocked,
         handoff=handoff,
@@ -161,6 +163,17 @@ def test_priority_3_low_confidence_never_exposes_uncertain_draft_en_and_ar() -> 
     assert "تخمين غير مؤكد" not in ar_text
     assert "لا تتوفر" in ar_text
     assert ar_citations == []
+
+
+def test_script_neutral_fallback_uses_locale_and_keeps_english_default() -> None:
+    node = make_responder_node(llm_configured=True)
+    ar_text, _ = _assert_contract(
+        node(_state(messages=[HumanMessage(content="#1042")], locale="ar-EG"))
+    )
+    assert "لا تتوفر" in ar_text
+
+    en_text, _ = _assert_contract(node(_state(messages=[HumanMessage(content="#1042")])))
+    assert "verified information" in en_text
 
 
 def test_priority_4_other_handoff_reason_en_and_ar() -> None:

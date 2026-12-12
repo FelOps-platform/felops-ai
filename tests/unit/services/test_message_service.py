@@ -252,6 +252,7 @@ async def test_initial_state_has_correct_fields() -> None:
         agent_id="agent-7",
         channel="whatsapp",
         content="Where is my order?",
+        locale="ar-EG",
         agent_config=cfg,
     )
     await _drain_tasks(service)
@@ -262,6 +263,7 @@ async def test_initial_state_has_correct_fields() -> None:
     assert turn_input["audience"] == DEFAULT_AUDIENCE
     assert turn_input["channel"] == "whatsapp"
     assert turn_input["conversation_id"] == "conv-99"
+    assert turn_input["locale"] == "ar-EG"
     assert turn_input["agent_config"] == cfg
     assert len(turn_input["messages"]) == 1
     assert isinstance(turn_input["messages"][0], HumanMessage)
@@ -282,6 +284,7 @@ async def test_turn_input_only_has_this_turns_fields() -> None:
         "audience",
         "channel",
         "conversation_id",
+        "locale",
         "agent_config",
         "effective_tools",
         "messages",
