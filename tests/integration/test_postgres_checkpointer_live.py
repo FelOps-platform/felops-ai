@@ -964,11 +964,7 @@ async def test_live_end_to_end_postgres_tei_qdrant_llm_restart_durability() -> N
     qdrant_url = os.getenv("VECTOR__URL", "http://localhost:6333").strip()
     qdrant_url = qdrant_url or "http://localhost:6333"
     provider_name = os.getenv("LLM__PROVIDER", "groq").strip() or "groq"
-    model = (
-        os.getenv("FELOPS_LIVE_LLM_MODEL")
-        or os.getenv("LLM__MODEL")
-        or "openai/gpt-oss-20b"
-    ).strip() or "openai/gpt-oss-20b"
+    model = os.getenv("LLM__MODEL", "openai/gpt-oss-20b").strip() or "openai/gpt-oss-20b"
 
     collection = f"felops_live_pg_e2e_{uuid.uuid4().hex[:12]}"
     settings = Settings(

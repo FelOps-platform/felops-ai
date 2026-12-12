@@ -322,7 +322,7 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
             assert {chunk.chunk_id for chunk in direct_chunks} <= ingested_ids[locale]
 
         provider_name = os.getenv("LLM__PROVIDER", "groq").strip() or "groq"
-        model = os.getenv("FELOPS_LIVE_LLM_MODEL", "openai/gpt-oss-20b").strip()
+        model = os.getenv("LLM__MODEL", "openai/gpt-oss-20b").strip()
         model = model or "openai/gpt-oss-20b"
         llm = _ObservedLLM(
             LiteLLMProvider(
