@@ -1,7 +1,7 @@
 # Implementation plan: Pre-P3 hardening and SDD sync
 
-- **Status:** In Progress
-- **Created:** 2026-12-12 · **Task:** P0–P2 review follow-up (pre-P3) · **Issue:** None; PR pending
+- **Status:** Done
+- **Created:** 2026-12-12 · **Task:** P0–P2 review follow-up (pre-P3) · **Issue:** None · **PR:** [#161](https://github.com/FelOps-platform/felops-ai/pull/161)
 
 ## 1. Goal & key decisions
 
@@ -38,23 +38,23 @@ Land one focused hardening PR before P3, modeled on PR #129: fix the P0–P2 rou
 
 ### Fixed in this PR
 
-Statuses track the hardening workstream; this record ships with the PR, so the PR number is filled in when it opens.
+Statuses track the hardening workstream delivered in PR [#161](https://github.com/FelOps-platform/felops-ai/pull/161).
 
 | ID | Finding | Status |
 | --- | --- | --- |
-| H1 | Arabic/English substring router false positives | Done (pending PR) |
-| H2 | `SubmitMessageCommand.locale` dropped before `AgentState` | Done (pending PR) |
-| M1 | Catalog tests read the developer `.env` | Done (pending PR) |
-| M2 | Duplicate succeeded tool call surfaces as `tool_denied` | Done (pending PR) |
-| M3 | `tool.*` absent from `execution_trace` (documented; canonical `/trace` is 4.4) | Done (pending PR) |
-| M4 | `effective_tools` populated when `tools_wired=False` | Done (pending PR) |
-| M5 | `router.md` / `responder.md` inactive (documented until 4.7/4.1) | Done (pending PR) |
-| M6 | `TextChunk.heading` missing from payload and citations | Done (pending PR) |
-| L1 | Dead `_resolve_connector` helper | Done (pending PR) |
-| L2 | `JobStatus.DONE` set before `message.final` is published | Done (pending PR) |
-| L4 | Qdrant payload indexes skipped on pre-existing collections | Done (pending PR) |
-| L5 | TEI accepts non-finite embedding components | Done (pending PR) |
-| L6 | Low-confidence fallback omits `handoff.requested` | Done (pending PR) |
+| H1 | Arabic/English substring router false positives | Done (#161) |
+| H2 | `SubmitMessageCommand.locale` dropped before `AgentState` | Done (#161) |
+| M1 | Catalog tests read the developer `.env` | Done (#161) |
+| M2 | Duplicate succeeded tool call surfaces as `tool_denied` | Done (#161) |
+| M3 | `tool.*` absent from `execution_trace` (documented; canonical `/trace` is 4.4) | Done (#161) |
+| M4 | `effective_tools` populated when `tools_wired=False` | Done (#161) |
+| M5 | `router.md` / `responder.md` inactive (documented until 4.7/4.1) | Done (#161) |
+| M6 | `TextChunk.heading` missing from payload and citations | Done (#161) |
+| L1 | Dead `_resolve_connector` helper | Done (#161) |
+| L2 | `JobStatus.DONE` set before `message.final` is published | Done (#161) |
+| L4 | Qdrant payload indexes skipped on pre-existing collections | Done (#161) |
+| L5 | TEI accepts non-finite embedding components | Done (#161) |
+| L6 | Low-confidence fallback omits `handoff.requested` | Done (#161) |
 
 L3 is deferred to task 3.11 rather than delivered here.
 
