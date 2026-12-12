@@ -311,6 +311,14 @@ def test_handoff_requested_emitted_for_low_confidence() -> None:
     _assert_handoff_event(result, reason=HandoffReason.LOW_CONFIDENCE)
 
 
+def test_low_confidence_fallback_emits_handoff_requested_without_existing_handoff() -> None:
+    node = make_responder_node(llm_configured=True)
+    result = node(_state(messages=[HumanMessage(content="Unanswerable question?")]))
+    _assert_contract(result)
+    _assert_handoff_event(result, reason=HandoffReason.LOW_CONFIDENCE)
+    assert result["handoff"] == HandoffReason.LOW_CONFIDENCE
+
+
 def test_handoff_requested_emitted_for_tool_failed() -> None:
     node = make_responder_node(llm_configured=True)
     result = node(_state(handoff=HandoffReason.TOOL_FAILED))

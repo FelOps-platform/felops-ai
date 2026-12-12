@@ -9,8 +9,8 @@ guardrails, handoff state, route fallbacks, and the reasoner's grounded draft.
 
 Event emission (§7.2):
   - ``handoff.requested`` with ``{reason}`` is emitted **before** ``message.final``
-    whenever ``state.handoff`` is set.  Guardrails-blocked and task-fallback
-    branches carry no ``handoff`` in state and therefore do not emit this event.
+    whenever a handoff reason is set. Guardrails-blocked and task-fallback
+    branches carry no handoff reason and therefore do not emit this event.
   - ``message.final`` with ``{message_id, text, citations}`` is always emitted.
 
 Import rule: only ``felops.domain`` and ``felops.ports`` (plus ``langchain_core``,
@@ -253,17 +253,31 @@ def make_responder_node(
         state and therefore emit only ``message.final``.
         """
         text, citations = _select_reply(state, llm_configured=llm_configured)
+        low_confidence_fallback = (
+            state.handoff is None
+            and llm_configured
+            and not (isinstance(state.draft_answer, str) and state.draft_answer.strip())
+            and text
+            == _localized(
+                "low_confidence",
+                is_arabic=_is_arabic_conversation(state),
+            )
+        )
+        handoff = (
+            state.handoff
+            or (HandoffReason.LOW_CONFIDENCE if low_confidence_fallback else None)
+        )
         message_id = str(uuid.uuid4())
         reply = AIMessage(content=text, id=message_id)
 
         trace_events: list[TraceEvent] = []
 
         # §7.2: emit handoff.requested before message.final on any human handoff.
-        if state.handoff is not None:
+        if handoff is not None:
             trace_events.append(
                 TraceEvent(
                     event_type=EventType.HANDOFF_REQUESTED.value,
-                    data={"reason": state.handoff.value},
+                    data={"reason": handoff.value},
                 )
             )
 
@@ -281,6 +295,7 @@ def make_responder_node(
         return {
             "messages": [reply],
             "execution_trace": trace_events,
+            "handoff": handoff,
         }
 
     return responder_node
