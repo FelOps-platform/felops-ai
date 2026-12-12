@@ -220,6 +220,7 @@ class QdrantVectorStore:
         self._distance = config.distance
         self._lock = asyncio.Lock()
         self._exists: bool | None = None
+        self._indexes_ensured = False
 
     async def __aenter__(self) -> QdrantVectorStore:
         return self
@@ -322,27 +323,29 @@ class QdrantVectorStore:
         return self._exists
 
     async def _ensure_collection(self, dim: int) -> None:
-        if self._exists:
+        # Payload indexes are tracked separately from collection existence:
+        # a collection created by another process still needs its indexes
+        # ensured once in this process.  Creation is idempotent in Qdrant.
+        if self._exists and self._indexes_ensured:
             return
         async with self._lock:
-            if self._exists:
+            if self._exists and self._indexes_ensured:
                 return
-            exists = await _remote_call(
-                self._client.collection_exists(self.collection_name)
-            )
-            if not exists:
-                await _remote_call(self._client.create_collection(
-                        collection_name=self.collection_name,
-                        vectors_config=models.VectorParams(
-                            size=dim,
-                            distance=self._distance,
-                        ),
-                    ))
-            # Create the indexes on every fresh process, not only when this
-            # process created the collection.  Qdrant ignores an index that
-            # already exists, so this is idempotent.
+            if not self._exists:
+                exists = await _remote_call(
+                    self._client.collection_exists(self.collection_name)
+                )
+                if not exists:
+                    await _remote_call(self._client.create_collection(
+                            collection_name=self.collection_name,
+                            vectors_config=models.VectorParams(
+                                size=dim,
+                                distance=self._distance,
+                            ),
+                        ))
+                self._exists = True
             await self._create_namespace_indexes()
-            self._exists = True
+            self._indexes_ensured = True
 
     async def _create_namespace_indexes(self) -> None:
         for field in _NAMESPACE_FIELDS:

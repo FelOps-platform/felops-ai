@@ -12,6 +12,7 @@ in P5 via Qdrant (task 5.1).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -54,7 +55,10 @@ def _require_positive(name: str, value: int | float) -> None:
 def _parse_float_component(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise EmbeddingError("TEI returned a non-numeric vector component")
-    return float(value)
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise EmbeddingError("TEI returned a non-finite vector component")
+    return parsed
 
 
 def _parse_vector_row(row: Any, expected_dim: int) -> Vector:

@@ -17,6 +17,7 @@ from felops.domain.ingestion import (
     IngestionSource,
     IngestionStatus,
     SourceType,
+    TextChunk,
 )
 from felops.domain.retrieval_types import Filter, VectorItem
 from felops.domain.workspace import NameSpace
@@ -61,6 +62,33 @@ def _supports_source_type(fetcher: object) -> bool:
 def _normalize_and_hash(text: str, *, max_chars: int) -> tuple[str, str]:
     normalized = normalize_and_validate_text(text, max_chars=max_chars)
     return normalized, compute_content_hash(normalized)
+
+
+def _chunk_payload(
+    chunk: TextChunk,
+    *,
+    source: IngestionSource,
+    content_hash: str,
+    model_id: str,
+) -> dict[str, object]:
+    """Build the Qdrant payload for one chunk, including a heading when set."""
+    payload: dict[str, object] = {
+        "text": chunk.text,
+        "source_id": source.source_id,
+        "agent_id": source.agent_id,
+        "workspace_id": source.workspace_id,
+        "source_type": source.type.value,
+        "source_name": source.name,
+        "chunk_index": chunk.chunk_index,
+        "total_chunks": chunk.total_chunks,
+        "char_start": chunk.char_start,
+        "char_end": chunk.char_end,
+        "content_hash": content_hash,
+        "model_id": model_id,
+    }
+    if chunk.heading is not None and chunk.heading.strip():
+        payload["heading"] = chunk.heading
+    return payload
 
 
 class IngestionPipeline:
@@ -306,20 +334,12 @@ class IngestionPipeline:
                 VectorItem(
                     id=chunk.id,
                     vector=vector,
-                    payload={
-                        "text": chunk.text,
-                        "source_id": source.source_id,
-                        "agent_id": source.agent_id,
-                        "workspace_id": source.workspace_id,
-                        "source_type": source.type.value,
-                        "source_name": source.name,
-                        "chunk_index": chunk.chunk_index,
-                        "total_chunks": chunk.total_chunks,
-                        "char_start": chunk.char_start,
-                        "char_end": chunk.char_end,
-                        "content_hash": document.content_hash,
-                        "model_id": self.embedding_model.model_id,
-                    },
+                    payload=_chunk_payload(
+                        chunk,
+                        source=source,
+                        content_hash=document.content_hash,
+                        model_id=self.embedding_model.model_id,
+                    ),
                 )
                 for chunk, vector in zip(chunks, vectors, strict=True)
             ]
