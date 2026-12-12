@@ -275,6 +275,10 @@ class TestTermBoundaryCollisions:
             ("I want to talk to a human", "handoff"),
             ("أريد التحدث مع موظف", "handoff"),
             ("connect me to an agent", "handoff"),
+            ("Can I talk to a human?", "handoff"),
+            ("أبغى أكلم موظف", "handoff"),
+            ("غيّر عنواني من فضلك", "task"),
+            ("هل غير متاح الدفع عند الاستلام؟", "question"),
         ],
         ids=[
             "human-policy-question",
@@ -293,6 +297,10 @@ class TestTermBoundaryCollisions:
             "human-request-en",
             "human-request-ar",
             "connect-agent-en",
+            "talk-to-human-question-form",
+            "human-request-ar-dialect",
+            "change-address-ar-imperative",
+            "ghayr-mutah-question",
         ],
     )
     def test_boundary_collisions_and_explicit_intents(self, text, expected):
