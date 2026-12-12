@@ -57,7 +57,7 @@ felops-ai/
 │   │   ├── 2.8-web-url-parser/     # brief.md, plan.md (Web URL parser #157)
 │   │   ├── 2.9-retrieval-eval-seed/  # brief.md, plan.md (bilingual retrieval eval seed & live BGE-M3 baseline #31)
 │   │   ├── 2.10-catalog-sync/      # brief.md, plan.md (catalog sync: PUT /catalog + startup pull)
-│   │   └── pre-p3-hardening/       # plan.md (H1/H2, M1–M6, L1–L6 fixes; deferred items)
+│   │   └── pre-p3-hardening/       # plan.md (H1/H2, M1–M6, L1–L2, L4–L6 fixes; deferred items)
 │   ├── project-context.md          # verified technical state on dev
 │   └── tree.txt                    # repository structure map (this file)
 │
