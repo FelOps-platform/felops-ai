@@ -98,28 +98,28 @@ flowchart TD
 
 ## 4. Delivery roadmap
 
-### Slice 1 — SDD docs, ADR-0008, dependency lock & import-linter contracts (`gamalosama1/3.1-task`)
+### Slice 1 — SDD docs, ADR-0008, dependency lock & import-linter contracts (`gamal/feature/3.1-postgres-checkpointer`)
 
 - [x] **Done** · **Depends on:** None · **Satisfies:** `AC-8 (import-linter contracts)`
 - **Scope:** Author Task `3.1` `brief.md`, `plan.md`, and `ADR-0008` (including M8 catalog deferral and PR `#135` alignment note); update `docs/adr/README.md`; pin `langgraph-checkpoint-postgres==3.3.0`, `psycopg[binary]==3.3.10`, and `psycopg-pool==3.3.4` in `pyproject.toml`; add Postgres forbidden-module rules to `import-linter`; lock/sync `uv.lock`; inspect installed `AsyncPostgresSaver` signatures from `.venv`.
 - **Areas:** `docs/work/3.1-postgres-checkpointer/`, `docs/adr/ADR-0008-shared-postgres-pool-migrations-and-checkpointer.md`, `docs/adr/README.md`, `pyproject.toml`, `uv.lock`.
 - **Verification:** `uv lock`, `uv sync --frozen --extra dev`, `uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live" -q`, `bash bin/check-agent-workflow.sh`.
 
-### Slice 2 — Database settings, shared Postgres pool & migration runner (`gamalosama1/3.1-task`)
+### Slice 2 — Database settings, shared Postgres pool & migration runner (`gamal/feature/3.1-postgres-checkpointer`)
 
 - [x] **Done** · **Depends on:** Slice 1 · **Satisfies:** `AC-1 (pool lifecycle)`, `AC-2`, `AC-7 (settings validation)`, `AC-8`
 - **Scope:** Add `DatabaseSettings` (`url` with `DATABASE__URL` > `DATABASE_URL` precedence, `checkpointer_backend`, pool bounds, URL validation, `redact_dsn`) in `app/settings.py` and `config/default.yaml` / `.env.example`; implement `PostgresPool` (`open=False`, `autocommit=True`, `prepare_threshold=0`, `row_factory=dict_row`, redacted `repr()`) and `adapters/postgres/migrations.py` (`felops_schema_migrations`, advisory lock, SHA-256 `MigrationChecksumError`, per-file transaction + rollback); add `python -m felops.app.migrate` entrypoint.
 - **Areas:** `src/felops/app/settings.py`, `src/felops/app/migrate.py`, `src/felops/adapters/postgres/`, `config/default.yaml`, `.env.example`, unit and Postgres integration tests.
 - **Verification:** Unit tests for DSN precedence, invalid URL/pool bounds, and secret redaction; Postgres tests proving idempotent migrations, advisory lock serialization, `MigrationChecksumError` on modified SQL, and atomic rollback on faulty SQL; `uv run ruff check .`, `uv run lint-imports`.
 
-### Slice 3 — Postgres checkpointer, container wiring & lifespan teardown (`gamalosama1/3.1-task`)
+### Slice 3 — Postgres checkpointer, container wiring & lifespan teardown (`gamal/feature/3.1-postgres-checkpointer`)
 
 - [x] **Done** · **Depends on:** Slice 2 · **Satisfies:** `AC-1`, `AC-3`, `AC-7 (backend selector)`, `AC-8`
 - **Scope:** Build `AsyncPostgresSaver` factory (`JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)`) in `adapters/postgres/checkpointer.py`; wire backend selection (`auto` | `postgres` | `memory`), upfront validation, lazy pool open, startup migrations/`setup()`, and LIFO `AsyncExitStack` teardown (`postgres.close` pushed first so `message_service.shutdown()` completes before pool close) in `app/container.py` and `api/main.py`.
 - **Areas:** `src/felops/adapters/postgres/`, `src/felops/app/container.py`, `src/felops/api/main.py`, `tests/unit/api/test_container.py` and checkpointer/lifespan tests.
 - **Verification:** Tests proving `auto`/`postgres`/`memory` backend selection, fail-fast on missing/placeholder `postgres` URL without opening sockets, LIFO shutdown ordering (pool stays open until `message_service.shutdown()` finishes), and `AsyncPostgresSaver.setup()` idempotency; `uv run ruff check .`, `uv run lint-imports`.
 
-### Slice 4 — End-to-end Postgres restart, isolation & pause/resume tests + living docs (`gamalosama1/3.1-task`)
+### Slice 4 — End-to-end Postgres restart, isolation & pause/resume tests + living docs (`gamal/feature/3.1-postgres-checkpointer`)
 
 - [x] **Done** · **Depends on:** Slice 3 · **Satisfies:** `AC-3`, `AC-4`, `AC-5`, `AC-6`
 - **Scope:** Verify full `AgentState` round-trip under `LANGGRAPH_STRICT_MSGPACK=true`, multi-turn restart durability across full pool/graph teardown and recreation (`agent_config` preserved on Turn 2 when omitted and replaced when updated), cross-workspace isolation on identical `conversation_id`, and `interrupt()` / `Command(resume=...)` pause/resume durability across restart against real `postgres:16`; update `docs/project-context.md`, `docs/tree.txt`, and `docs/work/3.1-postgres-checkpointer/` status to `Done`.
@@ -140,11 +140,11 @@ flowchart TD
 
 ## 6. Session notes
 
-- **2026-12-12 (Slice 4 verification on `gamalosama1/3.1-task`):**
+- **2026-12-12 (Slice 4 verification on `gamal/feature/3.1-postgres-checkpointer`):**
   - `uv run python -m felops.app.migrate` passed twice against live `postgres:16` (`applied=[1]` on first run, `applied=[]` idempotent on second run, `checkpointer_ready=True`).
   - `uv run pytest tests/integration/test_postgres_checkpointer_live.py -v` passed **6/6** live tests against real `postgres:16`, TEI (`BAAI/bge-m3`), Qdrant, and live LLM (`AC-1`–`AC-6`, including strict msgpack `AgentState` round-trip, cross-restart durability & `agent_config` V1/V2 semantics, workspace isolation, `interrupt()`/`Command(resume=...)` across restart, and full Container restart E2E). Note: top-level `StrEnum` channel `handoff` is inlined by `AsyncPostgresSaver` as JSONB string and rehydrated to `HandoffReason` by `AgentState.model_validate`.
   - Unreachable-Postgres skip check (`DATABASE__URL` on closed port, no `LLM__API_KEY`) skipped **6/6** live Postgres tests cleanly; `env -u LLM__API_KEY -u DATABASE_URL -u DATABASE__URL uv run pytest -q` passed **2183 passed, 51 skipped**; `uv run pytest -m "not live" -q` passed **2178 passed, 34 skipped, 22 deselected**.
   - `uv run ruff check .`, `uv run lint-imports` (`6 kept, 0 broken`), `docker compose -f docker/docker-compose.yml --env-file /dev/null config --quiet`, and `bash bin/check-agent-workflow.sh` all passed. Top-level brief/plan status remains `In Progress` pending Docker API restart verification and final review.
-- **2026-12-13 (Deep-review fixes `H1`–`H5`, `M1`–`M4`, `L1`–`L3`, `L6`–`L7` on `gamalosama1/3.1-task`):**
+- **2026-12-13 (Deep-review fixes `H1`–`H5`, `M1`–`M4`, `L1`–`L3`, `L6`–`L7` on `gamal/feature/3.1-postgres-checkpointer`):**
   - Fixed per-source `DATABASE__URL > DATABASE_URL` precedence via `_DatabaseUrlPrioritySource` and overrode both `DATABASE_URL` and `DATABASE__URL` on Compose `api` (`H1`); guarded `PostgresPool.open()`/`close()` with `asyncio.Lock` and `BaseException` cleanup and moved `pool.open()` inside `try/finally` in `migrate.py` (`H2`, `M2`); preserved DSN `options=` in `_build_pool_options` and added `SET LOCAL statement_timeout = 0` inside each migration transaction (`H3`); added `autocommit` validation, leak-proof `conn.close()` on advisory unlock error/cancellation, and `MigrationError` context wrapping `psycopg.Error` (`H4`, `M4`); skipped `PostgresPool` construction when `checkpointer_backend="memory"` and `postgres is None` (`H5`); added `sslpassword=` redaction (`M1`); deferred Postgres imports in `app/container.py` and `api/deps.py` (`TYPE_CHECKING`) with the 7th `import-linter` contract `API does not import Postgres vendors` (`M3`); hardened `test_postgres_checkpointer_live.py` with cached fast TCP skip probe, lazy `.env` loading, prompt-level `agent_config` assertions, and dead helper cleanup (`L1`, `L2`, `L6`, `L7`); synced `ADR-0008`, `brief.md`, `plan.md`, `project-context.md`, and `tree.txt` (`L3`).
   - Verified: `uv run ruff check .`, `uv run lint-imports` (`7 kept, 0 broken`), `docker compose -f docker/docker-compose.yml --env-file /dev/null config --quiet`, `bash bin/check-agent-workflow.sh`; fast unreachable-Postgres skip (`6 skipped in 0.99s`); `uv run pytest -m "not live" -q` (`2190 passed, 34 skipped, 22 deselected`); `env -u LLM__API_KEY -u DATABASE_URL -u DATABASE__URL uv run pytest -q` (`2195 passed, 51 skipped`); `uv run python -m felops.app.migrate` (`applied=[], checkpointer_ready=True`); and `uv run pytest tests/integration/test_postgres_checkpointer_live.py -v` (`6 passed in 11.93s`).
