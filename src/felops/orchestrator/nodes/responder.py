@@ -19,6 +19,7 @@ Import rule: only ``felops.domain`` and ``felops.ports`` (plus ``langchain_core`
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from collections.abc import Callable
@@ -114,6 +115,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "I'm not authorized to perform that action for this agent.",
         "ar": "لست مخولًا بتنفيذ هذا الإجراء لهذا المساعد.",
     },
+    "duplicate_tool_result": {
+        "en": "Here is the result from the completed tool call: ",
+        "ar": "إليك نتيجة الإجراء المكتمل: ",
+    },
     "tool_invalid_args": {
         "en": (
             "I couldn't run that action because some required details were missing "
@@ -158,6 +163,17 @@ def _tool_succeeded(state: AgentState) -> bool:
     return any((call.outcome or {}).get("status") == "succeeded" for call in state.turn_tool_calls)
 
 
+def _duplicate_tool_result(state: AgentState) -> str:
+    results: list[str] = []
+    for call in state.turn_tool_calls:
+        outcome = call.outcome or {}
+        if outcome.get("status") != "succeeded":
+            continue
+        data = json.dumps(outcome.get("data"), ensure_ascii=False, sort_keys=True, default=str)
+        results.append(f"{call.tool_id}: {data[:8000]}")
+    return "\n".join(results)
+
+
 def _localized(key: str, *, is_arabic: bool) -> str:
     lang = "ar" if is_arabic else "en"
     return _MESSAGES[key][lang]
@@ -194,6 +210,11 @@ def _select_reply(
         if decision.decision is PolicyDecision.REQUIRE_APPROVAL:
             return _localized("approval_required", is_arabic=is_arabic), []
         if decision.decision is PolicyDecision.DENY:
+            if decision.reason == "duplicate_tool_call":
+                result = _duplicate_tool_result(state)
+                if result:
+                    return _localized("duplicate_tool_result", is_arabic=is_arabic) + result, []
+                return _localized("low_confidence", is_arabic=is_arabic), []
             key = "tool_invalid_args" if decision.reason == "invalid_arguments" else "tool_denied"
             return _localized(key, is_arabic=is_arabic), []
 

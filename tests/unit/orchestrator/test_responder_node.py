@@ -506,3 +506,33 @@ def test_graph_v2_policy_outcomes_and_tool_draft_en_and_ar() -> None:
         )
     )
     assert "approval" in switched_en.lower()
+
+
+def test_duplicate_tool_call_reply_uses_the_prior_successful_result() -> None:
+    node = make_responder_node(llm_configured=True)
+    prior = ToolCall(
+        call_id="call-1",
+        tool_id="lookup_order",
+        arguments={"order_number": "#1042"},
+        params_hash="sha256:prior",
+        idem_key="idem-prior",
+        outcome={
+            "status": "succeeded",
+            "data": {"status": "shipped", "tracking_number": "TRK8812"},
+        },
+    )
+    text, _ = _assert_contract(
+        node(
+            _state(
+                route="task",
+                policy_decision=Decision(
+                    decision=PolicyDecision.DENY,
+                    reason="duplicate_tool_call",
+                ),
+                turn_tool_calls=[prior],
+            )
+        )
+    )
+    assert "authorized" not in text.lower()
+    assert "shipped" in text
+    assert "TRK8812" in text
