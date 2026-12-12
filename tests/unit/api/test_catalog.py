@@ -44,6 +44,16 @@ def _valid_agent_config(tools: list[dict[str, Any]] | None = None) -> dict[str, 
     }
 
 
+@pytest.fixture(autouse=True)
+def _isolate_developer_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep Settings() from loading a developer's root .env during the lifespan.
+
+    ``monkeypatch.delenv`` alone is not hermetic because pydantic-settings also
+    reads ``.env`` from the working directory (M1).
+    """
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", "test-backend-token")
