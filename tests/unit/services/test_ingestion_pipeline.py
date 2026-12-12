@@ -14,6 +14,7 @@ from felops.domain.ingestion import (
     PageRoute,
     ParsedDocument,
     SourceType,
+    TextChunk,
 )
 from felops.domain.retrieval_types import Vector
 from felops.ports.embedding import EmbeddingError
@@ -46,6 +47,57 @@ async def test_text_happy_path(text):
     assert result.status is IngestionStatus.READY
     assert result.chunks >= 1 and result.content_hash
     assert store.upsert_calls == 1
+
+
+async def test_chunk_heading_is_written_to_payload():
+    class HeadingChunker:
+        def chunk(self, text, *, source, content_hash):
+            return [
+                TextChunk(
+                    id=f"{source.source_id}:0",
+                    text=text,
+                    chunk_index=0,
+                    total_chunks=1,
+                    char_start=0,
+                    char_end=len(text),
+                    heading="Delivery Rates",
+                )
+            ]
+
+    store = FakeVectorStore()
+    result = await IngestionPipeline(
+        FakeEmbeddingModel(), store, chunker=HeadingChunker()
+    ).ingest(source(ref="hello world"))
+
+    assert result.status is IngestionStatus.READY
+    item = next(iter(store._data[("w", "a", "s")].values()))
+    assert item.payload["heading"] == "Delivery Rates"
+
+
+@pytest.mark.parametrize("heading", [None, "", "   "])
+async def test_absent_chunk_heading_omits_payload_key(heading):
+    class HeadingChunker:
+        def chunk(self, text, *, source, content_hash):
+            return [
+                TextChunk(
+                    id=f"{source.source_id}:0",
+                    text=text,
+                    chunk_index=0,
+                    total_chunks=1,
+                    char_start=0,
+                    char_end=len(text),
+                    heading=heading,
+                )
+            ]
+
+    store = FakeVectorStore()
+    result = await IngestionPipeline(
+        FakeEmbeddingModel(), store, chunker=HeadingChunker()
+    ).ingest(source(ref="hello world"))
+
+    assert result.status is IngestionStatus.READY
+    item = next(iter(store._data[("w", "a", "s")].values()))
+    assert "heading" not in item.payload
 
 
 async def test_txt_happy_path_with_fetcher():
