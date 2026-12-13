@@ -1336,3 +1336,37 @@ async def test_real_graph_interrupt_inside_message_service_sets_waiting_approval
                 agent_config=cfg,
             )
         )
+
+
+@pytest.mark.asyncio
+async def test_interrupt_followed_by_cancellation_preserves_waiting_approval() -> None:
+    from langgraph.types import Interrupt
+
+    interrupt_yielded = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def _interrupt_then_wait(*_args, **_kwargs):
+        interrupt = Interrupt(value={"approval_id": "apr_cancel_race"}, id="int-race")
+        yield ("updates", {"__interrupt__": (interrupt,)})
+        interrupt_yielded.set()
+        await gate.wait()
+
+    graph = _make_graph(_interrupt_then_wait)
+    service = MessageService(graph)
+    job = await _submit(
+        service, graph, conversation_id="conv-cancel-race", idempotency_key="idem-cancel-race"
+    )
+    await asyncio.wait_for(interrupt_yielded.wait(), timeout=2.0)
+
+    # Immediately upon observing __interrupt__, status and approval_id must be set
+    # even before astream returns, and shutdown cancellation must not clobber them.
+    assert job.status is JobStatus.WAITING_APPROVAL
+    assert job.approval_id == "apr_cancel_race"
+
+    await service.shutdown()
+
+    assert job.status is JobStatus.WAITING_APPROVAL
+    assert job.approval_id == "apr_cancel_race"
+    assert job.error is None
+    assert job.finished_at is None
+    assert service._active_jobs[("ws-1", "conv-cancel-race")] is job

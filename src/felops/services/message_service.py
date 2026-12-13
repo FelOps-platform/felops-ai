@@ -279,9 +279,11 @@ class MessageService:
     ) -> None:
         """Background task that runs the LangGraph graph for one job.
 
+        On approval interrupt, sets ``WAITING_APPROVAL`` immediately and returns
+        without calling ``_finish`` so the conversation slot stays locked until
+        Task 3.4 ``resume_job()`` resumes or expires the run.
+
         Future extension points:
-          - Task 3.4: when the run pauses for approval, set WAITING_APPROVAL and
-            return WITHOUT calling _finish (the slot must stay occupied).
           - Task 3.10: call webhook sender for job.completed here.
         """
         job.status = JobStatus.RUNNING
@@ -304,6 +306,10 @@ class MessageService:
                 if mode == "updates":
                     if isinstance(payload, dict) and payload.get("__interrupt__"):
                         paused_interrupts = payload["__interrupt__"]
+                        job.status = JobStatus.WAITING_APPROVAL
+                        approval_id = _extract_interrupt_approval_id(paused_interrupts)
+                        if approval_id is not None:
+                            job.approval_id = approval_id
                     final_published = (
                         self._emit_node_updates(
                             job,
@@ -345,7 +351,8 @@ class MessageService:
                         )
                         streamed = True
         except asyncio.CancelledError:
-            self._finish(job, JobStatus.FAILED, ERROR_CANCELLED)
+            if not paused_interrupts:
+                self._finish(job, JobStatus.FAILED, ERROR_CANCELLED)
             raise
         except Exception as exc:
             logger.exception(
@@ -372,9 +379,11 @@ class MessageService:
                 if approval_id is not None:
                     job.approval_id = approval_id
                 logger.info(
-                    "Job %s paused waiting for approval %s.",
+                    "Job %s paused waiting for approval %s (workspace=%s, conversation=%s).",
                     job.job_id,
                     job.approval_id,
+                    job.workspace_id,
+                    job.conversation_id,
                 )
                 return
             if job.status is JobStatus.RUNNING:

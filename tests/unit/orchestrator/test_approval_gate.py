@@ -17,7 +17,15 @@ from langgraph.types import Command
 
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.domain._freeze import FrozenDict, FrozenList
-from felops.domain.agent import AgentConfig, AgentInstructions, AgentToolConfig, HandoffReason
+from felops.domain.agent import (
+    AgentConfig,
+    AgentInstructions,
+    AgentToolConfig,
+    HandoffReason,
+    StrictAgentConfig,
+    StrictAgentInstructions,
+    StrictAgentToolConfig,
+)
 from felops.domain.events import EventType
 from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.state import (
@@ -290,6 +298,11 @@ def test_make_approval_request_node_rejects_invalid_ttl(bad_ttl: Any) -> None:
         ),
         ({}, "deprecated_send_invoice", "out_of_effective_set"),
         (
+            {"agent_config": _agent_config(("lookup_order", False))},
+            "default",
+            "out_of_effective_set",
+        ),
+        (
             {
                 "selected_tool_call": ToolCall(
                     call_id="c1",
@@ -388,7 +401,7 @@ def test_approval_gate_fails_closed_without_calling_interrupt_on_missing_or_mism
         expires_at=_BASE_TIME + timedelta(hours=1),
     )
 
-    cases = [
+    missing_approval_cases = [
         {"active_approval_id": None, "pending_approvals": [matching_approval]},
         {"active_approval_id": "apr_other", "pending_approvals": [matching_approval]},
         {
@@ -397,27 +410,38 @@ def test_approval_gate_fails_closed_without_calling_interrupt_on_missing_or_mism
                 matching_approval.model_copy(update={"status": ApprovalStatus.APPROVED})
             ],
         },
-        {
-            "active_approval_id": "apr_1",
-            "pending_approvals": [matching_approval],
-            "selected_tool_call": None,
-        },
-        {
-            "active_approval_id": "apr_1",
-            "pending_approvals": [matching_approval],
-            "selected_tool_call": _selected_call(call_id="call_different"),
-        },
-        {
-            "active_approval_id": "apr_1",
-            "pending_approvals": [matching_approval],
-            "selected_tool_call": _selected_call(
-                tool_id="lookup_order", arguments={"order_number": "#1042"}
-            ),
-        },
+    ]
+    mismatched_call_cases = [
+        (
+            {
+                "active_approval_id": "apr_1",
+                "pending_approvals": [matching_approval],
+                "selected_tool_call": None,
+            },
+            "approval_missing",
+        ),
+        (
+            {
+                "active_approval_id": "apr_1",
+                "pending_approvals": [matching_approval],
+                "selected_tool_call": _selected_call(call_id="call_different"),
+            },
+            "approval_params_mismatch",
+        ),
+        (
+            {
+                "active_approval_id": "apr_1",
+                "pending_approvals": [matching_approval],
+                "selected_tool_call": _selected_call(
+                    tool_id="lookup_order", arguments={"order_number": "#1042"}
+                ),
+            },
+            "approval_params_mismatch",
+        ),
     ]
 
     for node in (approval_gate, make_approval_gate_node(_registry())):
-        for overrides in cases:
+        for overrides in missing_approval_cases:
             update = node(_base_state(**overrides))
             assert update == {
                 "selected_tool_call": None,
@@ -426,6 +450,24 @@ def test_approval_gate_fails_closed_without_calling_interrupt_on_missing_or_mism
                 ),
                 "active_approval_id": None,
                 "approved_by": None,
+            }
+        for overrides, expected_reason in mismatched_call_cases:
+            update = node(_base_state(**overrides))
+            assert update["selected_tool_call"] is None
+            assert update["policy_decision"] == Decision(
+                decision=PolicyDecision.DENY, reason=expected_reason
+            )
+            assert update["active_approval_id"] is None
+            assert update["approved_by"] is None
+            assert update["pending_approvals"][0].status is ApprovalStatus.REJECTED
+            assert update["pending_approvals"][0].approver_id is None
+            assert len(update["execution_trace"]) == 1
+            resolved = update["execution_trace"][0]
+            assert resolved.event_type == EventType.APPROVAL_RESOLVED.value
+            assert resolved.data == {
+                "approval_id": "apr_1",
+                "decision": "rejected",
+                "approver_id": "unknown",
             }
     assert interrupt_calls == []
 
@@ -1023,6 +1065,13 @@ async def test_malformed_resume_payloads_fail_closed_in_en_and_ar(bad_resume: An
         assert expected in resumed["messages"][-1].content.lower()
         resolved = next(ev for ev in traces if ev.event_type == EventType.APPROVAL_RESOLVED.value)
         assert resolved.data["decision"] == "rejected"
+        has_valid_approver = (
+            isinstance(bad_resume, dict)
+            and isinstance(bad_resume.get("approver_id"), str)
+            and bool(bad_resume["approver_id"].strip())
+        )
+        if not has_valid_approver:
+            assert resolved.data["approver_id"] == "unknown"
 
 
 def test_approval_gate_none_resume_from_interrupt_fails_closed(
@@ -1168,3 +1217,354 @@ async def test_strict_msgpack_full_pause_and_resume_roundtrip(
     assert len(conn.calls) == 1
     assert resumed["pending_approvals"][0].status is ApprovalStatus.APPROVED
     assert "strict msgpack" in resumed["messages"][-1].content
+
+
+@pytest.mark.asyncio
+async def test_resume_with_strict_agent_config_allows_and_revokes() -> None:
+    def _strict_cfg(*tools: tuple[str, bool]) -> StrictAgentConfig:
+        return StrictAgentConfig(
+            name="Support",
+            instructions=StrictAgentInstructions(
+                role="Help customers.",
+                language_constraints="Reply in customer language.",
+                response_format="Short direct sentences.",
+            ),
+            tools=[StrictAgentToolConfig(tool_id=tid, requires_approval=req) for tid, req in tools],
+        )
+
+    llm_ok = ScriptedLLM(
+        [
+            tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call_strict_ok"),
+            answer_step("Invoice INV-2210 sent after StrictAgentConfig verification."),
+        ]
+    )
+    graph_ok, _, conn_ok, cap_ok = _build_approval_graph(
+        llm=llm_ok, clock=_MutableClock(_BASE_TIME)
+    )
+    cfg_ok = make_thread_config("ws-1", "conv-strict-cfg-ok")
+    await _run_graph_stream(
+        graph_ok,
+        AgentState(
+            workspace_id="ws-1",
+            agent_id="agent-1",
+            conversation_id="conv-strict-cfg-ok",
+            agent_config=_agent_config(("send_invoice", True)),
+            messages=[HumanMessage(content="Send invoice INV-2210")],
+        ),
+        cfg_ok,
+    )
+    res_ok, _ = await _run_graph_stream(
+        graph_ok,
+        Command(
+            resume={
+                "decision": "approved",
+                "approver_id": "usr_strict_cfg",
+                "agent_config": _strict_cfg(("send_invoice", True), ("lookup_order", False)),
+            }
+        ),
+        cfg_ok,
+    )
+    assert len(conn_ok.calls) == 1
+    assert cap_ok.scopes[0].initiated_by == "usr_strict_cfg"
+    assert res_ok["pending_approvals"][0].status is ApprovalStatus.APPROVED
+
+    llm_rev = ScriptedLLM(
+        [tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call_strict_rev")]
+    )
+    graph_rev, _, conn_rev, _ = _build_approval_graph(
+        llm=llm_rev, clock=_MutableClock(_BASE_TIME)
+    )
+    cfg_rev = make_thread_config("ws-1", "conv-strict-cfg-rev")
+    await _run_graph_stream(
+        graph_rev,
+        AgentState(
+            workspace_id="ws-1",
+            agent_id="agent-1",
+            conversation_id="conv-strict-cfg-rev",
+            agent_config=_agent_config(("send_invoice", True)),
+            messages=[HumanMessage(content="Send invoice INV-2210")],
+        ),
+        cfg_rev,
+    )
+    res_rev, _ = await _run_graph_stream(
+        graph_rev,
+        Command(
+            resume={
+                "decision": "approved",
+                "approver_id": "usr_strict_cfg",
+                "agent_config": _strict_cfg(("lookup_order", False)),
+            }
+        ),
+        cfg_rev,
+    )
+    assert conn_rev.calls == []
+    assert res_rev["policy_decision"].reason == "approval_tool_revoked"
+
+
+@pytest.mark.asyncio
+async def test_resume_fails_closed_when_catalog_schema_tightens_and_on_tampered_approval() -> None:
+    # 1. Catalog schema tightened between pause and resume -> validate_args fails closed.
+    reg_schema = _registry()
+    llm_schema = ScriptedLLM(
+        [tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call_schema_tighten")]
+    )
+    graph_s, _, conn_s, _ = _build_approval_graph(
+        llm=llm_schema, registry=reg_schema, clock=_MutableClock(_BASE_TIME)
+    )
+    cfg_s = make_thread_config("ws-1", "conv-schema-tighten")
+    await _run_graph_stream(
+        graph_s,
+        AgentState(
+            workspace_id="ws-1",
+            agent_id="agent-1",
+            conversation_id="conv-schema-tighten",
+            agent_config=_agent_config(("send_invoice", True)),
+            messages=[HumanMessage(content="Send invoice INV-2210")],
+        ),
+        cfg_s,
+    )
+    tightened_specs = []
+    for spec in reg_schema.catalog.tools:
+        if spec.tool_id == "send_invoice":
+            params_schema = copy.deepcopy(spec.parameters)
+            params_schema["properties"]["currency"] = {"type": "string"}
+            params_schema["required"] = [*params_schema["required"], "currency"]
+            tightened_specs.append(spec.model_copy(update={"parameters": params_schema}))
+        else:
+            tightened_specs.append(spec)
+    reg_schema.apply_catalog(CatalogSnapshot(tools=tuple(tightened_specs)))
+
+    res_s, traces_s = await _run_graph_stream(
+        graph_s,
+        Command(resume={"decision": "approved", "approver_id": "usr_mgr"}),
+        cfg_s,
+    )
+    assert conn_s.calls == []
+    assert res_s["policy_decision"] == Decision(
+        decision=PolicyDecision.DENY, reason="approval_tool_revoked"
+    )
+    resolved_s = next(ev for ev in traces_s if ev.event_type == EventType.APPROVAL_RESOLVED.value)
+    assert resolved_s.data["decision"] == "rejected"
+
+    # 2. Direct approval.params & approval.params_hash tampering on checkpointed approval.
+    llm_tamper = ScriptedLLM(
+        [tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call_tamper_apr")]
+    )
+    graph_t, _, conn_t, _ = _build_approval_graph(llm=llm_tamper, clock=_MutableClock(_BASE_TIME))
+    cfg_t = make_thread_config("ws-1", "conv-tamper-apr")
+    paused_t, _ = await _run_graph_stream(
+        graph_t,
+        AgentState(
+            workspace_id="ws-1",
+            agent_id="agent-1",
+            conversation_id="conv-tamper-apr",
+            agent_config=_agent_config(("send_invoice", True)),
+            messages=[HumanMessage(content="Send invoice INV-2210")],
+        ),
+        cfg_t,
+    )
+    tampered_args = {**_SEND_INVOICE_ARGS, "amount": 9999.0}
+    tampered_approval = paused_t["pending_approvals"][0].model_copy(
+        update={
+            "params": tampered_args,
+            "params_hash": compute_params_hash(tampered_args),
+        }
+    )
+    await graph_t.aupdate_state(cfg_t, {"pending_approvals": [tampered_approval]})
+    res_t, _ = await _run_graph_stream(
+        graph_t,
+        Command(resume={"decision": "approved", "approver_id": "usr_mgr"}),
+        cfg_t,
+    )
+    assert conn_t.calls == []
+    assert res_t["policy_decision"].reason == "approval_params_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_strict_msgpack_nested_frozen_containers_pause_and_resume_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import langgraph.checkpoint.serde._msgpack as _msgpack
+
+    monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
+    monkeypatch.setattr(_msgpack, "STRICT_MSGPACK_ENABLED", True)
+
+    nested_tool: dict[str, Any] = {
+        "tool_id": "nested_action",
+        "connector_id": "quickbooks",
+        "version": 1,
+        "deprecated": False,
+        "description": "Action with nested object and array parameters.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "meta": {"type": "object", "properties": {"source": {"type": "string"}}},
+                "items": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["meta", "items"],
+            "additionalProperties": False,
+        },
+        "result_summary": "Done",
+        "effect_summary": "Run nested action",
+    }
+    reg = _registry(extra_tools=[nested_tool], extra_customer_support_tools=["nested_action"])
+    saver = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES))
+    llm = ScriptedLLM(
+        [
+            tool_step(
+                "nested_action",
+                {"meta": {"source": "chat"}, "items": ["sku-1", "sku-2"]},
+                call_id="call_strict_nested",
+            ),
+            answer_step("Nested action finished under strict msgpack."),
+        ]
+    )
+    graph, _, conn, _ = _build_approval_graph(
+        llm=llm,
+        registry=reg,
+        checkpointer=saver,
+        clock=_MutableClock(_BASE_TIME),
+    )
+    cfg = make_thread_config("ws-1", "conv-strict-nested")
+
+    paused, _ = await _run_graph_stream(
+        graph,
+        AgentState(
+            workspace_id="ws-1",
+            agent_id="agent-1",
+            conversation_id="conv-strict-nested",
+            agent_config=_agent_config(("nested_action", True)),
+            messages=[HumanMessage(content="Run nested action")],
+        ),
+        cfg,
+    )
+    assert isinstance(paused["pending_approvals"][0].params["meta"], FrozenDict)
+    assert isinstance(paused["pending_approvals"][0].params["items"], FrozenList)
+
+    resumed, _ = await _run_graph_stream(
+        graph,
+        Command(resume={"decision": "approved", "approver_id": "usr_strict_nested"}),
+        cfg,
+    )
+    assert len(conn.calls) == 1
+    assert conn.calls[0][0].arguments == {
+        "meta": {"source": "chat"},
+        "items": ["sku-1", "sku-2"],
+    }
+    assert resumed["pending_approvals"][0].status is ApprovalStatus.APPROVED
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_channel_approved_resume_executes_cleanly() -> None:
+    llm = ScriptedLLM(
+        [
+            tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call_wa"),
+            answer_step("Invoice INV-2210 has been sent."),
+        ]
+    )
+    graph, _, conn, cap_exec = _build_approval_graph(llm=llm, clock=_MutableClock(_BASE_TIME))
+    cfg = make_thread_config("ws-1", "conv-wa-apr")
+
+    paused, _ = await _run_graph_stream(
+        graph,
+        AgentState(
+            workspace_id="ws-1",
+            agent_id="agent-1",
+            conversation_id="conv-wa-apr",
+            channel="whatsapp",
+            agent_config=_agent_config(("send_invoice", True)),
+            messages=[HumanMessage(content="Send invoice INV-2210")],
+        ),
+        cfg,
+    )
+    assert "__interrupt__" in paused
+
+    resumed, traces = await _run_graph_stream(
+        graph,
+        Command(resume={"decision": "approved", "approver_id": "usr_wa_mgr"}),
+        cfg,
+    )
+    assert len(conn.calls) == 1
+    assert cap_exec.scopes[0].initiated_by == "usr_wa_mgr"
+    assert resumed["approved_by"] is None
+    assert resumed["pending_approvals"][0].status is ApprovalStatus.APPROVED
+    assert not any(ev.event_type == EventType.MESSAGE_DELTA.value for ev in traces)
+
+
+@pytest.mark.asyncio
+async def test_multi_step_tool_chains_handle_auto_and_approval_and_reset_approved_by() -> None:
+    # 1. Auto-allowed tool followed by approval-gated tool.
+    llm_auto_first = ScriptedLLM(
+        [
+            tool_step("lookup_order", {"order_number": "#1042"}, call_id="call_auto_1"),
+            tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call_apr_2"),
+            answer_step("Order #1042 checked and invoice INV-2210 sent."),
+        ]
+    )
+    graph_af, _, conn_af, cap_af = _build_approval_graph(
+        llm=llm_auto_first,
+        clock=_MutableClock(_BASE_TIME),
+        max_tool_steps=2,
+    )
+    cfg_af = make_thread_config("ws-1", "conv-auto-then-apr")
+    paused_af, _ = await _run_graph_stream(
+        graph_af,
+        AgentState(
+            workspace_id="ws-1",
+            agent_id="agent-1",
+            conversation_id="conv-auto-then-apr",
+            agent_config=_agent_config(("lookup_order", False), ("send_invoice", True)),
+            messages=[HumanMessage(content="Check order #1042 and send invoice INV-2210")],
+        ),
+        cfg_af,
+    )
+    assert len(conn_af.calls) == 1
+    assert conn_af.calls[0][0].tool_id == "lookup_order"
+    assert "__interrupt__" in paused_af
+
+    resumed_af, _ = await _run_graph_stream(
+        graph_af,
+        Command(resume={"decision": "approved", "approver_id": "usr_chain_1"}),
+        cfg_af,
+    )
+    assert len(conn_af.calls) == 2
+    assert cap_af.scopes[0].initiated_by == "auto"
+    assert cap_af.scopes[1].initiated_by == "usr_chain_1"
+    assert resumed_af["approved_by"] is None
+
+    # 2. Approval-gated tool followed by auto-allowed tool must reset approved_by to None -> "auto".
+    llm_apr_first = ScriptedLLM(
+        [
+            tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call_apr_1"),
+            tool_step("lookup_order", {"order_number": "#1042"}, call_id="call_auto_2"),
+            answer_step("Invoice INV-2210 sent and order #1042 confirmed."),
+        ]
+    )
+    graph_pa, _, conn_pa, cap_pa = _build_approval_graph(
+        llm=llm_apr_first,
+        clock=_MutableClock(_BASE_TIME),
+        max_tool_steps=2,
+    )
+    cfg_pa = make_thread_config("ws-1", "conv-apr-then-auto")
+    await _run_graph_stream(
+        graph_pa,
+        AgentState(
+            workspace_id="ws-1",
+            agent_id="agent-1",
+            conversation_id="conv-apr-then-auto",
+            agent_config=_agent_config(("send_invoice", True), ("lookup_order", False)),
+            messages=[HumanMessage(content="Send invoice INV-2210 then check order #1042")],
+        ),
+        cfg_pa,
+    )
+    resumed_pa, _ = await _run_graph_stream(
+        graph_pa,
+        Command(resume={"decision": "approved", "approver_id": "usr_chain_2"}),
+        cfg_pa,
+    )
+    assert len(conn_pa.calls) == 2
+    assert conn_pa.calls[0][0].tool_id == "send_invoice"
+    assert conn_pa.calls[1][0].tool_id == "lookup_order"
+    assert cap_pa.scopes[0].initiated_by == "usr_chain_2"
+    assert cap_pa.scopes[1].initiated_by == "auto"
+    assert resumed_pa["approved_by"] is None

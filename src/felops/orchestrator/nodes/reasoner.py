@@ -11,13 +11,14 @@ import json
 import logging
 import math
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langgraph.config import get_stream_writer
 from pydantic import ValidationError
 
+from felops.domain._freeze import unfreeze_value
 from felops.domain.agent import AgentRef, HandoffReason
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentConfig, AgentState
@@ -144,15 +145,6 @@ _TOOL_GROUNDING_INSTRUCTION = (
 _MAX_TOOL_RESULT_CHARS = 8000
 
 
-def _unfreeze_json_value(value: Any) -> Any:
-    """Convert frozen provider containers back to plain JSON types."""
-    if isinstance(value, Mapping):
-        return {str(key): _unfreeze_json_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_unfreeze_json_value(item) for item in value]
-    return value
-
-
 def _effective_tool_specs(
     tool_registry: ToolRegistryPort | None, state: AgentState
 ) -> list[ToolSpec]:
@@ -208,7 +200,7 @@ def _proposed_tool_call_update(
     if not isinstance(tool_call.name, str) or not tool_call.name.strip():
         logger.warning("reasoner ignored tool call with blank tool name")
         return _no_answer(task_decline=False, clear_proposal=clear_proposal)
-    arguments = _unfreeze_json_value(tool_call.arguments)
+    arguments = unfreeze_value(tool_call.arguments)
     if not isinstance(arguments, dict):
         logger.warning("reasoner ignored tool call with non-object arguments")
         return _no_answer(task_decline=False, clear_proposal=clear_proposal)
