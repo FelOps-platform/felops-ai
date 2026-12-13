@@ -111,14 +111,25 @@ class PostgresPool:
                 except BaseException:
                     pass
                 if isinstance(exc, Exception):
+                    sqlstate = getattr(exc, "sqlstate", None)
+                    is_valid_sqlstate = (
+                        isinstance(sqlstate, str)
+                        and len(sqlstate) == 5
+                        and sqlstate.isascii()
+                        and sqlstate.isalnum()
+                    )
+                    detail = (
+                        f"{type(exc).__name__} (sqlstate={sqlstate})"
+                        if is_valid_sqlstate
+                        else type(exc).__name__
+                    )
                     logger.error(
                         "Failed to open Postgres pool for %s (%s)",
                         self.redacted_dsn,
-                        type(exc).__name__,
+                        detail,
                     )
                     raise ConnectionError(
-                        f"Failed to open Postgres pool for {self.redacted_dsn}: "
-                        f"{type(exc).__name__}"
+                        f"Failed to open Postgres pool for {self.redacted_dsn}: {detail}"
                     ) from None
                 raise
             self._is_open = True

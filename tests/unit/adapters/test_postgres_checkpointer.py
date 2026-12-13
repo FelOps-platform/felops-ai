@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
+from typing import Any
+
 import langgraph.checkpoint.serde._msgpack as _msgpack
 import pytest
 from langchain_core.messages import HumanMessage
@@ -9,12 +13,14 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
 from felops.adapters.postgres import (
+    CHECKPOINTER_SETUP_ADVISORY_LOCK_KEY,
     PostgresConfig,
     PostgresPool,
     build_postgres_checkpointer,
     make_checkpoint_serializer,
     setup_postgres_checkpointer,
 )
+from felops.adapters.postgres import checkpointer as checkpointer_module
 from felops.domain.agent import AgentConfig, AgentInstructions, AgentToolConfig, HandoffReason
 from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.retrieval_types import RetrievedChunk
@@ -134,12 +140,104 @@ async def test_build_and_setup_postgres_checkpointer_in_running_loop(
     assert isinstance(checkpointer.serde, JsonPlusSerializer)
     assert pool.is_open is False  # building checkpointer opens zero sockets
 
-    setup_called = False
+    class _FakeConn:
+        def __init__(self) -> None:
+            self.autocommit = True
+            self.closed = False
+            self.calls: list[tuple[str, Any]] = []
+            self.fail_on_reset: BaseException | None = None
+            self.fail_on_unlock: BaseException | None = None
 
-    async def _fake_setup() -> None:
-        nonlocal setup_called
-        setup_called = True
+        async def execute(self, sql: str, params: Any = None) -> None:
+            self.calls.append((sql, params))
+            if sql == "RESET statement_timeout" and self.fail_on_reset is not None:
+                raise self.fail_on_reset
+            if sql.startswith("SELECT pg_advisory_unlock(") and self.fail_on_unlock is not None:
+                raise self.fail_on_unlock
 
-    monkeypatch.setattr(checkpointer, "setup", _fake_setup)
+        async def close(self) -> None:
+            self.closed = True
+
+    fake_conn = _FakeConn()
+    setup_conns: list[Any] = []
+    setup_exc: BaseException | None = None
+
+    class _FakeSingleConnSaver:
+        def __init__(self, *, conn: Any, serde: Any) -> None:
+            assert serde is checkpointer.serde
+            self.conn = conn
+
+        async def setup(self) -> None:
+            setup_conns.append(self.conn)
+            self.conn.calls.append(("checkpointer.setup", None))
+            if setup_exc is not None:
+                raise setup_exc
+
+    @asynccontextmanager
+    async def _fake_connection():
+        yield fake_conn
+
+    monkeypatch.setattr(pool.raw_pool, "connection", _fake_connection)
+    monkeypatch.setattr(checkpointer_module, "AsyncPostgresSaver", _FakeSingleConnSaver)
+
     await setup_postgres_checkpointer(checkpointer)
-    assert setup_called is True
+    assert setup_conns == [fake_conn]
+    assert fake_conn.closed is False
+    assert fake_conn.calls == [
+        ("SELECT pg_advisory_lock(%s)", (CHECKPOINTER_SETUP_ADVISORY_LOCK_KEY,)),
+        ("SET statement_timeout = 0", None),
+        ("checkpointer.setup", None),
+        ("RESET statement_timeout", None),
+        ("SELECT pg_advisory_unlock(%s)", (CHECKPOINTER_SETUP_ADVISORY_LOCK_KEY,)),
+    ]
+
+    # Non-autocommit connection is rejected before taking the advisory lock.
+    fake_conn.calls.clear()
+    fake_conn.autocommit = False
+    with pytest.raises(RuntimeError, match="autocommit"):
+        await setup_postgres_checkpointer(checkpointer)
+    assert fake_conn.calls == []
+    fake_conn.autocommit = True
+
+    # Cleanup failure closes tainted connection without masking an active setup() error.
+    fake_conn.calls.clear()
+    fake_conn.closed = False
+    setup_exc = RuntimeError("ddl failed")
+    fake_conn.fail_on_unlock = RuntimeError("unlock failed")
+    with pytest.raises(RuntimeError, match="ddl failed"):
+        await setup_postgres_checkpointer(checkpointer)
+    assert fake_conn.closed is True
+
+    # Cancellation during cleanup closes connection and propagates CancelledError.
+    fake_conn.calls.clear()
+    fake_conn.closed = False
+    setup_exc = None
+    fake_conn.fail_on_unlock = None
+    fake_conn.fail_on_reset = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await setup_postgres_checkpointer(checkpointer)
+    assert fake_conn.closed is True
+
+    # Single-connection checkpointer runs checkpointer.setup() directly under the advisory lock.
+    direct_conn = _FakeConn()
+    direct_setup_called = False
+
+    class _DirectSaver:
+        def __init__(self) -> None:
+            self.conn = direct_conn
+            self.serde = checkpointer.serde
+
+        async def setup(self) -> None:
+            nonlocal direct_setup_called
+            direct_setup_called = True
+            direct_conn.calls.append(("direct.setup", None))
+
+    await setup_postgres_checkpointer(_DirectSaver())  # type: ignore[arg-type]
+    assert direct_setup_called is True
+    assert direct_conn.calls == [
+        ("SELECT pg_advisory_lock(%s)", (CHECKPOINTER_SETUP_ADVISORY_LOCK_KEY,)),
+        ("SET statement_timeout = 0", None),
+        ("direct.setup", None),
+        ("RESET statement_timeout", None),
+        ("SELECT pg_advisory_unlock(%s)", (CHECKPOINTER_SETUP_ADVISORY_LOCK_KEY,)),
+    ]

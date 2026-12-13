@@ -8,6 +8,7 @@ from felops.adapters.postgres.config import PostgresConfig, redact_dsn, validate
 
 if TYPE_CHECKING:
     from felops.adapters.postgres.checkpointer import (
+        CHECKPOINTER_SETUP_ADVISORY_LOCK_KEY,
         build_postgres_checkpointer,
         make_checkpoint_serializer,
         setup_postgres_checkpointer,
@@ -37,6 +38,7 @@ _MIGRATION_EXPORTS = frozenset(
 )
 _CHECKPOINTER_EXPORTS = frozenset(
     {
+        "CHECKPOINTER_SETUP_ADVISORY_LOCK_KEY",
         "build_postgres_checkpointer",
         "make_checkpoint_serializer",
         "setup_postgres_checkpointer",
@@ -44,6 +46,7 @@ _CHECKPOINTER_EXPORTS = frozenset(
 )
 
 __all__ = [
+    "CHECKPOINTER_SETUP_ADVISORY_LOCK_KEY",
     "MIGRATION_ADVISORY_LOCK_KEY",
     "Migration",
     "MigrationChecksumError",

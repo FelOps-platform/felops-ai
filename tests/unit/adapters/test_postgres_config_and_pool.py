@@ -156,6 +156,22 @@ async def test_postgres_pool_lifecycle_idempotency_and_failure_redaction(
     assert pool.is_open is False
     assert close_calls == 1
 
+    # Postgres errors with a SQLSTATE include the safe 5-char code without leaking credentials.
+    class _SqlStateError(RuntimeError):
+        sqlstate = "28P01"
+
+    async def _failing_open_sqlstate(*, wait: bool = False, timeout: float = 30.0) -> None:
+        raise _SqlStateError("password auth failed for SUPER_SECRET_PW")
+
+    monkeypatch.setattr(pool.raw_pool, "open", _failing_open_sqlstate)
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="felops.adapters.postgres.pool"):
+        with pytest.raises(ConnectionError, match=r"sqlstate=28P01") as sqlstate_err:
+            await pool.open()
+    assert "SUPER_SECRET_PW" not in str(sqlstate_err.value)
+    assert "SUPER_SECRET_PW" not in caplog.text
+    assert "sqlstate=28P01" in caplog.text
+
 
 @pytest.mark.asyncio
 async def test_postgres_pool_open_close_connection_transaction_and_health_check(
