@@ -93,6 +93,16 @@ async def _extract_interrupt_approval_id(
 
 # Interface for task 3.2: when approval_gate calls interrupt(payload),
 # payload must be a dict containing the string key "approval_id".
+# Task 3.2 must also call jobs.transition(ctx, job_id, WAITING_APPROVAL, approval_id=...)
+# BEFORE emitting approval.required (reading job_id from config["configurable"]["job_id"]);
+# the post-ainvoke transition below remains as an idempotent fallback (False is ignored).
+#
+# Hand-off notes for downstream tasks:
+# - Task 3.4 / 3.10: Design §6.5 is silent on whether the paused waiting_approval job
+#   transitions to DONE on resume; keep waiting_approval -> done|failed in ALLOWED_FROM
+#   and avoid emitting a duplicate job.completed webhook if transitioned.
+# - Task 5.8: startup recovery should handle orphaned queued jobs alongside running jobs.
+# - Task 7.10: Postgres Idempotency-Key persistence for messages is covered by jobs_idempotency_uq.
 async def run_graph_job(
     *,
     jobs: JobRepository,
@@ -107,8 +117,10 @@ async def run_graph_job(
     ``graph_input`` is the initial state for interactive jobs and a
     ``Command(resume=...)`` for resume jobs (task 3.4 reuses this function).
     """
-    await jobs.transition(ctx, job.job_id, JobStatus.RUNNING)
     try:
+        if not await jobs.transition(ctx, job.job_id, JobStatus.RUNNING):
+            logger.warning("job %s could not transition to running; skipping", job.job_id)
+            return
         await graph.ainvoke(graph_input, config)
         interrupted, approval_id = await _extract_interrupt_approval_id(graph, config)
         if interrupted:
@@ -268,23 +280,31 @@ class MessageService:
         if not created:
             raise DuplicateIdempotencyKey(job)
 
-        # Mirror metadata used by in-process SSE event publishing and tests.
-        job.locale = command.locale
-        job.sender = command.sender
-        job.agent_config = run_config
+        try:
+            # Mirror metadata used by in-process SSE event publishing and tests.
+            job.locale = command.locale
+            job.sender = command.sender
+            job.agent_config = run_config
+            thread_config["configurable"]["job_id"] = job.job_id
 
-        # The background task gets its own context with the workspace bound.
-        task_context = contextvars.copy_context()
-        task_context.run(workspace_ctx_var.set, command.workspace)
+            # The background task gets its own context with the workspace bound.
+            task_context = contextvars.copy_context()
+            task_context.run(workspace_ctx_var.set, command.workspace)
 
-        self._in_flight_jobs[(job.workspace_id, job.job_id)] = (command.workspace, job)
-        task = asyncio.create_task(
-            self._run_graph(job, turn_input, thread_config),
-            name=f"job-{job.job_id}",
-            context=task_context,
-        )
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+            self._in_flight_jobs[(job.workspace_id, job.job_id)] = (command.workspace, job)
+            task = asyncio.create_task(
+                self._run_graph(job, turn_input, thread_config),
+                name=f"job-{job.job_id}",
+                context=task_context,
+            )
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+        except Exception:
+            self._in_flight_jobs.pop((job.workspace_id, job.job_id), None)
+            await self._transition_job(
+                command.workspace, job, JobStatus.FAILED, error=ERROR_INTERNAL
+            )
+            raise
         return job
 
     async def shutdown(self) -> None:
@@ -354,7 +374,6 @@ class MessageService:
     ) -> None:
         """Background task that runs the LangGraph graph for one job."""
         ctx = WorkspaceContext(workspace_id=job.workspace_id)
-        await self._transition_job(ctx, job, JobStatus.RUNNING)
         channel = str(turn_input.get("channel", ""))
         raw_sub_agent_id = turn_input.get("sub_agent_id")
         sub_agent_id = (
@@ -363,6 +382,9 @@ class MessageService:
             else DEFAULT_SUB_AGENT_ID
         )
         try:
+            if not await self._transition_job(ctx, job, JobStatus.RUNNING):
+                logger.warning("Job %s could not transition to running; skipping.", job.job_id)
+                return
             streamed = False
             final_published = False
             async for mode, payload in self._graph.astream(
