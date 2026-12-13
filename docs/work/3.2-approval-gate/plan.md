@@ -36,7 +36,7 @@ Internal `Command(resume=...)` payload read by `approval_gate`; HTTP transport a
 
 - **New packages:** None (`langgraph==1.2.16` and `langgraph-checkpoint-postgres==3.3.0` are already pinned).
 - **Pre-deploy:**
-  - Add `approval_ttl_seconds: 86400` to `config/default.yaml` under `tools:` and `approval_ttl_seconds: int = Field(default=86_400, gt=0)` to `ToolsSettings` (`src/felops/app/settings.py`, overridable via `TOOLS__APPROVAL_TTL_SECONDS`).
+  - Add `approval_ttl_seconds: 86400` to `config/default.yaml` under `tools:` and `approval_ttl_seconds: float = Field(default=86_400.0, gt=0, allow_inf_nan=False)` to `ToolsSettings` (`src/felops/app/settings.py`, overridable via `TOOLS__APPROVAL_TTL_SECONDS`).
   - Pass `approval_ttl_seconds=resolved_settings.tools.approval_ttl_seconds` into `build_graph()` from `src/felops/app/container.py`.
   - No Postgres SQL migration needed (`AsyncPostgresSaver` persists `AgentState` and interrupts in existing LangGraph checkpoint tables).
   - No Backend API or shared contract doc changes (`docs/new_version/` stays untouched).
@@ -49,7 +49,7 @@ Internal `Command(resume=...)` payload read by `approval_gate`; HTTP transport a
   - `active_approval_id: str | None = None` — links `approval_request` to the active `PENDING` record in `pending_approvals`.
   - `approved_by: str | None = None` — carries the verified `approver_id` to `executor` on approved resume, then cleared to `None`.
   - Both fields are transient and cleared at turn start in `guardrails_in._reset_transient_state()` (`src/felops/orchestrator/nodes/guardrails.py`).
-  - Strict msgpack check: verify `Approval` with `FrozenDict`/`FrozenList` nested `params` round-trips under `LANGGRAPH_STRICT_MSGPACK=true` (adding `FrozenDict` and `FrozenList` to `STATE_TYPES` if strict msgpack requires explicit allowlisting).
+  - Strict msgpack check: `FrozenDict`/`FrozenList` round-trip verification for `Approval` nested `params` under `LANGGRAPH_STRICT_MSGPACK=true` is part of Wave 2/3 (`STATE_TYPES` adds `FrozenDict`/`FrozenList` only if strict msgpack flags them during test verification).
 - **`Job` addition (`src/felops/domain/job.py`):**
   - `approval_id: str | None = None` — populated on `WAITING_APPROVAL` pause for downstream Task `3.4`/`3.5` correlation.
 - **Shared template helpers (`src/felops/domain/tools.py`):**
@@ -74,30 +74,30 @@ flowchart TD
     RE --> RS
 ```
 
-- **`approval_request` (`src/felops/orchestrator/nodes/approval.py`, `make_approval_request_node`):**
+- **`approval_request` (`src/felops/orchestrator/nodes/approval_gate.py`, `make_approval_request_node`):**
   - Guard checks: if `selected_tool_call` is missing, `policy_decision` is not `REQUIRE_APPROVAL`, or `tool_registry.get(call.tool_id)` is missing/deprecated, fail closed to `responder` without emitting `approval.required` or creating an `Approval`.
   - Deterministic pause artifact creation (runs once per pause):
-    - Generates `approval_id = f"apr_{uuid.uuid4().hex[:12]}"`.
+    - Generates `approval_id = f"apr_{uuid.uuid4().hex}"`.
     - Computes `expires_at = clock() + timedelta(seconds=approval_ttl_seconds)` (UTC) and formats `expires_at` in UTC ISO-8601 (`Z`).
     - Resolves `params_hash` from canonical JSON (`compute_params_hash(call.arguments)`) and freezes nested arguments onto `Approval.params` (`FrozenDict`/`FrozenList`).
     - Computes `effect_summary = render_effect_summary(spec, call.arguments)` and binds `action = spec.tool_id`, `integration = spec.connector_id`.
     - Appends `Approval(status=ApprovalStatus.PENDING, ...)` to `pending_approvals`, sets `active_approval_id = approval_id`, appends `approval.required` (exact §5.1 keys) to `execution_trace`, appends the localized EN/AR holding `AIMessage`, and emits holding `message.final` with that message ID.
-- **`approval_gate` (`src/felops/orchestrator/nodes/approval.py`, `make_approval_gate_node`):**
+- **`approval_gate` (`src/felops/orchestrator/nodes/approval_gate.py`, `make_approval_gate_node`):**
   - Zero side effects before `interrupt()`: locates the matching `PENDING` `Approval` by `state.active_approval_id` and confirms `state.selected_tool_call` is present (missing state fails closed to `responder` without calling `interrupt()`).
   - Builds a pure JSON-primitive payload (`dict` with `approval_id`, `call_id`, `tool_id`, `action`, `integration`, plain un-frozen `params`, `params_hash`, `effect_summary`, `expires_at`) and calls `resume_value = interrupt(payload)`.
   - Fail-closed resume verification sequence (every failure updates `pending_approvals`, appends `approval.resolved`, clears `selected_tool_call`, `active_approval_id`, `approved_by`, and routes to `responder` with zero Backend calls):
-    1. **Malformed payload:** Non-mapping `resume_value`, invalid `decision` (not `"approved"` or `"rejected"`), or missing/blank `approver_id` → mark `REJECTED`, emit `approval.resolved` (`decision="rejected"`, `approver_id=""` or provided string), set `policy_decision = DENY("approval_malformed")`.
+    1. **Invalid resume payload:** Non-mapping `resume_value`, invalid `decision` (not `"approved"` or `"rejected"`), missing/blank `approver_id`, or mismatched `approval_id` → mark `REJECTED`, emit `approval.resolved` (`decision="rejected"`, `approver_id=""` or provided string), set `policy_decision = DENY("approval_invalid_resume")`.
     2. **Explicit rejection:** `decision == "rejected"` → mark `REJECTED` with `approver_id`, emit `approval.resolved` (`decision="rejected"`), set `policy_decision = DENY("approval_rejected")`.
     3. **TTL expiry:** `approval.expires_at is None or clock() >= approval.expires_at` → mark `EXPIRED` with `approver_id`, emit `approval.resolved` (`decision="expired"`), set `policy_decision = DENY("approval_expired")`.
-    4. **Parameter integrity:** Verify `call.params_hash == approval.params_hash` and recomputed `compute_params_hash(call.arguments) == approval.params_hash == compute_params_hash(approval.params)` → mismatch marks `REJECTED` with `approver_id`, emits `approval.resolved` (`decision="rejected"`), sets `policy_decision = DENY("approval_params_tampered")`.
-    5. **Resume-time config & catalog check:** If `resume_value` supplies `agent_config`, validate it into `AgentConfig` (invalid config fails closed as `REJECTED` / `approval_invalid_config`); otherwise use `state.agent_config`. Confirm `tool_registry` is present, `call.tool_id in tool_registry.effective_for(agent_ref, resume_config)`, catalog `spec` exists and `not spec.deprecated`, and `tool_registry.validate_args(call)` is empty → any failure marks `REJECTED`, emits `approval.resolved` (`decision="rejected"`), and sets `policy_decision = DENY("approval_tool_revoked")` (or `"approval_invalid_args"`).
+    4. **Parameter integrity:** Verify `call.params_hash == approval.params_hash` and recomputed `compute_params_hash(call.arguments) == approval.params_hash == compute_params_hash(approval.params)` → mismatch marks `REJECTED` with `approver_id`, emits `approval.resolved` (`decision="rejected"`), sets `policy_decision = DENY("approval_params_mismatch")`.
+    5. **Resume-time config & catalog check:** If `resume_value` supplies `agent_config`, validate it into `AgentConfig` (missing or invalid config fails closed as `REJECTED` / `approval_tool_revoked`); otherwise use `state.agent_config`. Confirm `tool_registry` is present, `call.tool_id in tool_registry.effective_for(agent_ref, resume_config)`, catalog `spec` exists and `not spec.deprecated`, and `tool_registry.validate_args(call)` is empty → any failure marks `REJECTED`, emits `approval.resolved` (`decision="rejected"`), and sets `policy_decision = DENY("approval_tool_revoked")`.
     6. **Approved pass:** Mark `ApprovalStatus.APPROVED` with `approver_id`, append `approval.resolved` (`decision="approved"`, `approver_id`), refresh `agent_config` and `effective_tools` when `agent_config` was supplied on resume, set `policy_decision = Decision(PolicyDecision.ALLOW, "approved")`, set `approved_by = approver_id`, clear `active_approval_id = None`, and route to `executor` (preserving `call.idem_key`).
 
 ### Executor attribution, Reasoner continuation & Responder copy
 
 - **`executor.py`:** Sets `initiated_by = state.approved_by or "auto"`, executes with the original `call.idem_key`, and clears `"approved_by": None` on all exit paths (success, failed outcome, and exception).
 - **`reasoner.py`:** When `has_succeeded_tool` is true and the bounded history ends with an `assistant` message (caused by the holding `AIMessage` committed before pause), appends a transient `LLMMessage(role="user", content=...)` instructing the model to summarize the verified tool result for the customer—never persisted to `state.messages`.
-- **`responder.py`:** Exposes localized EN/AR holding copy shared with `approval_request` and adds localized EN/AR failure messages for `approval_rejected`, `approval_expired`, `approval_tool_revoked`, `approval_params_tampered`, `approval_invalid_args`, `approval_invalid_config`, and `approval_malformed` before falling back to generic `tool_denied`.
+- **`responder.py`:** Exposes localized EN/AR holding copy shared with `approval_request` and adds localized EN/AR failure messages for `approval_rejected`, `approval_expired`, `approval_tool_revoked`, `approval_params_mismatch`, and `approval_invalid_resume` before falling back to generic `tool_denied`.
 
 ### `MessageService` pause lifecycle & shutdown safety
 
@@ -118,7 +118,7 @@ flowchart TD
 
 - [ ] **Pending** · **Depends on:** Slice 1 · **Satisfies:** `AC-1`, `AC-2`, `AC-3`, `AC-4`, `AC-5`, `AC-6`, `AC-7`, `AC-8`
 - **Scope:** Implement `approval_request` and `approval_gate` nodes; wire `policy_check → approval_request → approval_gate → executor | responder` and injectable `clock` / `approval_ttl_seconds` in `graph.py` and `container.py`; wire `executor.py` `initiated_by` + `approved_by` cleanup and `reasoner.py` transient continuation message; wire `MessageService` `__interrupt__` handling, `WAITING_APPROVAL` slot locking, `job.completed` suppression, and `shutdown()` skip.
-- **Areas:** `src/felops/orchestrator/nodes/approval.py`, `src/felops/orchestrator/graph.py`, `src/felops/orchestrator/nodes/executor.py`, `src/felops/orchestrator/nodes/reasoner.py`, `src/felops/app/container.py`, `src/felops/services/message_service.py`.
+- **Areas:** `src/felops/orchestrator/nodes/approval_gate.py`, `src/felops/orchestrator/graph.py`, `src/felops/orchestrator/nodes/executor.py`, `src/felops/orchestrator/nodes/reasoner.py`, `src/felops/app/container.py`, `src/felops/services/message_service.py`.
 - **Verification:** `uv run ruff check .`, `uv run lint-imports`, unit tests covering `AC-1`–`AC-8`.
 
 ### Slice 3 — Unit & live Postgres/LLM/HTTP verification (`gamal/feature/3.2-approval-gate`)
