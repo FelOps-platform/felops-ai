@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import AsyncIterator
 from uuid import uuid4
@@ -306,3 +307,99 @@ def test_validate_transition_argument_rules() -> None:
         validate_transition(JobStatus.DONE, "apr_1")
     with pytest.raises(ValueError, match="cannot transition"):
         validate_transition(JobStatus.QUEUED, None)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_idempotency_key_creates_single_job(repo: JobRepository) -> None:
+    ctx = _ctx()
+    (job1, created1), (job2, created2) = await asyncio.gather(
+        repo.create(
+            ctx,
+            job_type=JobType.INTERACTIVE,
+            conversation_id="conv-race",
+            agent_id="agent-1",
+            request={"content": "hello"},
+            idempotency_key="race-key",
+        ),
+        repo.create(
+            ctx,
+            job_type=JobType.INTERACTIVE,
+            conversation_id="conv-race",
+            agent_id="agent-1",
+            request={"content": "hello"},
+            idempotency_key="race-key",
+        ),
+    )
+    assert job1.job_id == job2.job_id
+    assert sorted([created1, created2]) == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_conversation_creates_one_job_and_one_active_error(
+    repo: JobRepository,
+) -> None:
+    ctx = _ctx()
+    results = await asyncio.gather(
+        repo.create(
+            ctx,
+            job_type=JobType.INTERACTIVE,
+            conversation_id="conv-race-busy",
+            agent_id="agent-1",
+            request={"content": "1"},
+            idempotency_key="k-1",
+        ),
+        repo.create(
+            ctx,
+            job_type=JobType.INTERACTIVE,
+            conversation_id="conv-race-busy",
+            agent_id="agent-1",
+            request={"content": "2"},
+            idempotency_key="k-2",
+        ),
+        return_exceptions=True,
+    )
+    successes = [r for r in results if not isinstance(r, BaseException)]
+    failures = [r for r in results if isinstance(r, ActiveJobExists)]
+    assert len(successes) == 1
+    assert len(failures) == 1
+    created_job, was_created = successes[0]
+    assert was_created is True
+    assert str(failures[0].job_id) == created_job.job_id
+
+
+@pytest.mark.asyncio
+async def test_postgres_job_persists_across_repository_instances() -> None:
+    dsn = _resolve_database_url()
+    if not dsn:
+        pytest.skip("DATABASE__URL / DATABASE_URL is not set; skipping Postgres persistence test")
+
+    ctx = _ctx()
+    pool1 = PostgresPool(PostgresConfig(dsn=dsn))
+    await pool1.open()
+    try:
+        await run_migrations(pool1)
+        repo1 = PostgresJobRepository(pool1)
+        job, created = await repo1.create(
+            ctx,
+            job_type=JobType.INTERACTIVE,
+            conversation_id="conv-persist",
+            agent_id="agent-1",
+            request={"content": "persist me"},
+            idempotency_key="persist-key",
+        )
+        assert created is True
+        assert await repo1.transition(ctx, job.job_id, JobStatus.RUNNING) is True
+    finally:
+        await pool1.close()
+
+    pool2 = PostgresPool(PostgresConfig(dsn=dsn))
+    await pool2.open()
+    try:
+        repo2 = PostgresJobRepository(pool2)
+        reloaded = await repo2.get(ctx, job.job_id)
+        assert reloaded is not None
+        assert reloaded.job_id == job.job_id
+        assert reloaded.status is JobStatus.RUNNING
+        assert reloaded.request == {"content": "persist me"}
+    finally:
+        await pool2.close()

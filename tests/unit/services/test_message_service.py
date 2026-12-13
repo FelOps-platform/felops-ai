@@ -298,7 +298,7 @@ async def test_turn_input_only_has_this_turns_fields() -> None:
 @pytest.mark.asyncio
 async def test_thread_config_uses_canonical_thread_id() -> None:
     service, graph = _make_service_graph()
-    await _submit(
+    job = await _submit(
         service,
         graph,
         workspace=WorkspaceContext(workspace_id="ws-42"),
@@ -308,7 +308,12 @@ async def test_thread_config_uses_canonical_thread_id() -> None:
     )
     await _drain_tasks(service)
     thread_cfg = graph.astream.call_args.kwargs["config"]
-    assert thread_cfg == {"configurable": {"thread_id": make_thread_id("ws-42", "conv-99")}}
+    assert thread_cfg == {
+        "configurable": {
+            "thread_id": make_thread_id("ws-42", "conv-99"),
+            "job_id": job.job_id,
+        }
+    }
 
 
 @pytest.mark.asyncio
@@ -1142,4 +1147,29 @@ async def test_duplicate_idempotency_key_ignores_changed_agent_config() -> None:
         await _submit(service, graph, idempotency_key="same-key", agent_config=config_b)
 
     assert exc_info.value.existing_job is first
+    await _drain_tasks(service)
+
+
+@pytest.mark.asyncio
+async def test_submit_message_fails_queued_job_if_task_creation_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = _make_graph()
+    service = MessageService(graph)
+
+    def _boom(coro, *args, **kwargs):
+        coro.close()
+        raise RuntimeError("cannot spawn task")
+
+    monkeypatch.setattr(asyncio, "create_task", _boom)
+
+    with pytest.raises(RuntimeError, match="cannot spawn task"):
+        await _submit(service, graph, conversation_id="conv-task-fail", idempotency_key="k-fail")
+
+    # Restore create_task and verify the conversation is no longer blocked by a stuck queued job.
+    monkeypatch.undo()
+    next_job = await _submit(
+        service, graph, conversation_id="conv-task-fail", idempotency_key="k-ok"
+    )
+    assert next_job.status in {JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.DONE}
     await _drain_tasks(service)
