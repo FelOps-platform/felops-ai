@@ -8,7 +8,7 @@ from felops.api.routes.agents import router as agents_router
 from felops.api.routes.catalog import router as catalog_router
 from felops.api.routes.events import router as events_router
 from felops.api.routes.messages import router as messages_router
-from felops.app.container import init_container
+from felops.app.container import init_container, startup_container
 from felops.services.catalog_sync import sync_catalog_on_startup
 
 
@@ -21,13 +21,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.vector_store = container.vector_store
     app.state.connector = container.connector
     app.state.knowledge_sources = container.knowledge_sources
+    app.state.postgres = container.postgres
 
     try:
         async with AsyncExitStack() as stack:
             # AsyncExitStack runs callbacks LIFO: message_service shuts down first
             # (cancels in-flight jobs), then the EventBus closes its SSE streams,
             # then knowledge_sources, embedding, vector_store, connector and
-            # catalog_source close.
+            # catalog_source close, and postgres closes strictly last.
+            postgres_close = getattr(container.postgres, "close", None)
+            if callable(postgres_close):
+                stack.push_async_callback(postgres_close)
             for adapter in reversed(
                 (
                     container.knowledge_sources,
@@ -42,6 +46,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     stack.push_async_callback(close_fn)
             stack.push_async_callback(container.event_bus.close)
             stack.push_async_callback(container.message_service.shutdown)
+            await startup_container(container)
             synced = await sync_catalog_on_startup(
                 container.catalog_source, container.tool_registry
             )
@@ -54,6 +59,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.vector_store = None
         app.state.connector = None
         app.state.knowledge_sources = None
+        app.state.postgres = None
         app.state.catalog_source_kind = None
 
 

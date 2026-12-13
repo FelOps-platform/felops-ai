@@ -12,12 +12,13 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
     BeforeValidator,
+    ConfigDict,
     Field,
     SecretStr,
     StringConstraints,
@@ -30,6 +31,7 @@ from pydantic_settings import (
     YamlConfigSettingsSource,
 )
 
+from felops.adapters.postgres.config import PostgresConfig, redact_dsn, validate_postgres_dsn
 from felops.ports.llm import ProviderCaps
 
 if TYPE_CHECKING:
@@ -503,6 +505,58 @@ class BackendSettings(BaseModel):
         )
 
 
+class DatabaseSettings(BaseModel):
+    """Shared async Postgres pool, migration, and checkpointer settings."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    url: OptionalSecretStr = None
+    checkpointer_backend: Literal["auto", "postgres", "memory"] = "auto"
+    min_size: int = Field(default=1, ge=1)
+    max_size: int = Field(default=10, ge=1)
+    connect_timeout: float = Field(default=10.0, gt=0, allow_inf_nan=False)
+    pool_timeout: float = Field(default=10.0, gt=0, allow_inf_nan=False)
+    statement_timeout_ms: int = Field(default=30_000, gt=0)
+    max_idle: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+    max_lifetime: float = Field(default=3600.0, gt=0, allow_inf_nan=False)
+    run_migrations_on_startup: bool = True
+    setup_checkpointer_on_startup: bool = True
+
+    @model_validator(mode="after")
+    def _validate_database_settings(self) -> DatabaseSettings:
+        if self.max_size < self.min_size:
+            raise ValueError("database.max_size must be >= database.min_size")
+        if self.url is not None:
+            raw_url = self.url.get_secret_value()
+            if not _is_placeholder(raw_url):
+                validate_postgres_dsn(raw_url)
+        return self
+
+    @property
+    def redacted_url(self) -> str | None:
+        """Return ``url`` with any password masked, or ``None`` when unset."""
+        if self.url is None:
+            return None
+        return redact_dsn(self.url.get_secret_value())
+
+    def to_postgres_config(self) -> PostgresConfig:
+        """Build ``PostgresConfig`` from merged YAML + env settings."""
+        raw_url = self.url.get_secret_value() if self.url is not None else None
+        if _is_placeholder(raw_url):
+            raise ValueError("DATABASE__URL is missing or contains a placeholder")
+        assert raw_url is not None
+        return PostgresConfig(
+            dsn=raw_url,
+            min_size=self.min_size,
+            max_size=self.max_size,
+            connect_timeout=self.connect_timeout,
+            pool_timeout=self.pool_timeout,
+            statement_timeout_ms=self.statement_timeout_ms,
+            max_idle=self.max_idle,
+            max_lifetime=self.max_lifetime,
+        )
+
+
 class Settings(BaseSettings):
     """Single source of truth for runtime configuration."""
 
@@ -512,6 +566,7 @@ class Settings(BaseSettings):
         env_nested_delimiter="__",
         env_ignore_empty=True,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     embedding: EmbeddingSettings
@@ -522,6 +577,13 @@ class Settings(BaseSettings):
     tools: ToolsSettings = Field(default_factory=ToolsSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
     backend: BackendSettings = Field(default_factory=BackendSettings)
+    database: DatabaseSettings = Field(default_factory=DatabaseSettings)
+
+    @model_validator(mode="after")
+    def _validate_database_backend(self) -> Settings:
+        if self.database.checkpointer_backend == "postgres":
+            self.database.to_postgres_config()
+        return self
 
     @classmethod
     def settings_customise_sources(

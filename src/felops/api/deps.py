@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hmac
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 from fastapi import Depends, HTTPException, Path, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -16,6 +16,9 @@ from felops.ports.vector import VectorStore
 from felops.services.event_bus import EventBus
 from felops.services.knowledge_sources import KnowledgeSourceService
 from felops.services.message_service import MessageService
+
+if TYPE_CHECKING:
+    from felops.adapters.postgres import PostgresPool
 
 security = HTTPBearer(auto_error=False)
 AgentIdPath = Annotated[str, Path(description="Agent identifier", min_length=1, max_length=255)]
@@ -120,6 +123,13 @@ def get_connector(request: Request) -> Connector:
     if connector is None:
         raise RuntimeError("Connector has not been initialized on app.state.")
     return connector
+
+
+def get_postgres(request: Request) -> PostgresPool:
+    postgres = getattr(request.app.state, "postgres", None)
+    if postgres is None:
+        raise RuntimeError("PostgresPool has not been initialized on app.state.")
+    return postgres
 
 
 def get_knowledge_sources(request: Request) -> KnowledgeSourceService:

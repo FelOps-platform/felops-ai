@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -31,6 +33,14 @@ def _valid_payload(**overrides) -> dict:
     }
     payload.update(overrides)
     return payload
+
+
+@pytest.fixture(autouse=True)
+def _isolate_database_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in list(os.environ):
+        if key.startswith("DATABASE__"):
+            monkeypatch.delenv(key, raising=False)
 
 
 @pytest.fixture

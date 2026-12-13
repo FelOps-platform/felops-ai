@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import time
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -22,8 +24,12 @@ HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 
 
 @pytest.fixture(autouse=True)
-def backend_token(monkeypatch):
+def backend_token(monkeypatch, tmp_path: Path):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", TOKEN)
+    for key in list(os.environ):
+        if key.startswith("DATABASE__"):
+            monkeypatch.delenv(key, raising=False)
 
 
 def make_client(pipeline=None) -> TestClient:
