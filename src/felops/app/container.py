@@ -22,6 +22,7 @@ from felops.orchestrator.graph import build_graph
 from felops.ports.connector import Connector
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.ingestion import ImageStore, VisionClient
+from felops.ports.jobs import JobRepository
 from felops.ports.llm import LLMProvider
 from felops.ports.policy import PolicyEvaluator
 from felops.ports.prompts import PromptStore
@@ -31,6 +32,7 @@ from felops.ports.vector import VectorStore
 from felops.services.event_bus import EventBus
 from felops.services.executor import Executor
 from felops.services.ingestion.pipeline import IngestionPipeline
+from felops.services.jobs import InMemoryJobRepository
 from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
 from felops.services.message_service import MessageService
 from felops.services.policy import PolicyEngine
@@ -61,6 +63,7 @@ class Container:
     policy_evaluator: PolicyEvaluator | None = None
     executor: ToolExecutor | None = None
     postgres: PostgresPool | None = None
+    jobs: JobRepository | None = None
 
 
 def _resolve_tool_registry(
@@ -130,6 +133,7 @@ def init_container(
     tool_registry: ToolRegistryPort | None = None,
     policy_evaluator: PolicyEvaluator | None = None,
     tool_executor: ToolExecutor | None = None,
+    jobs: JobRepository | None = None,
 ) -> Container:
     """Build the process-level container once.
 
@@ -389,6 +393,16 @@ def init_container(
     if ingestion is not None:
         knowledge_sources = KnowledgeSourceService(store=InMemorySourceStore(), pipeline=ingestion)
 
+    resolved_jobs: JobRepository
+    if jobs is not None:
+        resolved_jobs = jobs
+    elif resolved_postgres is not None:
+        from felops.adapters.postgres.jobs import PostgresJobRepository
+
+        resolved_jobs = PostgresJobRepository(resolved_postgres)
+    else:
+        resolved_jobs = InMemoryJobRepository()
+
     return Container(
         settings=resolved_settings,
         checkpointer=graph.checkpointer,
@@ -400,6 +414,7 @@ def init_container(
             # from MessageService when the graph cannot execute tools so
             # checkpointed effective_tools stay empty in RAG-only mode.
             tool_registry=resolved_tool_registry if tools_wired else None,
+            jobs=resolved_jobs,
         ),
         event_bus=resolved_event_bus,
         embedding=resolved_embedding,
@@ -412,6 +427,7 @@ def init_container(
         policy_evaluator=resolved_policy,
         executor=resolved_executor,
         postgres=resolved_postgres,
+        jobs=resolved_jobs,
     )
 
 

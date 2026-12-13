@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi.responses import JSONResponse
 
 from felops.api.deps import (
     ConversationIdPath,
@@ -52,6 +53,7 @@ async def _build_submit_command(
         locale=body.locale,
         sender=JobSender(id=body.sender.id, name=body.sender.name),
         agent_config=body.agent_config.to_agent_config(),
+        request=body.model_dump(mode="json"),
     )
 
 
@@ -77,9 +79,9 @@ async def submit_message(
         # Return the same job_id — not an error (§7.1 contract).
         return SubmitMessageResponse(job_id=exc.existing_job.job_id)
     except ConversationBusy as exc:
-        raise HTTPException(
+        return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"A job is already running on this conversation: {exc.existing_job.job_id}",
-        ) from exc
+            content={"job_id": str(exc.existing_job.job_id)},
+        )
 
     return SubmitMessageResponse(job_id=job.job_id)

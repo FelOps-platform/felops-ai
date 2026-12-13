@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import logging
 import re
 from collections.abc import Iterator
@@ -36,11 +37,13 @@ from langgraph.graph.state import CompiledStateGraph
 
 from felops.domain.agent import DEFAULT_AUDIENCE, DEFAULT_SUB_AGENT_ID
 from felops.domain.events import EventType
-from felops.domain.job import Job, JobSender, JobStatus, JobType
+from felops.domain.job import ActiveJobExists, Job, JobSender, JobStatus, JobType
 from felops.domain.state import AgentConfig, TraceEvent
 from felops.domain.workspace import WorkspaceContext, make_thread_id, workspace_ctx_var
+from felops.ports.jobs import JobRepository
 from felops.ports.tools import ToolRegistryPort
 from felops.services.event_bus import EventBus
+from felops.services.jobs import InMemoryJobRepository
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +67,69 @@ def _is_retryable(exc: BaseException) -> bool:
     return isinstance(exc, _TRANSIENT_ERRORS)
 
 
+async def _extract_interrupt_approval_id(
+    graph: CompiledStateGraph,
+    config: RunnableConfig,
+) -> tuple[bool, str | None]:
+    """Inspect graph state after execution.
+
+    Returns ``(interrupted, approval_id)``. Raises ``ValueError`` if interrupted
+    without a dict payload containing a non-empty string ``"approval_id"``.
+    """
+    snapshot = await graph.aget_state(config)
+    interrupts = getattr(snapshot, "interrupts", None)
+    if not interrupts and getattr(snapshot, "tasks", None):
+        interrupts = [item for task in snapshot.tasks for item in task.interrupts]
+    if not interrupts:
+        return False, None
+    payload = interrupts[0].value
+    if not isinstance(payload, dict):
+        raise ValueError("interrupt payload must be a dict containing 'approval_id'")
+    approval_id = payload.get("approval_id")
+    if not isinstance(approval_id, str) or not approval_id.strip():
+        raise ValueError("interrupt payload must contain a non-empty string 'approval_id'")
+    return True, approval_id
+
+
+# Interface for task 3.2: when approval_gate calls interrupt(payload),
+# payload must be a dict containing the string key "approval_id".
+async def run_graph_job(
+    *,
+    jobs: JobRepository,
+    graph: CompiledStateGraph,
+    ctx: WorkspaceContext,
+    job: Job,
+    graph_input: Any,
+    config: RunnableConfig,
+) -> None:
+    """Run one graph invocation and record the job outcome.
+
+    ``graph_input`` is the initial state for interactive jobs and a
+    ``Command(resume=...)`` for resume jobs (task 3.4 reuses this function).
+    """
+    await jobs.transition(ctx, job.job_id, JobStatus.RUNNING)
+    try:
+        await graph.ainvoke(graph_input, config)
+        interrupted, approval_id = await _extract_interrupt_approval_id(graph, config)
+        if interrupted:
+            await jobs.transition(
+                ctx,
+                job.job_id,
+                JobStatus.WAITING_APPROVAL,
+                approval_id=approval_id,
+            )
+        else:
+            await jobs.transition(ctx, job.job_id, JobStatus.DONE)
+    except Exception:
+        logger.exception("job %s failed", job.job_id)
+        await jobs.transition(
+            ctx,
+            job.job_id,
+            JobStatus.FAILED,
+            error=ERROR_INTERNAL,
+        )
+
+
 @dataclass(frozen=True)
 class SubmitMessageCommand:
     """All inputs needed to submit an interactive message."""
@@ -77,6 +143,7 @@ class SubmitMessageCommand:
     locale: str
     sender: JobSender | None
     agent_config: AgentConfig
+    request: dict[str, Any] | None = None
 
 
 class DuplicateIdempotencyKey(Exception):
@@ -99,16 +166,9 @@ class ConversationBusy(Exception):
 
 
 class MessageService:
-    """Stateful service managing job submission and the idempotency ledger.
+    """Stateful service managing job submission and background graph execution.
 
     Instantiated once per process (in the Container) and shared across requests.
-
-    Attributes:
-        _idempotency_ledger: (workspace_id, idempotency_key) → Job. In-memory for P1.
-        _active_jobs:        (workspace_id, conversation_id) → Job for non-terminal
-                             jobs only (one-job-per-conversation).
-        _jobs:               (workspace_id, job_id) → Job for status lookup (task 3.5).
-        _tasks:              Strong refs to running background tasks.
     """
 
     def __init__(
@@ -116,22 +176,22 @@ class MessageService:
         graph: CompiledStateGraph,
         event_bus: EventBus | None = None,
         tool_registry: ToolRegistryPort | None = None,
+        jobs: JobRepository | None = None,
     ) -> None:
         self._graph = graph
         self._event_bus = event_bus if event_bus is not None else EventBus()
         self._tool_registry = tool_registry
-        self._idempotency_ledger: dict[tuple[str, str], Job] = {}
-        self._active_jobs: dict[tuple[str, str], Job] = {}
-        self._jobs: dict[tuple[str, str], Job] = {}
+        self._jobs: JobRepository = jobs if jobs is not None else InMemoryJobRepository()
+        self._in_flight_jobs: dict[tuple[str, str], tuple[WorkspaceContext, Job]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
 
     @property
     def event_bus(self) -> EventBus:
         return self._event_bus
 
-    def get_job(self, workspace_id: str, job_id: str) -> Job | None:
-        """Look up a job by workspace and id. Used by GET /jobs/{id} (task 3.5)."""
-        return self._jobs.get((workspace_id, job_id))
+    async def get_job(self, ctx: WorkspaceContext, job_id: str) -> Job | None:
+        """Look up a job by workspace context and id."""
+        return await self._jobs.get(ctx, job_id)
 
     async def submit_message(self, command: SubmitMessageCommand) -> Job:
         """Submit a new message for processing.
@@ -139,32 +199,20 @@ class MessageService:
         Raises DuplicateIdempotencyKey if the key was already seen in this workspace.
         Raises ConversationBusy if a non-terminal job exists on the conversation.
         """
-        # 1. Idempotency check
-        ledger_key = (command.workspace.workspace_id, command.idempotency_key)
-        existing = self._idempotency_ledger.get(ledger_key)
-        if existing is not None:
-            raise DuplicateIdempotencyKey(existing)
-
-        # 2. One-job-per-conversation check (only non-terminal jobs are in _active_jobs)
-        conv_key = (command.workspace.workspace_id, command.conversation_id)
-        active = self._active_jobs.get(conv_key)
-        if active is not None:
-            raise ConversationBusy(active)
-
-        # 3. Build everything that can fail BEFORE touching any shared state.
-        #    Deep-copy agent_config onto both Job and turn_input so caller mutations
-        #    never alter the run's isolated snapshot (§2.2, §4.3).
         run_config = command.agent_config.model_copy(deep=True)
-        job = Job(
-            job_type=JobType.INTERACTIVE,
-            workspace_id=command.workspace.workspace_id,
-            agent_id=command.agent_id,
-            conversation_id=command.conversation_id,
-            idempotency_key=command.idempotency_key,
-            locale=command.locale,
-            sender=command.sender,
-            agent_config=run_config,
+        request_payload = (
+            command.request
+            if command.request is not None
+            else {
+                "agent_id": command.agent_id,
+                "channel": command.channel,
+                "sender": command.sender.model_dump(mode="json") if command.sender else None,
+                "content": command.content,
+                "locale": command.locale,
+                "agent_config": run_config.model_dump(mode="json"),
+            }
         )
+
         # Only this turn's fields: a full AgentState would overwrite checkpointed
         # channels (plan, tool_calls, pending_approvals, ...) on turn 2+.
         effective_tools = (
@@ -196,15 +244,40 @@ class MessageService:
                 "thread_id": make_thread_id(command.workspace.workspace_id, command.conversation_id)
             }
         }
+
+        try:
+            job, created = await self._jobs.create(
+                command.workspace,
+                job_type=JobType.INTERACTIVE,
+                conversation_id=command.conversation_id,
+                agent_id=command.agent_id,
+                request=request_payload,
+                idempotency_key=command.idempotency_key,
+            )
+        except ActiveJobExists as exc:
+            active_job = await self._jobs.get(command.workspace, exc.job_id)
+            if active_job is None:
+                active_job = Job(
+                    job_id=str(exc.job_id),
+                    workspace_id=command.workspace.workspace_id,
+                    agent_id=command.agent_id,
+                    conversation_id=command.conversation_id,
+                )
+            raise ConversationBusy(active_job) from exc
+
+        if not created:
+            raise DuplicateIdempotencyKey(job)
+
+        # Mirror metadata used by in-process SSE event publishing and tests.
+        job.locale = command.locale
+        job.sender = command.sender
+        job.agent_config = run_config
+
         # The background task gets its own context with the workspace bound.
         task_context = contextvars.copy_context()
         task_context.run(workspace_ctx_var.set, command.workspace)
 
-        # 4. Register and spawn. Nothing below can raise, so a registered job
-        #    always gets a task that will release its slot.
-        self._idempotency_ledger[ledger_key] = job
-        self._active_jobs[conv_key] = job
-        self._jobs[(job.workspace_id, job.job_id)] = job
+        self._in_flight_jobs[(job.workspace_id, job.job_id)] = (command.workspace, job)
         task = asyncio.create_task(
             self._run_graph(job, turn_input, thread_config),
             name=f"job-{job.job_id}",
@@ -220,17 +293,37 @@ class MessageService:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        for job in list(self._active_jobs.values()):
-            self._finish(job, JobStatus.FAILED, ERROR_CANCELLED)
+        for ctx, job in list(self._in_flight_jobs.values()):
+            await self._transition_job(ctx, job, JobStatus.FAILED, error=ERROR_CANCELLED)
+        self._in_flight_jobs.clear()
 
-    def _finish(self, job: Job, status: JobStatus, error: str | None = None) -> None:
-        """Move a job to a terminal state and free its conversation slot."""
-        job.status = status
-        job.error = error
-        job.finished_at = datetime.now(timezone.utc)
-        conv_key = (job.workspace_id, job.conversation_id)
-        if self._active_jobs.get(conv_key) is job:
-            del self._active_jobs[conv_key]
+    async def _transition_job(
+        self,
+        ctx: WorkspaceContext,
+        job: Job,
+        to: JobStatus,
+        *,
+        error: str | None = None,
+        approval_id: str | None = None,
+    ) -> bool:
+        updated = await self._jobs.transition(
+            ctx,
+            job.job_id,
+            to,
+            error=error,
+            approval_id=approval_id,
+        )
+        if updated:
+            now = datetime.now(timezone.utc)
+            job.status = to
+            if error is not None:
+                job.error = error
+            if approval_id is not None:
+                job.approval_id = approval_id
+            job.updated_at = now
+            if to in {JobStatus.DONE, JobStatus.FAILED}:
+                job.finished_at = now
+        return updated
 
     def _publish(
         self,
@@ -259,14 +352,9 @@ class MessageService:
         turn_input: dict[str, Any],
         thread_config: RunnableConfig,
     ) -> None:
-        """Background task that runs the LangGraph graph for one job.
-
-        Future extension points:
-          - Task 3.4: when the run pauses for approval, set WAITING_APPROVAL and
-            return WITHOUT calling _finish (the slot must stay occupied).
-          - Task 3.10: call webhook sender for job.completed here.
-        """
-        job.status = JobStatus.RUNNING
+        """Background task that runs the LangGraph graph for one job."""
+        ctx = WorkspaceContext(workspace_id=job.workspace_id)
+        await self._transition_job(ctx, job, JobStatus.RUNNING)
         channel = str(turn_input.get("channel", ""))
         raw_sub_agent_id = turn_input.get("sub_agent_id")
         sub_agent_id = (
@@ -323,8 +411,14 @@ class MessageService:
                             sub_agent_id,
                         )
                         streamed = True
+            interrupted = False
+            approval_id: str | None = None
+            if inspect.iscoroutinefunction(getattr(self._graph, "aget_state", None)):
+                interrupted, approval_id = await _extract_interrupt_approval_id(
+                    self._graph, thread_config
+                )
         except asyncio.CancelledError:
-            self._finish(job, JobStatus.FAILED, ERROR_CANCELLED)
+            await self._transition_job(ctx, job, JobStatus.FAILED, error=ERROR_CANCELLED)
             raise
         except Exception as exc:
             logger.exception(
@@ -333,7 +427,7 @@ class MessageService:
                 job.workspace_id,
                 job.conversation_id,
             )
-            self._finish(job, JobStatus.FAILED, ERROR_INTERNAL)
+            await self._transition_job(ctx, job, JobStatus.FAILED, error=ERROR_INTERNAL)
             self._publish(
                 job,
                 EventType.ERROR,
@@ -345,16 +439,25 @@ class MessageService:
                 sub_agent_id,
             )
         else:
-            if job.status is JobStatus.RUNNING:
-                self._finish(job, JobStatus.DONE)
-            if job.status is JobStatus.DONE and final_published:
-                self._publish(
+            if interrupted:
+                await self._transition_job(
+                    ctx,
                     job,
-                    EventType.JOB_COMPLETED,
-                    {"status": job.status.value},
-                    sub_agent_id,
+                    JobStatus.WAITING_APPROVAL,
+                    approval_id=approval_id,
                 )
-            logger.info("Job %s completed successfully.", job.job_id)
+            else:
+                await self._transition_job(ctx, job, JobStatus.DONE)
+                if final_published:
+                    self._publish(
+                        job,
+                        EventType.JOB_COMPLETED,
+                        {"status": job.status.value},
+                        sub_agent_id,
+                    )
+            logger.info("Job %s completed with status=%s.", job.job_id, job.status.value)
+        finally:
+            self._in_flight_jobs.pop((job.workspace_id, job.job_id), None)
 
     def _emit_node_updates(
         self,
