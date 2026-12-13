@@ -138,7 +138,9 @@ async def test_submit_returns_job_id_in_response() -> None:
 async def test_submit_stores_job_retrievable_by_id() -> None:
     service, graph = _make_service_graph()
     job = await _submit(service, graph)
-    assert service.get_job(job.workspace_id, job.job_id) is job
+    stored = await service.get_job(WorkspaceContext(workspace_id=job.workspace_id), job.job_id)
+    assert stored is not None
+    assert stored.job_id == job.job_id
     await _drain_tasks(service)
 
 
@@ -146,8 +148,10 @@ async def test_submit_stores_job_retrievable_by_id() -> None:
 async def test_get_job_is_workspace_scoped() -> None:
     service, graph = _make_service_graph()
     job = await _submit(service, graph, workspace=WorkspaceContext(workspace_id="ws-1"))
-    assert service.get_job("ws-1", job.job_id) is job
-    assert service.get_job("ws-2", job.job_id) is None
+    stored = await service.get_job(WorkspaceContext(workspace_id="ws-1"), job.job_id)
+    assert stored is not None
+    assert stored.job_id == job.job_id
+    assert await service.get_job(WorkspaceContext(workspace_id="ws-2"), job.job_id) is None
     await _drain_tasks(service)
 
 
@@ -367,7 +371,7 @@ async def test_shutdown_cancels_running_job_and_frees_slot() -> None:
     assert job.status == JobStatus.FAILED
     assert job.error == ERROR_CANCELLED
     assert job.finished_at is not None
-    assert not service._active_jobs
+    assert not service._in_flight_jobs
 
 
 @pytest.mark.asyncio
@@ -381,7 +385,7 @@ async def test_shutdown_before_task_starts_marks_failed_and_frees_slot() -> None
     assert job.status == JobStatus.FAILED
     assert job.error == ERROR_CANCELLED
     assert job.finished_at is not None
-    assert not service._active_jobs
+    assert not service._in_flight_jobs
     resubmitted = await _submit(service, graph, idempotency_key="k-prestart-2")
     assert resubmitted.job_id != job.job_id
     await service.shutdown()
@@ -741,7 +745,7 @@ async def test_job_is_running_when_message_final_is_published_then_allows_next_t
         try:
             async for event in subscription:
                 if event is not None and event.type is EventType.MESSAGE_FINAL:
-                    job = service.get_job("ws-1", event.job_id)
+                    job = await service.get_job(WorkspaceContext(workspace_id="ws-1"), event.job_id)
                     status_at_final = job.status if job is not None else None
                     allow_graph_to_finish.set()
                     return job, status_at_final
@@ -753,7 +757,8 @@ async def test_job_is_running_when_message_final_is_published_then_allows_next_t
     await asyncio.sleep(0)
     first_job = await _submit(service, graph)
     job_at_final, status_at_final = await asyncio.wait_for(observer, 1)
-    assert job_at_final is first_job
+    assert job_at_final is not None
+    assert job_at_final.job_id == first_job.job_id
     assert status_at_final is JobStatus.RUNNING
     await _drain_tasks(service)
     assert first_job.status is JobStatus.DONE
