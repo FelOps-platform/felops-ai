@@ -179,4 +179,5 @@ class PostgresJobRepository:
                     "from": [s.value for s in ALLOWED_FROM[to]],
                 },
             )
-        return cur.rowcount == 1
+            updated = cur.rowcount == 1
+        return updated
