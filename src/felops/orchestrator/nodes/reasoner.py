@@ -70,7 +70,9 @@ def _format_tool_use_instruction(effective_specs: Sequence[ToolSpec]) -> str:
         "When the customer asks for live account/order/case data or an action and an available "
         "tool matches with all required parameters already known, ALWAYS invoke that tool instead "
         "of answering from policy documents.\n"
-        "Only invoke tools from the available list above. NEVER call a tool named 'json' — "
+        "Only invoke tools from the available list above. Call at most one tool per response "
+        "(never emit parallel tool calls), and do not re-run a lookup that already succeeded "
+        "in this conversation. NEVER call a tool named 'json' — "
         "when you do not invoke an available tool, write the required JSON object directly as "
         "normal assistant text content.\n"
         "Never invent tool names, parameters or values; ask the customer for missing details "
@@ -92,7 +94,9 @@ _NO_LIVE_TOOLS_INSTRUCTION = (
 
 _TOOL_ONLY_INSTRUCTION = (
     "Answer or act for the customer using ONLY the conversation and the provided tools.\n"
-    "Only invoke tools from the provided tool list. NEVER call a tool named 'json' — "
+    "Only invoke tools from the provided tool list. Call at most one tool per response "
+    "(never emit parallel tool calls), and do not re-run a lookup that already succeeded in "
+    "this conversation. NEVER call a tool named 'json' — "
     "when returning JSON, write it directly as normal assistant text content.\n"
     "If an available tool can handle the request and every required parameter is known, "
     "call that tool.\n"
