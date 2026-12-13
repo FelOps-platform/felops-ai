@@ -24,6 +24,7 @@ tools:
   catalog_path: fixtures/catalog/catalog.json
   subagents_dir: config/subagents
   max_steps: 1
+  approval_ttl_seconds: 86400
 
 backend:
   timeout: 10.0

@@ -77,6 +77,7 @@ def test_loads_defaults_from_default_yaml() -> None:
     assert settings.backend.timeout == 10.0
     assert settings.backend.max_running_polls == 5
     assert settings.backend.running_poll_interval == 0.5
+    assert settings.tools.approval_ttl_seconds == 86_400.0
 
     assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
     assert settings.ingestion.fetch.max_docx_bytes == 20_971_520
@@ -715,6 +716,18 @@ def test_tools_settings_defaults_and_env_overrides(
     overridden = Settings(_env_file=None)
     assert overridden.tools.resolve_catalog_path() == custom_catalog.resolve()
     assert overridden.tools.max_steps == 4
+
+
+@pytest.mark.parametrize("bad_ttl", ["0", "-1", "nan", "inf", "-inf"])
+def test_tools_approval_ttl_env_override_and_validation(
+    monkeypatch: pytest.MonkeyPatch, bad_ttl: str
+) -> None:
+    monkeypatch.setenv("TOOLS__APPROVAL_TTL_SECONDS", "3600")
+    assert Settings(_env_file=None).tools.approval_ttl_seconds == 3600.0
+
+    monkeypatch.setenv("TOOLS__APPROVAL_TTL_SECONDS", bad_ttl)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
 
 
 def test_ingestion_url_settings_env_overrides_and_round_trip(
