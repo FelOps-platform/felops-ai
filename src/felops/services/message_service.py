@@ -25,7 +25,7 @@ import asyncio
 import contextvars
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -62,6 +62,22 @@ def _is_retryable(exc: BaseException) -> bool:
     if isinstance(flag, bool):
         return flag
     return isinstance(exc, _TRANSIENT_ERRORS)
+
+
+def _extract_interrupt_approval_id(interrupts: Any) -> str | None:
+    if isinstance(interrupts, Mapping):
+        items: Sequence[Any] = (interrupts,)
+    elif isinstance(interrupts, Sequence) and not isinstance(interrupts, (str, bytes)):
+        items = interrupts
+    else:
+        items = (interrupts,)
+    for item in items:
+        value = getattr(item, "value", item)
+        if isinstance(value, Mapping):
+            raw_id = value.get("approval_id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                return raw_id.strip()
+    return None
 
 
 @dataclass(frozen=True)
@@ -221,6 +237,8 @@ class MessageService:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         for job in list(self._active_jobs.values()):
+            if job.status is JobStatus.WAITING_APPROVAL:
+                continue
             self._finish(job, JobStatus.FAILED, ERROR_CANCELLED)
 
     def _finish(self, job: Job, status: JobStatus, error: str | None = None) -> None:
@@ -277,12 +295,15 @@ class MessageService:
         try:
             streamed = False
             final_published = False
+            paused_interrupts: Any = None
             async for mode, payload in self._graph.astream(
                 turn_input,
                 config=thread_config,
                 stream_mode=["updates", "custom"],
             ):
                 if mode == "updates":
+                    if isinstance(payload, dict) and payload.get("__interrupt__"):
+                        paused_interrupts = payload["__interrupt__"]
                     final_published = (
                         self._emit_node_updates(
                             job,
@@ -345,6 +366,17 @@ class MessageService:
                 sub_agent_id,
             )
         else:
+            if paused_interrupts:
+                job.status = JobStatus.WAITING_APPROVAL
+                approval_id = _extract_interrupt_approval_id(paused_interrupts)
+                if approval_id is not None:
+                    job.approval_id = approval_id
+                logger.info(
+                    "Job %s paused waiting for approval %s.",
+                    job.job_id,
+                    job.approval_id,
+                )
+                return
             if job.status is JobStatus.RUNNING:
                 self._finish(job, JobStatus.DONE)
             if job.status is JobStatus.DONE and final_published:
@@ -366,8 +398,8 @@ class MessageService:
         streamed: bool = False,
     ) -> bool:
         final_published = False
-        for node_output in update.values():
-            if not isinstance(node_output, dict):
+        for node_name, node_output in update.items():
+            if node_name == "__interrupt__" or not isinstance(node_output, dict):
                 continue
             for trace_event in node_output.get("execution_trace") or ():
                 if not isinstance(trace_event, TraceEvent):

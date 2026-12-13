@@ -1138,3 +1138,201 @@ async def test_duplicate_idempotency_key_ignores_changed_agent_config() -> None:
 
     assert exc_info.value.existing_job is first
     await _drain_tasks(service)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_sets_waiting_approval_locks_conversation_and_skips_job_completed() -> None:
+    from langgraph.types import Interrupt
+
+    holding_text = "Waiting for approval."
+    approval_ev = TraceEvent(
+        event_type=EventType.APPROVAL_REQUIRED.value,
+        data={"approval_id": "apr_pause_1", "action": "send_invoice"},
+    )
+    holding_final = TraceEvent(
+        event_type=EventType.MESSAGE_FINAL.value,
+        data={"message_id": "msg-hold-1", "text": holding_text, "citations": []},
+    )
+    service, graph = _make_service_graph(
+        _stream_updates(
+            {"approval_request": {"execution_trace": [approval_ev, holding_final]}},
+            {"__interrupt__": (Interrupt(value={"approval_id": "apr_pause_1"}, id="int-1"),)},
+        )
+    )
+    delta_count = len(list(_iter_text_deltas(holding_text)))
+    events_task = asyncio.create_task(_collect_events(service.event_bus, 2 + delta_count))
+    await asyncio.sleep(0)
+
+    job = await _submit(service, graph, idempotency_key="k-pause")
+    await _drain_tasks(service)
+    events = await asyncio.wait_for(events_task, timeout=1)
+
+    assert job.status is JobStatus.WAITING_APPROVAL
+    assert job.approval_id == "apr_pause_1"
+    assert job.finished_at is None
+    assert job.error is None
+
+    event_types = [e.type for e in events]
+    assert event_types[0] is EventType.APPROVAL_REQUIRED
+    assert EventType.MESSAGE_DELTA in event_types
+    assert event_types[-1] is EventType.MESSAGE_FINAL
+    assert EventType.JOB_COMPLETED not in event_types
+
+    # Conversation remains locked while waiting for approval.
+    with pytest.raises(ConversationBusy) as exc_info:
+        await _submit(service, graph, idempotency_key="k-during-pause", content="Follow-up")
+    assert exc_info.value.existing_job is job
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_interrupt_suppresses_message_deltas_on_holding_reply() -> None:
+    from langgraph.types import Interrupt
+
+    approval_ev = TraceEvent(
+        event_type=EventType.APPROVAL_REQUIRED.value,
+        data={"approval_id": "apr_wa_1", "action": "send_invoice"},
+    )
+    holding_final = TraceEvent(
+        event_type=EventType.MESSAGE_FINAL.value,
+        data={"message_id": "msg-wa-hold", "text": "Waiting for approval.", "citations": []},
+    )
+    service, graph = _make_service_graph(
+        _stream_updates(
+            {"approval_request": {"execution_trace": [approval_ev, holding_final]}},
+            {"__interrupt__": (Interrupt(value={"approval_id": "apr_wa_1"}, id="int-wa"),)},
+        )
+    )
+    events_task = asyncio.create_task(_collect_events(service.event_bus, 2))
+    await asyncio.sleep(0)
+
+    job = await _submit(service, graph, channel="whatsapp", idempotency_key="k-wa-pause")
+    await _drain_tasks(service)
+    events = await asyncio.wait_for(events_task, timeout=1)
+
+    assert job.status is JobStatus.WAITING_APPROVAL
+    assert job.approval_id == "apr_wa_1"
+    assert [e.type for e in events] == [EventType.APPROVAL_REQUIRED, EventType.MESSAGE_FINAL]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_preserves_waiting_approval_jobs_while_cancelling_running_jobs() -> None:
+    from langgraph.types import Interrupt
+
+    paused_service, paused_graph = _make_service_graph(
+        _stream_updates(
+            {"__interrupt__": (Interrupt(value={"approval_id": "apr_keep_1"}, id="int-keep"),)}
+        )
+    )
+    paused_job = await _submit(
+        paused_service, paused_graph, conversation_id="conv-paused", idempotency_key="k-keep"
+    )
+    await _drain_tasks(paused_service)
+    assert paused_job.status is JobStatus.WAITING_APPROVAL
+
+    gate = asyncio.Event()
+
+    async def _forever(*_args, **_kwargs):
+        await gate.wait()
+
+    running_graph = _make_graph(_forever)
+    # Also test mixed jobs in one MessageService instance.
+    paused_service._graph = running_graph
+    running_job = await _submit(
+        paused_service, running_graph, conversation_id="conv-running", idempotency_key="k-run"
+    )
+    await asyncio.sleep(0)
+
+    await paused_service.shutdown()
+
+    assert paused_job.status is JobStatus.WAITING_APPROVAL
+    assert paused_job.error is None
+    assert paused_job.finished_at is None
+    assert paused_job.approval_id == "apr_keep_1"
+    assert paused_service._active_jobs[("ws-1", "conv-paused")] is paused_job
+
+    assert running_job.status is JobStatus.FAILED
+    assert running_job.error == ERROR_CANCELLED
+    assert ("ws-1", "conv-running") not in paused_service._active_jobs
+
+
+@pytest.mark.asyncio
+async def test_real_graph_interrupt_inside_message_service_sets_waiting_approval() -> None:
+    from pathlib import Path
+
+    from felops.services.executor import Executor
+    from felops.services.policy import PolicyEngine
+    from tests.fakes.scripted_llm import ScriptedLLM, tool_step
+
+    class _NoCallConnector:
+        def __init__(self) -> None:
+            self.called = False
+
+        async def call(self, request, ctx):  # noqa: ANN001
+            self.called = True
+            raise AssertionError("Backend connector must not be called before approval")
+
+    root = Path(__file__).resolve().parents[3]
+    registry = ToolRegistry.from_files(
+        root / "fixtures" / "catalog" / "catalog.json",
+        root / "config" / "subagents",
+    )
+    connector = _NoCallConnector()
+    llm = ScriptedLLM(
+        [
+            tool_step(
+                "send_invoice",
+                {
+                    "invoice_number": "INV-2210",
+                    "amount": 349.0,
+                    "recipient_email": "sara.ali@example.com",
+                    "order_number": "#1042",
+                },
+                call_id="call_svc_apr",
+            )
+        ]
+    )
+    graph = build_graph(
+        llm=llm,
+        tool_registry=registry,
+        policy_evaluator=PolicyEngine(registry),
+        tool_executor=Executor(registry, connector),  # type: ignore[arg-type]
+    )
+    service = MessageService(graph, tool_registry=registry)
+    cfg = AgentConfig(
+        name="Support",
+        instructions=AgentInstructions(role="Help customers."),
+        tools=[AgentToolConfig(tool_id="send_invoice", requires_approval=True)],
+    )
+
+    job = await service.submit_message(
+        _make_command(
+            conversation_id="conv-real-int",
+            idempotency_key="idem-real-int",
+            content="Send invoice INV-2210 for 349 AED to sara.ali@example.com",
+            agent_config=cfg,
+        )
+    )
+    await _drain_tasks(service)
+
+    assert not connector.called
+    assert job.status is JobStatus.WAITING_APPROVAL
+    assert job.approval_id is not None
+    assert job.approval_id.startswith("apr_")
+    assert job.finished_at is None
+    events = list(service.event_bus._history[("ws-1", "conv-real-int")])
+    types = [e.type for e in events]
+    assert EventType.APPROVAL_REQUIRED in types
+    assert EventType.MESSAGE_FINAL in types
+    assert EventType.JOB_COMPLETED not in types
+    approval_ev = next(e for e in events if e.type is EventType.APPROVAL_REQUIRED)
+    assert approval_ev.data["approval_id"] == job.approval_id
+
+    with pytest.raises(ConversationBusy):
+        await service.submit_message(
+            _make_command(
+                conversation_id="conv-real-int",
+                idempotency_key="idem-real-int-2",
+                content="Hello again",
+                agent_config=cfg,
+            )
+        )

@@ -37,6 +37,7 @@ def _failure(handoff: HandoffReason) -> dict[str, Any]:
     return {
         "selected_tool_call": None,
         "policy_decision": None,
+        "approved_by": None,
         "handoff": handoff,
         "draft_answer": None,
         "citations": [],
@@ -63,7 +64,11 @@ def make_executor_node(
 
         has_started = False
         has_completed = False
-        initiated_by = "auto"
+        initiated_by = (
+            state.approved_by.strip()
+            if isinstance(state.approved_by, str) and state.approved_by.strip()
+            else "auto"
+        )
 
         def emit_live(event_type: EventType, data: dict[str, Any]) -> None:
             nonlocal has_started, has_completed
@@ -104,6 +109,7 @@ def make_executor_node(
         update: dict[str, Any] = {
             "selected_tool_call": None,
             "policy_decision": None,
+            "approved_by": None,
             "tool_calls": [*state.tool_calls, executed],
             "turn_tool_calls": [*state.turn_tool_calls, executed],
         }

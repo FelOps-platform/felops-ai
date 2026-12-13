@@ -1110,6 +1110,20 @@ def make_reasoner_node(
 
             llm_messages: list[LLMMessage] = [LLMMessage(role="system", content=system_prompt)]
             llm_messages.extend(_build_history_messages(state.messages, max_history_messages))
+            if (
+                has_succeeded_tool
+                and len(llm_messages) > 1
+                and llm_messages[-1].role == "assistant"
+            ):
+                llm_messages.append(
+                    LLMMessage(
+                        role="user",
+                        content=(
+                            "The approved action has now been executed. Reply to the customer "
+                            "in their language based on the verified tool result above."
+                        ),
+                    )
+                )
 
             llm_tools = (
                 tuple(

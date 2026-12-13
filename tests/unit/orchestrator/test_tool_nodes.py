@@ -409,3 +409,38 @@ async def test_executor_without_an_executor_or_conversation_fails_closed() -> No
     update = await make_executor_node(fake)(_allowed_state(conversation_id=" "))
     assert fake.calls == []
     assert update["handoff"] is HandoffReason.TOOL_FAILED
+
+
+@pytest.mark.asyncio
+async def test_executor_passes_approved_by_as_initiated_by_and_clears_on_all_exits() -> None:
+    fake = FakeExecutor(_ok({"status": "shipped"}))
+    update = await make_executor_node(fake)(_allowed_state(approved_by="  usr_approver_42  "))
+    assert fake.calls[0][2].initiated_by == "usr_approver_42"
+    assert update["approved_by"] is None
+
+    # Blank approved_by falls back to "auto".
+    fake_blank = FakeExecutor(_ok({"status": "shipped"}))
+    update_blank = await make_executor_node(fake_blank)(_allowed_state(approved_by="   "))
+    assert fake_blank.calls[0][2].initiated_by == "auto"
+    assert update_blank["approved_by"] is None
+
+    # Failed ToolResult clears approved_by.
+    failed = ToolResult(status="failed", error=ToolError(code="provider_error", message="boom"))
+    update_failed = await make_executor_node(FakeExecutor(failed))(
+        _allowed_state(approved_by="usr_approver_42")
+    )
+    assert update_failed["approved_by"] is None
+
+    # Exception clears approved_by and synthetic tool.completed carries initiated_by.
+    class CrashAfterStartExecutor:
+        async def execute(self, call, ctx, scope, *, emit=None):  # noqa: ANN001
+            if emit is not None:
+                emit(EventType.TOOL_STARTED, {"call_id": call.call_id})
+            raise RuntimeError("boom")
+
+    update_exc, custom = await _run_executor_graph(
+        CrashAfterStartExecutor(),
+        _allowed_state(approved_by="usr_approver_42"),
+    )
+    assert update_exc["approved_by"] is None
+    assert custom[1].data["initiated_by"] == "usr_approver_42"

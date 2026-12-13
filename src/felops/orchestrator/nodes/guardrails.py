@@ -42,6 +42,8 @@ def _reset_transient_state() -> dict[str, Any]:
         "tool_selection_error": None,
         "turn_tool_calls": [],
         "needs_clarification": False,
+        "active_approval_id": None,
+        "approved_by": None,
     }
 
 
