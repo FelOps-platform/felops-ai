@@ -13,6 +13,7 @@ if TYPE_CHECKING:
         make_checkpoint_serializer,
         setup_postgres_checkpointer,
     )
+    from felops.adapters.postgres.jobs import PostgresJobRepository
     from felops.adapters.postgres.migrations import (
         MIGRATION_ADVISORY_LOCK_KEY,
         Migration,
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from felops.adapters.postgres.pool import PostgresPool
 
 _POOL_EXPORTS = frozenset({"PostgresPool"})
+_JOBS_EXPORTS = frozenset({"PostgresJobRepository"})
 _MIGRATION_EXPORTS = frozenset(
     {
         "MIGRATION_ADVISORY_LOCK_KEY",
@@ -52,6 +54,7 @@ __all__ = [
     "MigrationChecksumError",
     "MigrationError",
     "PostgresConfig",
+    "PostgresJobRepository",
     "PostgresPool",
     "applied_migrations",
     "build_postgres_checkpointer",
@@ -70,6 +73,10 @@ def __getattr__(name: str) -> Any:
         from felops.adapters.postgres import pool
 
         return getattr(pool, name)
+    if name in _JOBS_EXPORTS:
+        from felops.adapters.postgres import jobs
+
+        return getattr(jobs, name)
     if name in _MIGRATION_EXPORTS:
         from felops.adapters.postgres import migrations
 
