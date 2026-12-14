@@ -344,7 +344,8 @@ class AgentState(TypedDict):
 | `reasoner` | Model Gateway (persona for `sub_agent_id`) | draft, `confidence`, next action |
 | `tool_selector` | Tool Registry `effective_for(agent_ref)` | `tool_calls` (args validated) |
 | `policy_check` | Policy Engine (allowlist = sub-agent's effective set) | decision per call |
-| `approval_gate` | `interrupt()` | `pending_approvals` |
+| `approval_request` | Tool Registry (`get`, `effective_for` guard), deterministic `effect_summary` template | `pending_approvals` (`PENDING`), `active_approval_id`, holding `messages` + `approval.required` / `message.final` ([ADR-0009](../adr/ADR-0009-two-node-approval-gate-interrupt.md)) |
+| `approval_gate` | `interrupt()`, Tool Registry (`effective_for`, `validate_args` on resume) | `pending_approvals` (resolved), `approved_by`, `approval.resolved`, refreshed `agent_config` / `effective_tools` |
 | `executor` | Executor | `tool_calls[].outcome` |
 | `responder` | Model Gateway, Prompt Registry | final message |
 | `memory_writer` | Memory | long-term facts, thread summary |
@@ -370,10 +371,12 @@ flowchart TD
   RE -->|"answer ready (confidence < τ sets handoff=low_confidence)"| RS
   TS --> PC[policy_check]
   PC -->|allow| EX[executor]
-  PC -->|require_approval| AG[approval_gate]
+  PC -->|require_approval| AR[approval_request]
   PC -->|deny| RS
+  AR -->|"pending approval saved"| AG[approval_gate]
+  AR -->|"precondition guard failed"| RS
   AG -->|approved| EX
-  AG -->|"rejected / expired"| RS
+  AG -->|"rejected / expired / revoked / tampered"| RS
   EX -->|"succeeded, steps remain"| PL
   EX -->|"succeeded, plan done"| RS
   EX -->|"failed (handoff=tool_failed)"| RS
@@ -396,15 +399,16 @@ flowchart TD
 | reasoner → tool_selector / responder | model requests a tool / answer ready |
 | reasoner → responder (`handoff=low_confidence`) | `confidence < τ` (per-agent) |
 | tool_selector → policy_check | always, one pass per call |
-| policy_check → executor / approval_gate / responder | allow / approval required / deny |
-| approval_gate → executor / responder | approved / rejected, expired, revoked authority, or tool removed from the effective set |
+| policy_check → executor / approval_request / responder | allow / approval required / deny |
+| approval_request → approval_gate / responder | pending approval committed / fail-closed precondition guard (e.g., catalog removal/deprecation race or missing state) |
+| approval_gate → executor / responder | approved & verified / rejected, expired, tampered params, revoked authority, or tool removed from the effective set |
 | executor → planner / responder | succeeded with steps left / plan done |
 | executor → responder (`handoff=tool_failed`) | execution failed |
 | responder → guardrails(out) → memory_writer → END | pass. On violation: regenerate once, then fixed safe fallback. |
 
 ### 6.5 Conditional routing
 
-1. **Approval pause and resume.** `policy_check` returns `require_approval`. `approval_gate` persists an immutable params snapshot, emits `approval.required`, and calls `interrupt()`. The job becomes `waiting_approval` and the run's background task ends. `POST /workspaces/{workspace_id}/approvals/{id}/decision` carries the current `agent_config` and starts a new background task that replaces the run's copy with it and resumes the thread with `Command(resume={decision, approver_id})`. On resume the gate checks `params_hash`, TTL and that the tool is still in the sub-agent's effective tool set before routing to `executor`.
+1. **Approval pause and resume ([ADR-0009](../adr/ADR-0009-two-node-approval-gate-interrupt.md)).** `policy_check` returns `require_approval` and routes to `approval_request`, which verifies its fail-closed preconditions, persists an immutable params snapshot, renders `effect_summary` from a deterministic template, emits `approval.required` and the localized holding `message.final`, and commits to the checkpointer once before handing off to `approval_gate`. `approval_gate` then calls `interrupt()` with zero pre-interrupt side effects so replay on `Command(resume=...)` never duplicates `approval.required` or resets TTL. The job becomes `waiting_approval` and locks the conversation. On resume (`POST /workspaces/{workspace_id}/approvals/{id}/decision`, Task 3.4, passing fresh `agent_config` and `Command(resume={decision, approver_id, ...})`), `approval_gate` verifies `decision`, `approver_id`, TTL, `params_hash`, and resume-time `agent_config` / effective tool set `E_s` / catalog / schema before emitting `approval.resolved` and routing to `executor` or `responder`.
 2. **Tool execution failure.** When the Backend returns a failure status (exhausted retries, provider error, or verification failure on the Backend), route to `responder` with `handoff=tool_failed`. Conversation mode becomes Assistance requested. The agent never claims success.
 3. **Low confidence.** `confidence < τ`, or a retrieval miss on a policy-sensitive topic, routes to `responder` with a handoff message. A human takes over with the plan, retrieved context and actions already taken attached.
 
@@ -489,11 +493,11 @@ Envelope: `{event_id, seq, ts, type, workspace_id, agent_id, sub_agent_id, conve
 | `config.warning` | tool registry | code (`unknown_tool` \| `tool_removed`), tool_ids[] |
 | `tool.started` | executor | call_id, tool_id, tool_version, action, integration, params_summary |
 | `tool.completed` | executor | call_id, status, result_summary, initiated_by (`auto` \| member id) |
-| `approval.required` | approval_gate | approval_id, action, integration, params, params_hash, effect_summary, expires_at |
+| `approval.required` | approval_request | approval_id, action, integration, params, params_hash, effect_summary, expires_at |
 | `approval.resolved` | approval_gate | approval_id, decision, approver_id |
 | `handoff.requested` | responder | reason |
 | `message.delta` | responder | text |
-| `message.final` | responder | message_id, text, citations[] |
+| `message.final` | responder, approval_request (holding reply) | message_id, text, citations[] |
 | `usage.recorded` | gateway, executor | tokens, cost, executions |
 | `error` | any | code, retryable, message |
 
@@ -523,8 +527,8 @@ Draft persistence ("Save draft") is backend-side. AI validation is stateless. Ag
 | 3 | Trace row "Looked up order · Shopify · Done" | `tool_selector` picks `Lookup order` from the sub-agent's effective set (Custom API, Shopify, `GET /orders/1042`). Policy: allow, no approval. Executor calls Backend `POST /internal/workspaces/{workspace_id}/tools/call`. | `tool.started`, `tool.completed` |
 | 4 | Agent: shipped, tracking #TRK8812 | Reasoner grounds the reply in the tool result. Output guardrails pass. | `message.delta`, `message.final` |
 | 5 | Sara: "send me the invoice" | New turn. Plan: `Send invoice` (QuickBooks), params invoice #, amount, recipient email. | `plan.created` |
-| 6 | Card: "Action is waiting for approval" with Approve / Reject. Trace row "Send invoice · QuickBooks · Pending". | `policy_check`: the allowlist rule passes, then the approval rule returns `require_approval`. Gate snapshots params, renders `effect_summary` from a deterministic template (never free LLM text), calls `interrupt()`. | `approval.required` |
-| 7 | Agent tells Sara an authorized member will approve | Responder emits the holding message. Job state `waiting_approval`. | `message.final` |
+| 6 | Card: "Action is waiting for approval" with Approve / Reject. Trace row "Send invoice · QuickBooks · Pending". | `policy_check`: the allowlist rule passes, then the approval rule returns `require_approval`. `approval_request` snapshots frozen params, renders `effect_summary` from a deterministic template (never free LLM text), emits `approval.required` and holding `message.final`; `approval_gate` calls `interrupt()`. | `approval.required` |
+| 7 | Agent tells Sara an authorized member will approve | `approval_request` commits the localized holding `message.final`; `MessageService` sets job state `waiting_approval`. | `message.final` |
 | 8 | Authorized member approves in Approvals | Backend checks the "Approve actions" permission, then calls `/workspaces/{workspace_id}/approvals/{id}/decision` with the current `agent_config`. Graph resumes. Gate verifies `params_hash`, TTL and effective-set membership. | `approval.resolved` |
 | 9 | Execution history shows "Invoice INV-2210 sent", initiated by the approver | Executor runs with the ledger key. `initiated_by` is the approver's id. | `tool.started`, `tool.completed` |
 | 10 | Trace shows Done | Backend verifies invoice creation and returns success with invoice details. Failure triggers §6.5 case 2. | `tool.completed` |
