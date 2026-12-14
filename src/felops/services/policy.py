@@ -11,9 +11,9 @@ Rules are evaluated in order:
 3. **Approval** — ``requires_approval`` is the user's per-(agent, tool) flag,
    delivered in ``agent_config.tools``.  It applies to every sub-agent that
    holds the tool and is checked *after* the allowlist, so removing a tool
-   also revokes its pending approvals (§4.1 inv. 2 and 5).  Callers must treat
-   ``REQUIRE_APPROVAL`` fail-closed (never executing the call) until
-   ``approval_gate`` (task 3.2) is wired.
+   also revokes its pending approvals (§4.1 inv. 2 and 5).  Graph routing
+   enforces ``REQUIRE_APPROVAL`` fail-closed through ``approval_request`` and
+   ``approval_gate`` before any tool execution.
 
 The AI repo adds no risk classification of its own.
 """

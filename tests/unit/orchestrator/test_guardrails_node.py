@@ -26,6 +26,8 @@ _EXPECTED_RESET = {
     "tool_selection_error": None,
     "turn_tool_calls": [],
     "needs_clarification": False,
+    "active_approval_id": None,
+    "approved_by": None,
 }
 
 
@@ -69,6 +71,8 @@ class TestStaleStateReset:
             handoff=HandoffReason.LOW_CONFIDENCE,
             guardrails_blocked=False,
             needs_clarification=True,
+            active_approval_id="apr_stale",
+            approved_by="usr_stale",
         )
         update = guardrails_in(stale)
         assert stale.locale == "ar"
@@ -81,6 +85,8 @@ class TestStaleStateReset:
         assert update["handoff"] is None
         assert update["guardrails_blocked"] is False
         assert update["needs_clarification"] is False
+        assert update["active_approval_id"] is None
+        assert update["approved_by"] is None
 
     def test_reset_lists_are_fresh_per_call(self):
         first = guardrails_in(_state())

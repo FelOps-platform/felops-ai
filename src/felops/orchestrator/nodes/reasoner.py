@@ -11,13 +11,14 @@ import json
 import logging
 import math
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langgraph.config import get_stream_writer
 from pydantic import ValidationError
 
+from felops.domain._freeze import unfreeze_value
 from felops.domain.agent import AgentRef, HandoffReason
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentConfig, AgentState
@@ -70,7 +71,9 @@ def _format_tool_use_instruction(effective_specs: Sequence[ToolSpec]) -> str:
         "When the customer asks for live account/order/case data or an action and an available "
         "tool matches with all required parameters already known, ALWAYS invoke that tool instead "
         "of answering from policy documents.\n"
-        "Only invoke tools from the available list above. NEVER call a tool named 'json' — "
+        "Only invoke tools from the available list above. Call at most one tool per response "
+        "(never emit parallel tool calls), and do not re-run a lookup that already succeeded "
+        "in this conversation. NEVER call a tool named 'json' — "
         "when you do not invoke an available tool, write the required JSON object directly as "
         "normal assistant text content.\n"
         "Never invent tool names, parameters or values; ask the customer for missing details "
@@ -92,7 +95,9 @@ _NO_LIVE_TOOLS_INSTRUCTION = (
 
 _TOOL_ONLY_INSTRUCTION = (
     "Answer or act for the customer using ONLY the conversation and the provided tools.\n"
-    "Only invoke tools from the provided tool list. NEVER call a tool named 'json' — "
+    "Only invoke tools from the provided tool list. Call at most one tool per response "
+    "(never emit parallel tool calls), and do not re-run a lookup that already succeeded in "
+    "this conversation. NEVER call a tool named 'json' — "
     "when returning JSON, write it directly as normal assistant text content.\n"
     "If an available tool can handle the request and every required parameter is known, "
     "call that tool.\n"
@@ -138,15 +143,6 @@ _TOOL_GROUNDING_INSTRUCTION = (
 )
 
 _MAX_TOOL_RESULT_CHARS = 8000
-
-
-def _unfreeze_json_value(value: Any) -> Any:
-    """Convert frozen provider containers back to plain JSON types."""
-    if isinstance(value, Mapping):
-        return {str(key): _unfreeze_json_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_unfreeze_json_value(item) for item in value]
-    return value
 
 
 def _effective_tool_specs(
@@ -204,7 +200,7 @@ def _proposed_tool_call_update(
     if not isinstance(tool_call.name, str) or not tool_call.name.strip():
         logger.warning("reasoner ignored tool call with blank tool name")
         return _no_answer(task_decline=False, clear_proposal=clear_proposal)
-    arguments = _unfreeze_json_value(tool_call.arguments)
+    arguments = unfreeze_value(tool_call.arguments)
     if not isinstance(arguments, dict):
         logger.warning("reasoner ignored tool call with non-object arguments")
         return _no_answer(task_decline=False, clear_proposal=clear_proposal)
@@ -1110,6 +1106,20 @@ def make_reasoner_node(
 
             llm_messages: list[LLMMessage] = [LLMMessage(role="system", content=system_prompt)]
             llm_messages.extend(_build_history_messages(state.messages, max_history_messages))
+            if (
+                has_succeeded_tool
+                and len(llm_messages) > 1
+                and llm_messages[-1].role == "assistant"
+            ):
+                llm_messages.append(
+                    LLMMessage(
+                        role="user",
+                        content=(
+                            "The approved action has now been executed. Reply to the customer "
+                            "in their language based on the verified tool result above."
+                        ),
+                    )
+                )
 
             llm_tools = (
                 tuple(

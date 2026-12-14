@@ -544,3 +544,46 @@ def test_duplicate_tool_call_reply_uses_the_prior_successful_result() -> None:
     assert "authorized" not in text.lower()
     assert "shipped" in text
     assert "TRK8812" in text
+
+
+def test_deny_approval_reasons_en_and_ar() -> None:
+    """DENY reasons for approval outcomes reply EN and AR without a handoff."""
+    node = make_responder_node(llm_configured=True)
+    cases = [
+        ("approval_rejected", "rejected", "رفض"),
+        ("approval_expired", "expired", "صلاحية"),
+        ("approval_tool_revoked", "no longer authorized", "لم يعد"),
+        ("approval_params_mismatch", "could not be verified", "معاملات"),
+        ("approval_invalid_resume", "rejected", "رفض"),
+        (
+            "approval_invalid_resume_config",
+            "configuration could not be verified",
+            "إعدادات المساعد",
+        ),
+    ]
+    for reason, en_fragment, ar_fragment in cases:
+        en_result = node(
+            _state(
+                messages=[HumanMessage(content="Please do the action")],
+                policy_decision=Decision(
+                    decision=PolicyDecision.DENY, reason=reason
+                ),
+            )
+        )
+        en_text, en_citations = _assert_contract(en_result)
+        assert en_fragment in en_text.lower()
+        assert en_citations == []
+        _assert_no_handoff_event(en_result)
+
+        ar_result = node(
+            _state(
+                messages=[HumanMessage(content="نفذ الإجراء المطلوب")],
+                policy_decision=Decision(
+                    decision=PolicyDecision.DENY, reason=reason
+                ),
+            )
+        )
+        ar_text, ar_citations = _assert_contract(ar_result)
+        assert ar_fragment in ar_text
+        assert ar_citations == []
+        _assert_no_handoff_event(ar_result)

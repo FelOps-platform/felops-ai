@@ -77,9 +77,15 @@ async def submit_message(
         # Return the same job_id — not an error (§7.1 contract).
         return SubmitMessageResponse(job_id=exc.existing_job.job_id)
     except ConversationBusy as exc:
+        if exc.existing_job is not None:
+            detail = f"A job is already running on this conversation: {exc.existing_job.job_id}"
+        elif exc.approval_id is not None:
+            detail = f"Conversation is waiting for approval: {exc.approval_id}"
+        else:
+            detail = "Conversation already has an active or pending job."
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"A job is already running on this conversation: {exc.existing_job.job_id}",
+            detail=detail,
         ) from exc
 
     return SubmitMessageResponse(job_id=job.job_id)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -15,6 +16,8 @@ from felops.domain.policy import PolicyDecision
 from felops.domain.state import STATE_TYPES, AgentState
 from felops.domain.workspace import make_thread_id
 from felops.orchestrator.nodes import (
+    make_approval_gate_node,
+    make_approval_request_node,
     make_executor_node,
     make_guardrails_in_node,
     make_policy_check_node,
@@ -36,8 +39,22 @@ def _after_reasoner(state: AgentState) -> str:
 
 
 def _after_policy_check(state: AgentState) -> str:
-    # REQUIRE_APPROVAL fails closed to the responder until approval_gate
-    # (task 3.2) exists; only an explicit ALLOW on a selected call executes.
+    decision = state.policy_decision
+    if decision is not None and state.selected_tool_call is not None:
+        if decision.decision is PolicyDecision.ALLOW:
+            return "executor"
+        if decision.decision is PolicyDecision.REQUIRE_APPROVAL:
+            return "approval_request"
+    return "responder"
+
+
+def _after_approval_request(state: AgentState) -> str:
+    if state.active_approval_id is not None and state.selected_tool_call is not None:
+        return "approval_gate"
+    return "responder"
+
+
+def _after_approval_gate(state: AgentState) -> str:
     decision = state.policy_decision
     if (
         decision is not None
@@ -66,6 +83,8 @@ def build_graph(
     confidence_threshold: float = 0.55,
     retrieval_k: int = 5,
     max_tool_steps: int = 1,
+    approval_ttl_seconds: float = 86_400.0,
+    clock: Callable[[], datetime] | None = None,
     guardrails_block_predicate: Callable[[str], bool] | None = None,
 ) -> CompiledStateGraph:
     """Compile Graph v2 with optional application-provided adapters.
@@ -98,6 +117,18 @@ def build_graph(
     )
     builder.add_node("tool_selector", make_tool_selector_node(tool_registry))
     builder.add_node("policy_check", make_policy_check_node(policy_evaluator))
+    builder.add_node(
+        "approval_request",
+        make_approval_request_node(
+            tool_registry,
+            approval_ttl_seconds=approval_ttl_seconds,
+            clock=clock,
+        ),
+    )
+    builder.add_node(
+        "approval_gate",
+        make_approval_gate_node(tool_registry, clock=clock),
+    )
     builder.add_node("executor", make_executor_node(tool_executor))
     builder.add_node("responder", make_responder_node(llm_configured=llm is not None))
 
@@ -132,6 +163,20 @@ def build_graph(
     builder.add_conditional_edges(
         "policy_check",
         _after_policy_check,
+        {
+            "executor": "executor",
+            "approval_request": "approval_request",
+            "responder": "responder",
+        },
+    )
+    builder.add_conditional_edges(
+        "approval_request",
+        _after_approval_request,
+        {"approval_gate": "approval_gate", "responder": "responder"},
+    )
+    builder.add_conditional_edges(
+        "approval_gate",
+        _after_approval_gate,
         {"executor": "executor", "responder": "responder"},
     )
     builder.add_conditional_edges(

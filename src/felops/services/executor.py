@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -42,6 +41,7 @@ from felops.domain.tools import (
     ToolResult,
     ToolSpec,
     mock_preview_write,
+    render_template,
 )
 from felops.domain.workspace import WorkspaceContext
 from felops.ports.connector import Connector
@@ -303,32 +303,14 @@ def _preflight_failure(
     )
 
 
-_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
-
-
-def _render(template: str | None, values: Mapping[str, Any]) -> str:
-    """Substitute flat ``{field}`` placeholders and leave everything else.
-
-    Templates are backend-owned strings, so dotted paths, indexing and format
-    specs are not evaluated: they stay literal instead of reaching into Python
-    objects or raising after a side-effecting call has already run.
-    """
-    if not template:
-        return ""
-    return _PLACEHOLDER.sub(
-        lambda match: (
-            str(values[match.group(1)])
-            if match.group(1) in values
-            else match.group(0)
-        ),
-        template,
-    )
+# Keep the prior private name available to existing callers and tests.
+_render = render_template
 
 
 def _params_summary(spec: ToolSpec, arguments: Mapping[str, Any]) -> str:
     """Render the effect template, or list read-only arguments deterministically."""
     if spec.effect_summary:
-        return _render(spec.effect_summary, arguments)
+        return render_template(spec.effect_summary, arguments)
     return ", ".join(f"{key}={value}" for key, value in sorted(arguments.items()))
 
 
@@ -336,8 +318,8 @@ def _summary(spec: ToolSpec, result: ToolResult) -> str:
     if result.status == "succeeded":
         data = result.data or {}
         if data.get("mocked") is True and spec.effect_summary:
-            return f"[Preview] {_render(spec.effect_summary, data)}"
-        return _render(spec.result_summary, data)
+            return f"[Preview] {render_template(spec.effect_summary, data)}"
+        return render_template(spec.result_summary, data)
     return result.error.message if result.error is not None else ""
 
 

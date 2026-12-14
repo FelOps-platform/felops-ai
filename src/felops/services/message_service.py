@@ -23,9 +23,10 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -37,7 +38,7 @@ from langgraph.graph.state import CompiledStateGraph
 from felops.domain.agent import DEFAULT_AUDIENCE, DEFAULT_SUB_AGENT_ID
 from felops.domain.events import EventType
 from felops.domain.job import Job, JobSender, JobStatus, JobType
-from felops.domain.state import AgentConfig, TraceEvent
+from felops.domain.state import AgentConfig, ApprovalStatus, TraceEvent
 from felops.domain.workspace import WorkspaceContext, make_thread_id, workspace_ctx_var
 from felops.ports.tools import ToolRegistryPort
 from felops.services.event_bus import EventBus
@@ -64,6 +65,22 @@ def _is_retryable(exc: BaseException) -> bool:
     return isinstance(exc, _TRANSIENT_ERRORS)
 
 
+def _extract_interrupt_approval_id(interrupts: Any) -> str | None:
+    if isinstance(interrupts, Mapping):
+        items: Sequence[Any] = (interrupts,)
+    elif isinstance(interrupts, Sequence) and not isinstance(interrupts, (str, bytes)):
+        items = interrupts
+    else:
+        items = (interrupts,)
+    for item in items:
+        value = getattr(item, "value", item)
+        if isinstance(value, Mapping):
+            raw_id = value.get("approval_id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                return raw_id.strip()
+    return None
+
+
 @dataclass(frozen=True)
 class SubmitMessageCommand:
     """All inputs needed to submit an interactive message."""
@@ -88,14 +105,35 @@ class DuplicateIdempotencyKey(Exception):
 
 
 class ConversationBusy(Exception):
-    """Raised when a job is already running on the conversation."""
+    """Raised when a job is active or paused waiting for approval on the conversation."""
 
-    def __init__(self, existing_job: Job) -> None:
+    def __init__(
+        self,
+        existing_job: Job | None = None,
+        *,
+        conversation_id: str | None = None,
+        approval_id: str | None = None,
+    ) -> None:
         self.existing_job = existing_job
-        super().__init__(
-            f"Conversation {existing_job.conversation_id} already has "
-            f"a running job: {existing_job.job_id}"
+        self.conversation_id = (
+            existing_job.conversation_id if existing_job is not None else conversation_id or ""
         )
+        self.approval_id = (
+            approval_id
+            if approval_id is not None
+            else (existing_job.approval_id if existing_job is not None else None)
+        )
+        if existing_job is not None:
+            message = (
+                f"Conversation {existing_job.conversation_id} already has "
+                f"a running job: {existing_job.job_id}"
+            )
+        else:
+            message = (
+                f"Conversation {self.conversation_id} is waiting for approval: "
+                f"{self.approval_id or 'pending'}"
+            )
+        super().__init__(message)
 
 
 class MessageService:
@@ -133,11 +171,43 @@ class MessageService:
         """Look up a job by workspace and id. Used by GET /jobs/{id} (task 3.5)."""
         return self._jobs.get((workspace_id, job_id))
 
+    async def _pending_checkpoint_approval(self, thread_config: RunnableConfig) -> str | None:
+        """Return a pending ``approval_id`` if *thread_config* is paused at an approval gate."""
+        if getattr(self._graph, "checkpointer", None) is None:
+            return None
+        aget_state = getattr(self._graph, "aget_state", None)
+        if not inspect.iscoroutinefunction(aget_state):
+            return None
+        snapshot = await aget_state(thread_config)
+        if snapshot is None:
+            return None
+
+        interrupts: list[Any] = list(getattr(snapshot, "interrupts", None) or ())
+        for task in getattr(snapshot, "tasks", None) or ():
+            interrupts.extend(getattr(task, "interrupts", None) or ())
+        approval_id = _extract_interrupt_approval_id(interrupts)
+        if approval_id is not None:
+            return approval_id
+
+        next_nodes = getattr(snapshot, "next", None)
+        values = getattr(snapshot, "values", None)
+        if next_nodes and isinstance(values, Mapping):
+            active_id = values.get("active_approval_id")
+            if isinstance(active_id, str) and active_id.strip():
+                for item in values.get("pending_approvals") or ():
+                    if (
+                        getattr(item, "approval_id", None) == active_id
+                        and getattr(item, "status", None) is ApprovalStatus.PENDING
+                    ):
+                        return active_id
+        return None
+
     async def submit_message(self, command: SubmitMessageCommand) -> Job:
         """Submit a new message for processing.
 
         Raises DuplicateIdempotencyKey if the key was already seen in this workspace.
-        Raises ConversationBusy if a non-terminal job exists on the conversation.
+        Raises ConversationBusy if a non-terminal job exists or the thread is paused in
+        ``waiting_approval`` on its persisted checkpoint.
         """
         # 1. Idempotency check
         ledger_key = (command.workspace.workspace_id, command.idempotency_key)
@@ -145,8 +215,28 @@ class MessageService:
         if existing is not None:
             raise DuplicateIdempotencyKey(existing)
 
-        # 2. One-job-per-conversation check (only non-terminal jobs are in _active_jobs)
+        # 2. One-job-per-conversation check (in-memory slot + persisted checkpoint guard)
         conv_key = (command.workspace.workspace_id, command.conversation_id)
+        active = self._active_jobs.get(conv_key)
+        if active is not None:
+            raise ConversationBusy(active)
+
+        thread_config: RunnableConfig = {
+            "configurable": {
+                "thread_id": make_thread_id(command.workspace.workspace_id, command.conversation_id)
+            }
+        }
+        paused_approval_id = await self._pending_checkpoint_approval(thread_config)
+        if paused_approval_id is not None:
+            raise ConversationBusy(
+                conversation_id=command.conversation_id,
+                approval_id=paused_approval_id,
+            )
+
+        # Re-check in-memory guards after awaiting checkpointer state to prevent races.
+        existing = self._idempotency_ledger.get(ledger_key)
+        if existing is not None:
+            raise DuplicateIdempotencyKey(existing)
         active = self._active_jobs.get(conv_key)
         if active is not None:
             raise ConversationBusy(active)
@@ -191,11 +281,6 @@ class MessageService:
             "effective_tools": effective_tools,
             "messages": [HumanMessage(content=command.content)],
         }
-        thread_config: RunnableConfig = {
-            "configurable": {
-                "thread_id": make_thread_id(command.workspace.workspace_id, command.conversation_id)
-            }
-        }
         # The background task gets its own context with the workspace bound.
         task_context = contextvars.copy_context()
         task_context.run(workspace_ctx_var.set, command.workspace)
@@ -221,6 +306,8 @@ class MessageService:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         for job in list(self._active_jobs.values()):
+            if job.status is JobStatus.WAITING_APPROVAL:
+                continue
             self._finish(job, JobStatus.FAILED, ERROR_CANCELLED)
 
     def _finish(self, job: Job, status: JobStatus, error: str | None = None) -> None:
@@ -261,9 +348,11 @@ class MessageService:
     ) -> None:
         """Background task that runs the LangGraph graph for one job.
 
+        On approval interrupt, sets ``WAITING_APPROVAL`` immediately and returns
+        without calling ``_finish`` so the conversation slot stays locked until
+        Task 3.4 ``resume_job()`` resumes or expires the run.
+
         Future extension points:
-          - Task 3.4: when the run pauses for approval, set WAITING_APPROVAL and
-            return WITHOUT calling _finish (the slot must stay occupied).
           - Task 3.10: call webhook sender for job.completed here.
         """
         job.status = JobStatus.RUNNING
@@ -277,12 +366,27 @@ class MessageService:
         try:
             streamed = False
             final_published = False
+            paused_approval_id: str | None = None
             async for mode, payload in self._graph.astream(
                 turn_input,
                 config=thread_config,
                 stream_mode=["updates", "custom"],
             ):
                 if mode == "updates":
+                    if isinstance(payload, dict) and payload.get("__interrupt__"):
+                        approval_id = _extract_interrupt_approval_id(payload["__interrupt__"])
+                        if approval_id is not None:
+                            paused_approval_id = approval_id
+                            job.status = JobStatus.WAITING_APPROVAL
+                            job.approval_id = approval_id
+                        else:
+                            logger.warning(
+                                "Job %s hit non-approval interrupt "
+                                "(workspace=%s, conversation=%s).",
+                                job.job_id,
+                                job.workspace_id,
+                                job.conversation_id,
+                            )
                     final_published = (
                         self._emit_node_updates(
                             job,
@@ -324,7 +428,8 @@ class MessageService:
                         )
                         streamed = True
         except asyncio.CancelledError:
-            self._finish(job, JobStatus.FAILED, ERROR_CANCELLED)
+            if paused_approval_id is None:
+                self._finish(job, JobStatus.FAILED, ERROR_CANCELLED)
             raise
         except Exception as exc:
             logger.exception(
@@ -345,6 +450,17 @@ class MessageService:
                 sub_agent_id,
             )
         else:
+            if paused_approval_id is not None:
+                job.status = JobStatus.WAITING_APPROVAL
+                job.approval_id = paused_approval_id
+                logger.info(
+                    "Job %s paused waiting for approval %s (workspace=%s, conversation=%s).",
+                    job.job_id,
+                    job.approval_id,
+                    job.workspace_id,
+                    job.conversation_id,
+                )
+                return
             if job.status is JobStatus.RUNNING:
                 self._finish(job, JobStatus.DONE)
             if job.status is JobStatus.DONE and final_published:
@@ -366,8 +482,8 @@ class MessageService:
         streamed: bool = False,
     ) -> bool:
         final_published = False
-        for node_output in update.values():
-            if not isinstance(node_output, dict):
+        for node_name, node_output in update.items():
+            if node_name == "__interrupt__" or not isinstance(node_output, dict):
                 continue
             for trace_event in node_output.get("execution_trace") or ():
                 if not isinstance(trace_event, TraceEvent):

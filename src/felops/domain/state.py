@@ -181,6 +181,8 @@ class AgentState(BaseModel):
     # tool_calls is the cross-turn history of executed calls on the thread.
     tool_calls: list[ToolCall] = Field(default_factory=list)
     pending_approvals: list[Approval] = Field(default_factory=list)
+    active_approval_id: str | None = None
+    approved_by: str | None = None
 
     # Graph v2 per-turn tool pipeline channels (reset by guardrails_in each turn):
     # reasoner -> proposed_tool_call -> tool_selector -> selected_tool_call

@@ -312,6 +312,7 @@ def init_container(
         policy_evaluator=resolved_policy if tools_wired else None,
         tool_executor=resolved_executor if tools_wired else None,
         max_tool_steps=resolved_settings.tools.max_steps,
+        approval_ttl_seconds=resolved_settings.tools.approval_ttl_seconds,
     )
     if graph.checkpointer is None:
         raise RuntimeError("Graph was built without a checkpointer.")

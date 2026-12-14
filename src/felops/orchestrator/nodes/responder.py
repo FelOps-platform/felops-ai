@@ -20,27 +20,23 @@ Import rule: only ``felops.domain`` and ``felops.ports`` (plus ``langchain_core`
 from __future__ import annotations
 
 import json
-import re
 import uuid
 from collections.abc import Callable
 from typing import Any
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage
 
 from felops.domain.agent import HandoffReason
 from felops.domain.events import EventType
 from felops.domain.policy import PolicyDecision
 from felops.domain.state import AgentState, TraceEvent
-from felops.orchestrator.nodes._message_utils import content_to_text, latest_human_text
+from felops.orchestrator.nodes._message_utils import (
+    is_arabic_conversation,
+    latest_human_text,
+)
 
 # P0 canned reply — preserved when LLM is not configured and no draft/fallback applies.
 CANNED_REPLY = "I received your message. (stub reply — LLM not wired yet)"
-
-_ARABIC_SCRIPT_RE = re.compile(r"[\u0600-\u06FF]")
-_LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
-# Match bare alphanumeric reference IDs (e.g., TRK8812, INV-2210, CASE-5512) so a
-# script-neutral ID follow-up does not flip an Arabic thread into English replies.
-_REFERENCE_ID_RE = re.compile(r"(?<!\w)#?[A-Za-z]{1,6}[-_#]?\d[\w-]*\b")
 
 _MESSAGES: dict[str, dict[str, str]] = {
     "blocked": {
@@ -129,6 +125,39 @@ _MESSAGES: dict[str, dict[str, str]] = {
             "هل يمكنك التحقق ومشاركة التفاصيل الصحيحة؟"
         ),
     },
+    "approval_rejected": {
+        "en": "The requested action was rejected and will not be executed.",
+        "ar": "تم رفض الإجراء المطلوب ولن يتم تنفيذه.",
+    },
+    "approval_expired": {
+        "en": (
+            "The approval request has expired, so this action was not executed. "
+            "Please submit a new request if you still need it."
+        ),
+        "ar": (
+            "انتهت صلاحية طلب الموافقة، لذا لم يتم تنفيذ هذا الإجراء. "
+            "يُرجى إرسال طلب جديد إذا كنت لا تزال بحاجة إليه."
+        ),
+    },
+    "approval_tool_revoked": {
+        "en": (
+            "This action is no longer authorized for this agent and could not be executed."
+        ),
+        "ar": "لم يعد هذا الإجراء مخولًا لهذا المساعد ولا يمكن تنفيذه.",
+    },
+    "approval_params_mismatch": {
+        "en": (
+            "The action parameters could not be verified, so it was stopped for safety."
+        ),
+        "ar": "تعذر التحقق من معاملات الإجراء، لذا تم إيقافه حفاظًا على السلامة.",
+    },
+    "approval_invalid_resume_config": {
+        "en": (
+            "The updated agent configuration could not be verified, "
+            "so this action was not executed."
+        ),
+        "ar": "تعذر التحقق من إعدادات المساعد المحدّثة، لذا لم يتم تنفيذ هذا الإجراء.",
+    },
     "clarification": {
         "en": "Could you please share what you need help with today?",
         "ar": "هل يمكنك توضيح كيف يمكنني مساعدتك اليوم؟",
@@ -138,25 +167,6 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "ar": "مرحبًا! كيف يمكنني مساعدتك اليوم؟",
     },
 }
-
-
-def _is_arabic_conversation(state: AgentState) -> bool:
-    """Detect Arabic from the latest human turn, falling back to earlier turns.
-
-    A short script-neutral reply such as an order number (``#1042``) carries no
-    language signal, so earlier human turns decide before defaulting to English.
-    """
-    for message in reversed(state.messages):
-        if not isinstance(message, HumanMessage):
-            continue
-        text = content_to_text(message.content, separator="\n")
-        if _ARABIC_SCRIPT_RE.search(text):
-            return True
-        stripped_ids = _REFERENCE_ID_RE.sub("", text)
-        if _LATIN_LETTER_RE.search(stripped_ids):
-            return False
-    locale = state.locale.lower()
-    return locale == "ar" or locale.startswith("ar-")
 
 
 def _tool_succeeded(state: AgentState) -> bool:
@@ -179,13 +189,25 @@ def _localized(key: str, *, is_arabic: bool) -> str:
     return _MESSAGES[key][lang]
 
 
+# Map DENY reasons to reply keys; unlisted reasons fall back to "tool_denied".
+_DENY_REASON_TO_KEY: dict[str, str] = {
+    "approval_rejected": "approval_rejected",
+    "approval_expired": "approval_expired",
+    "approval_tool_revoked": "approval_tool_revoked",
+    "approval_params_mismatch": "approval_params_mismatch",
+    "approval_invalid_resume": "approval_rejected",
+    "approval_invalid_resume_config": "approval_invalid_resume_config",
+    "invalid_arguments": "tool_invalid_args",
+}
+
+
 def _select_reply(
     state: AgentState,
     *,
     llm_configured: bool,
 ) -> tuple[str, list[dict[str, Any]]]:
     human_text = latest_human_text(state, separator="\n")
-    is_arabic = _is_arabic_conversation(state)
+    is_arabic = is_arabic_conversation(state)
 
     if state.guardrails_blocked:
         return _localized("blocked", is_arabic=is_arabic), []
@@ -215,7 +237,7 @@ def _select_reply(
                 if result:
                     return _localized("duplicate_tool_result", is_arabic=is_arabic) + result, []
                 return _localized("low_confidence", is_arabic=is_arabic), []
-            key = "tool_invalid_args" if decision.reason == "invalid_arguments" else "tool_denied"
+            key = _DENY_REASON_TO_KEY.get(decision.reason or "", "tool_denied")
             return _localized(key, is_arabic=is_arabic), []
 
     if state.route == "task" and not _tool_succeeded(state) and not state.needs_clarification:
@@ -260,7 +282,7 @@ def make_responder_node(
             and text
             == _localized(
                 "low_confidence",
-                is_arabic=_is_arabic_conversation(state),
+                is_arabic=is_arabic_conversation(state),
             )
         )
         handoff = (

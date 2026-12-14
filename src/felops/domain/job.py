@@ -70,6 +70,7 @@ class Job(BaseModel):
         created_at:      When the job was created.
         finished_at:     When the job reached a terminal state (done/failed).
         error:           Error message if status is 'failed'.
+        approval_id:     Approval associated with this job, if any.
     """
 
     job_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
@@ -88,3 +89,4 @@ class Job(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     finished_at: datetime | None = None
     error: str | None = None
+    approval_id: str | None = None
