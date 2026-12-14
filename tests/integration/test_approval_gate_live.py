@@ -44,7 +44,7 @@ from felops.domain.workspace import WorkspaceContext, make_thread_id
 from felops.orchestrator.graph import build_graph, make_thread_config
 from felops.ports.llm import LLMProvider
 from felops.services.executor import Executor
-from felops.services.message_service import ConversationBusy, SubmitMessageCommand
+from felops.services.message_service import ConversationBusy, MessageService, SubmitMessageCommand
 from felops.services.policy import PolicyEngine
 from felops.services.tool_registry import ToolRegistry
 from tests.fakes.scripted_llm import ScriptedLLM, answer_step, tool_step
@@ -949,6 +949,33 @@ async def test_message_service_waiting_approval_and_sse_envelopes_with_postgres_
             assert job.approval_id == wire["data"]["approval_id"]
             assert job.finished_at is None
             assert job.error is None
+
+            # Simulate restart: a fresh MessageService with empty _active_jobs must
+            # still reject a new turn on the paused Postgres checkpoint.
+            restarted_service = MessageService(
+                container.graph,
+                tool_registry=container.tool_registry,
+            )
+            with pytest.raises(ConversationBusy) as restarted_exc:
+                await restarted_service.submit_message(
+                    SubmitMessageCommand(
+                        workspace=WorkspaceContext(workspace_id=workspace_id),
+                        conversation_id=conversation_id,
+                        idempotency_key=f"idem-restarted-busy-{uuid.uuid4().hex[:8]}",
+                        agent_id=agent_id,
+                        channel="widget",
+                        content="Turn after restart while approval is pending",
+                        locale="en",
+                        sender=None,
+                        agent_config=agent_config,
+                    )
+                )
+            assert restarted_exc.value.existing_job is None
+            assert restarted_exc.value.approval_id == wire["data"]["approval_id"]
+            paused_snap = await container.graph.aget_state(
+                make_thread_config(workspace_id, conversation_id)
+            )
+            assert paused_snap.values["active_approval_id"] == wire["data"]["approval_id"]
     finally:
         try:
             await _shutdown_container(container)

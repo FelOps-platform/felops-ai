@@ -273,7 +273,7 @@ Authorization: Bearer <BACKEND_IDENTITY_TOKEN>
 - **Rejected:** the AI Service executes nothing and replies that the action was stopped.
 - If the tool was removed from the agent, or the approval expired, the AI Service does not run it and replies accordingly.
 
-In every case the AI Service emits `approval.resolved`, then the assistant message as `message.final` (§3.4). The Backend stores the message.
+In every case the AI Service emits `approval.resolved` (`decision`: `approved | rejected | expired`), then the assistant message as `message.final` (§3.4). The Backend stores the message.
 
 ## 6. Knowledge ingestion
 
@@ -402,7 +402,7 @@ Envelope:
 | `tool.started` | call_id, tool_id, tool_version, action, integration, params_summary |
 | `tool.completed` | call_id, status, result_summary, initiated_by (`auto` \| member id) |
 | `approval.required` | approval_id, action, integration, params, params_hash, effect_summary, expires_at |
-| `approval.resolved` | approval_id, decision, approver_id |
+| `approval.resolved` | approval_id, decision (`approved` \| `rejected` \| `expired`), approver_id |
 | `handoff.requested` | reason |
 | `message.delta` | text |
 | `message.final` | message_id, text, citations[] |

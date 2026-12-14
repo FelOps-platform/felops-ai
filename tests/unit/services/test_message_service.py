@@ -1370,3 +1370,114 @@ async def test_interrupt_followed_by_cancellation_preserves_waiting_approval() -
     assert job.error is None
     assert job.finished_at is None
     assert service._active_jobs[("ws-1", "conv-cancel-race")] is job
+
+
+@pytest.mark.asyncio
+async def test_non_approval_interrupt_does_not_lock_job_in_waiting_approval() -> None:
+    from langgraph.types import Interrupt
+
+    other_interrupt = Interrupt(value={"kind": "human_input"}, id="int-non-approval")
+    service, graph = _make_service_graph(
+        _stream_updates({"__interrupt__": (other_interrupt,)})
+    )
+    job = await _submit(
+        service, graph, conversation_id="conv-non-apr", idempotency_key="idem-non-apr"
+    )
+    await _drain_tasks(service)
+
+    assert job.status is JobStatus.DONE
+    assert job.approval_id is None
+    assert ("ws-1", "conv-non-apr") not in service._active_jobs
+
+
+@pytest.mark.asyncio
+async def test_fresh_message_service_after_restart_blocks_new_turn_and_preserves_resume() -> None:
+    from pathlib import Path
+
+    from langgraph.types import Command
+
+    from felops.domain.tools import ToolResult
+    from felops.orchestrator.graph import make_thread_config
+    from felops.services.executor import Executor
+    from felops.services.policy import PolicyEngine
+    from tests.fakes.scripted_llm import ScriptedLLM, answer_step, tool_step
+
+    class _RecordingConnector:
+        def __init__(self) -> None:
+            self.calls: list[tuple[object, object]] = []
+
+        async def call(self, request, ctx):  # noqa: ANN001
+            self.calls.append((request, ctx))
+            return ToolResult(status="succeeded", data={"invoice_id": "INV-2210", "status": "sent"})
+
+    root = Path(__file__).resolve().parents[3]
+    registry = ToolRegistry.from_files(
+        root / "fixtures" / "catalog" / "catalog.json",
+        root / "config" / "subagents",
+    )
+    connector = _RecordingConnector()
+    llm = ScriptedLLM(
+        [
+            tool_step(
+                "send_invoice",
+                {
+                    "invoice_number": "INV-2210",
+                    "amount": 349.0,
+                    "recipient_email": "sara.ali@example.com",
+                    "order_number": "#1042",
+                },
+                call_id="call_restart_guard",
+            ),
+            answer_step("Invoice INV-2210 has been sent."),
+        ]
+    )
+    graph = build_graph(
+        llm=llm,
+        tool_registry=registry,
+        policy_evaluator=PolicyEngine(registry),
+        tool_executor=Executor(registry, connector),  # type: ignore[arg-type]
+    )
+    cfg = AgentConfig(
+        name="Support",
+        instructions=AgentInstructions(role="Help customers."),
+        tools=[AgentToolConfig(tool_id="send_invoice", requires_approval=True)],
+    )
+
+    service1 = MessageService(graph, tool_registry=registry)
+    job1 = await service1.submit_message(
+        _make_command(
+            conversation_id="conv-restart-guard",
+            idempotency_key="idem-restart-1",
+            content="Send invoice INV-2210",
+            agent_config=cfg,
+        )
+    )
+    await _drain_tasks(service1)
+    assert job1.status is JobStatus.WAITING_APPROVAL
+    assert job1.approval_id is not None
+    assert connector.calls == []
+
+    # Simulate process restart: new MessageService with empty _active_jobs on the same checkpointer.
+    service2 = MessageService(graph, tool_registry=registry)
+    with pytest.raises(ConversationBusy) as exc_info:
+        await service2.submit_message(
+            _make_command(
+                conversation_id="conv-restart-guard",
+                idempotency_key="idem-restart-2",
+                content="Another customer message after restart",
+                agent_config=cfg,
+            )
+        )
+    assert exc_info.value.existing_job is None
+    assert exc_info.value.approval_id == job1.approval_id
+    assert connector.calls == []
+
+    # Checkpoint interrupt must still be intact so approval resume succeeds.
+    thread_cfg = make_thread_config("ws-1", "conv-restart-guard")
+    resumed = await graph.ainvoke(
+        Command(resume={"decision": "approved", "approver_id": "usr_after_restart"}),
+        config=thread_cfg,
+    )
+    assert len(connector.calls) == 1
+    assert resumed["pending_approvals"][0].status.value == "approved"
+    assert "INV-2210" in resumed["messages"][-1].content

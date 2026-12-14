@@ -328,6 +328,8 @@ class AgentState(TypedDict):
     retrieved_context: list[RetrievedChunk]
     tool_calls: list[ToolCall]            # proposed + executed, with params_hash; idem_key on every call
     pending_approvals: list[Approval]
+    active_approval_id: str | None
+    approved_by: str | None
     execution_trace: Annotated[list[TraceEvent], operator.add]
     confidence: float
     handoff: HandoffReason | None

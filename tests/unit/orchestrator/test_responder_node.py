@@ -555,6 +555,11 @@ def test_deny_approval_reasons_en_and_ar() -> None:
         ("approval_tool_revoked", "no longer authorized", "لم يعد"),
         ("approval_params_mismatch", "could not be verified", "معاملات"),
         ("approval_invalid_resume", "rejected", "رفض"),
+        (
+            "approval_invalid_resume_config",
+            "configuration could not be verified",
+            "إعدادات المساعد",
+        ),
     ]
     for reason, en_fragment, ar_fragment in cases:
         en_result = node(

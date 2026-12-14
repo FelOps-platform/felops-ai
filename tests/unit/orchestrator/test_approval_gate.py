@@ -867,21 +867,31 @@ async def test_expired_resume_fails_closed_at_boundary_and_after_ttl(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "config_override",
+    ("config_override", "expected_reason", "expected_fragment"),
     [
-        _agent_config(("lookup_order", False)),
-        {
-            "name": "Dar Nour Support",
-            "instructions": {"role": "Help", "language_constraints": "", "response_format": ""},
-            "tools": [{"tool_id": "lookup_order", "requires_approval": False}],
-            "sub_agents": ["customer_support"],
-        },
-        {"name": 123, "tools": "invalid"},
-        None,
+        (_agent_config(("lookup_order", False)), "approval_tool_revoked", "no longer authorized"),
+        (
+            {
+                "name": "Dar Nour Support",
+                "instructions": {"role": "Help", "language_constraints": "", "response_format": ""},
+                "tools": [{"tool_id": "lookup_order", "requires_approval": False}],
+                "sub_agents": ["customer_support"],
+            },
+            "approval_tool_revoked",
+            "no longer authorized",
+        ),
+        (
+            {"name": 123, "tools": "invalid"},
+            "approval_invalid_resume_config",
+            "configuration could not be verified",
+        ),
+        (None, "approval_invalid_resume_config", "configuration could not be verified"),
     ],
 )
 async def test_resume_command_agent_config_revocation_or_invalid_fails_closed(
     config_override: Any,
+    expected_reason: str,
+    expected_fragment: str,
 ) -> None:
     llm = ScriptedLLM([tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call_rev_cmd")])
     graph, _, conn, _ = _build_approval_graph(llm=llm, clock=_MutableClock(_BASE_TIME))
@@ -914,9 +924,9 @@ async def test_resume_command_agent_config_revocation_or_invalid_fails_closed(
     assert conn.calls == []
     assert resumed["pending_approvals"][0].status is ApprovalStatus.REJECTED
     assert resumed["policy_decision"] == Decision(
-        decision=PolicyDecision.DENY, reason="approval_tool_revoked"
+        decision=PolicyDecision.DENY, reason=expected_reason
     )
-    assert "no longer authorized" in resumed["messages"][-1].content.lower()
+    assert expected_fragment in resumed["messages"][-1].content.lower()
     resolved = next(ev for ev in traces if ev.event_type == EventType.APPROVAL_RESOLVED.value)
     assert resolved.data["decision"] == "rejected"
 

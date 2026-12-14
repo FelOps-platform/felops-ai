@@ -457,7 +457,16 @@ def make_approval_gate_node(
         config_ok, active_config, effective_tools, config_updates = _resolve_resume_config(
             resume_value, state, tool_registry
         )
-        if not config_ok or active_config is None or tool_registry is None:
+        if not config_ok:
+            return _deny_with_resolution(
+                state,
+                approval,
+                status=ApprovalStatus.REJECTED,
+                event_decision="rejected",
+                deny_reason="approval_invalid_resume_config",
+                approver_id=approver_id,
+            )
+        if active_config is None or tool_registry is None:
             return _deny_with_resolution(
                 state,
                 approval,

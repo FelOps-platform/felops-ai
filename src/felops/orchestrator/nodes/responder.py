@@ -151,6 +151,13 @@ _MESSAGES: dict[str, dict[str, str]] = {
         ),
         "ar": "تعذر التحقق من معاملات الإجراء، لذا تم إيقافه حفاظًا على السلامة.",
     },
+    "approval_invalid_resume_config": {
+        "en": (
+            "The updated agent configuration could not be verified, "
+            "so this action was not executed."
+        ),
+        "ar": "تعذر التحقق من إعدادات المساعد المحدّثة، لذا لم يتم تنفيذ هذا الإجراء.",
+    },
     "clarification": {
         "en": "Could you please share what you need help with today?",
         "ar": "هل يمكنك توضيح كيف يمكنني مساعدتك اليوم؟",
@@ -189,6 +196,7 @@ _DENY_REASON_TO_KEY: dict[str, str] = {
     "approval_tool_revoked": "approval_tool_revoked",
     "approval_params_mismatch": "approval_params_mismatch",
     "approval_invalid_resume": "approval_rejected",
+    "approval_invalid_resume_config": "approval_invalid_resume_config",
     "invalid_arguments": "tool_invalid_args",
 }
 
