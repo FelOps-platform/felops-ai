@@ -61,6 +61,7 @@ async def _build_submit_command(
     "/workspaces/{workspace_id}/conversations/{conversation_id}/messages",
     status_code=status.HTTP_202_ACCEPTED,
     response_model=SubmitMessageResponse,
+    responses={409: {"description": "Conversation already has an active or paused job"}},
     summary="Submit a message to a conversation",
     description=(
         "Accepts a customer message and starts an async graph run. "
@@ -71,7 +72,7 @@ async def _build_submit_command(
 async def submit_message(
     command: Annotated[SubmitMessageCommand, Depends(_build_submit_command)],
     message_service: Annotated[MessageService, Depends(get_message_service)],
-) -> SubmitMessageResponse:
+) -> SubmitMessageResponse | JSONResponse:
     """Handle POST /workspaces/{workspace_id}/conversations/{conversation_id}/messages."""
     try:
         job = await message_service.submit_message(command)
@@ -79,9 +80,19 @@ async def submit_message(
         # Return the same job_id — not an error (§7.1 contract).
         return SubmitMessageResponse(job_id=exc.existing_job.job_id)
     except ConversationBusy as exc:
-        return JSONResponse(
-            status_code=status.HTTP_409_CONFLICT,
-            content={"job_id": str(exc.existing_job.job_id)},
+        if exc.existing_job is not None:
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={"job_id": str(exc.existing_job.job_id)},
+            )
+        detail = (
+            f"Conversation is waiting for approval: {exc.approval_id}"
+            if exc.approval_id is not None
+            else "Conversation already has an active or pending job."
         )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=detail,
+        ) from exc
 
     return SubmitMessageResponse(job_id=job.job_id)

@@ -1,5 +1,11 @@
 """Graph node callables and dependency-injected node factories."""
 
+from felops.orchestrator.nodes.approval_gate import (
+    approval_gate,
+    approval_request,
+    make_approval_gate_node,
+    make_approval_request_node,
+)
 from felops.orchestrator.nodes.executor import executor, make_executor_node
 from felops.orchestrator.nodes.guardrails import guardrails_in, make_guardrails_in_node
 from felops.orchestrator.nodes.policy_check import make_policy_check_node, policy_check
@@ -10,6 +16,10 @@ from felops.orchestrator.nodes.router import router
 from felops.orchestrator.nodes.tool_selector import make_tool_selector_node, tool_selector
 
 __all__ = [
+    "approval_gate",
+    "approval_request",
+    "make_approval_gate_node",
+    "make_approval_request_node",
     "executor",
     "make_executor_node",
     "guardrails_in",

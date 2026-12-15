@@ -7,13 +7,15 @@ A Job tracks a single graph run. Its status lifecycle:
 
 from __future__ import annotations
 
+import copy
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from felops.domain.agent import AgentConfig
 from felops.domain.workspace import WorkspaceContext
@@ -52,21 +54,48 @@ ALLOWED_FROM: dict[JobStatus, frozenset[JobStatus]] = {
 ACTIVE_STATUSES: frozenset[JobStatus] = frozenset({JobStatus.QUEUED, JobStatus.RUNNING})
 
 
-def validate_transition(to: JobStatus, approval_id: str | None) -> None:
-    """Validate transition target and approval_id invariants across all repositories."""
+def validate_transition(
+    to: JobStatus,
+    approval_id: str | None,
+    error: str | None = None,
+) -> None:
+    """Validate transition target, approval_id, and error invariants across repositories."""
     if to not in ALLOWED_FROM:
         raise ValueError(f"cannot transition to {to}")
-    if (approval_id is not None) != (to is JobStatus.WAITING_APPROVAL):
-        raise ValueError("approval_id is required for, and only allowed with, waiting_approval")
+    if to is JobStatus.WAITING_APPROVAL:
+        if not isinstance(approval_id, str) or not approval_id.strip():
+            raise ValueError(
+                "approval_id must be a non-blank string when transitioning to waiting_approval"
+            )
+    elif approval_id is not None:
+        raise ValueError("approval_id is only allowed when transitioning to waiting_approval")
+    if error is not None and to is not JobStatus.FAILED:
+        raise ValueError("error is only allowed when transitioning to failed")
+
+
+class DuplicateApprovalId(Exception):
+    """Raised when an approval_id is already assigned to another job in the workspace."""
+
+    def __init__(self, approval_id: str) -> None:
+        cleaned = approval_id.strip() if isinstance(approval_id, str) else ""
+        if not cleaned:
+            raise ValueError("approval_id must be a non-blank string")
+        super().__init__(cleaned)
+        self.approval_id: str = cleaned
 
 
 class ActiveJobExists(Exception):
-    """Raised when another queued/running job exists on the conversation (contract: 409)."""
+    """Raised when a blocking active or waiting job exists on the conversation (contract: 409)."""
 
     def __init__(self, job_id: UUID | str) -> None:
-        parsed = job_id if isinstance(job_id, UUID) else UUID(str(job_id))
-        super().__init__(str(parsed))
-        self.job_id: UUID = parsed
+        if isinstance(job_id, UUID):
+            normalized = str(job_id)
+        elif isinstance(job_id, str) and job_id.strip():
+            normalized = job_id.strip()
+        else:
+            raise ValueError("job_id must be a UUID or non-blank string")
+        super().__init__(normalized)
+        self.job_id: str = normalized
 
 
 class JobSender(BaseModel, frozen=True):
@@ -76,8 +105,62 @@ class JobSender(BaseModel, frozen=True):
     name: str = ""
 
 
+def hydrate_job_metadata(
+    request: Mapping[str, Any] | None,
+) -> tuple[str, JobSender | None, AgentConfig | None]:
+    """Safely extract locale, sender, and agent_config from a persisted request payload."""
+    if not isinstance(request, Mapping):
+        return ("en", None, None)
+
+    raw_locale = request.get("locale")
+    locale = raw_locale.strip() if isinstance(raw_locale, str) and raw_locale.strip() else "en"
+
+    sender: JobSender | None = None
+    raw_sender = request.get("sender")
+    if isinstance(raw_sender, JobSender):
+        sender = raw_sender
+    elif isinstance(raw_sender, Mapping):
+        try:
+            sender = JobSender.model_validate(raw_sender)
+        except ValidationError:
+            sender = None
+
+    agent_config: AgentConfig | None = None
+    raw_cfg = request.get("agent_config")
+    if isinstance(raw_cfg, AgentConfig):
+        agent_config = raw_cfg.model_copy(deep=True)
+    elif isinstance(raw_cfg, Mapping) and raw_cfg:
+        try:
+            agent_config = AgentConfig.model_validate(raw_cfg)
+        except ValidationError:
+            agent_config = None
+
+    return (locale, sender, agent_config)
+
+
 class Job(BaseModel):
-    """A tracked graph run."""
+    """A tracked graph run.
+
+    Attributes:
+        job_id:          Unique job identifier returned in the 202 response.
+        job_type:        interactive | resume | ingest.
+        status:          Current lifecycle state.
+        workspace_id:    Workspace isolation key.
+        agent_id:        Agent that owns this run.
+        conversation_id: Conversation thread this job belongs to.
+        idempotency_key: The Idempotency-Key header value (workspace-scoped).
+        approval_id:     Approval associated with this job, if any.
+        request:         Original JSON-serializable request payload snapshot.
+        locale:          BCP-47 locale from the request; stored on Job now just
+                         to be ready for P4 (e.g. Arabic normalization); unused in P1.
+        sender:          Sender metadata from the request; stored on Job now just
+                         to be ready for P4 / downstream attribution; unused in P1.
+        agent_config:    Run-scoped snapshot of agent_config kept on the job row.
+        created_at:      When the job was created.
+        updated_at:      When the job was last updated.
+        finished_at:     When the job reached a terminal state (done/failed).
+        error:           Error message if status is 'failed'.
+    """
 
     job_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     job_type: JobType = JobType.INTERACTIVE
@@ -104,7 +187,9 @@ class Job(BaseModel):
     def _coerce_job_id(cls, value: Any) -> str:
         if isinstance(value, UUID):
             return str(value)
-        return str(value)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        raise ValueError("job_id must be a UUID or non-blank string")
 
     @classmethod
     def new(
@@ -114,14 +199,25 @@ class Job(BaseModel):
         job_type: JobType,
         conversation_id: str,
         agent_id: str,
-        request: dict[str, Any],
+        request: Mapping[str, Any],
         idempotency_key: str | None = None,
-        locale: str = "en",
+        locale: str | None = None,
         sender: JobSender | None = None,
         agent_config: AgentConfig | None = None,
     ) -> Job:
-        """Create a new queued Job scoped to ``ctx``."""
+        """Create a new queued Job scoped to ``ctx`` with hydrated metadata."""
         now = datetime.now(timezone.utc)
+        request_copy = copy.deepcopy(dict(request))
+        hydrated_locale, hydrated_sender, hydrated_config = hydrate_job_metadata(request_copy)
+        resolved_locale = (
+            locale.strip() if isinstance(locale, str) and locale.strip() else hydrated_locale
+        )
+        resolved_sender = sender if sender is not None else hydrated_sender
+        resolved_config = (
+            agent_config.model_copy(deep=True)
+            if agent_config is not None
+            else hydrated_config
+        )
         return cls(
             job_id=str(uuid.uuid4()),
             workspace_id=ctx.workspace_id,
@@ -129,11 +225,11 @@ class Job(BaseModel):
             agent_id=agent_id,
             job_type=job_type,
             status=JobStatus.QUEUED,
-            request=request,
+            request=request_copy,
             idempotency_key=idempotency_key,
-            locale=locale,
-            sender=sender,
-            agent_config=agent_config,
+            locale=resolved_locale,
+            sender=resolved_sender,
+            agent_config=resolved_config,
             created_at=now,
             updated_at=now,
         )

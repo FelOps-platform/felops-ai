@@ -64,7 +64,13 @@ class _FakeMigrationConn:
             self._snapshot = None
             self.in_tx = False
 
-    async def execute(self, query: str, params: Any = None) -> _FakeCursor:
+    async def execute(
+        self,
+        query: str,
+        params: Any = None,
+        *,
+        prepare: bool | None = None,
+    ) -> _FakeCursor:
         self.calls.append((query, params))
         normalized = " ".join(query.split())
 
@@ -109,8 +115,9 @@ class _FakeMigrationConn:
             }
             return _FakeCursor()
 
-        # Migration SQL execution path: must pass params=None so psycopg uses simple query mode.
+        # Migration SQL execution path: pass params=None and prepare=False (simple query mode).
         assert params is None
+        assert prepare is False
         assert self.in_tx is True
         if self.fail_on_sql_substring and self.fail_on_sql_substring in query:
             if self.fail_on_sql_exc is not None:

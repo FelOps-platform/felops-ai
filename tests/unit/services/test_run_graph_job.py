@@ -1,4 +1,4 @@
-"""Tests for run_graph_job with real LangGraph graphs and InMemorySaver."""
+"""Tests for run_graph_job with real LangGraph graphs, EventBus, and InMemorySaver."""
 
 from __future__ import annotations
 
@@ -10,15 +10,19 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
+from felops.domain.events import EventEnvelope, EventType
 from felops.domain.job import JobStatus, JobType
+from felops.domain.state import TraceEvent
 from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.graph import make_thread_config
-from felops.services.message_service import ERROR_INTERNAL, run_graph_job
+from felops.services.event_bus import EventBus
+from felops.services.message_service import ERROR_CANCELLED, ERROR_INTERNAL, run_graph_job
 from tests.fakes.jobs import InMemoryJobRepository
 
 
 class _MiniState(TypedDict, total=False):
     text: str
+    execution_trace: list[TraceEvent]
 
 
 @pytest.mark.asyncio
@@ -51,6 +55,38 @@ async def test_run_graph_job_normal_graph_transitions_to_done() -> None:
         job=job,
         graph_input={"text": "hi"},
         config=config,
+    )
+    stored = await jobs.get(ctx, job.job_id)
+    assert stored is not None
+    assert stored.status is JobStatus.DONE
+    assert stored.finished_at is not None
+
+
+@pytest.mark.asyncio
+async def test_run_graph_job_checkpointerless_graph_completes_without_crashing() -> None:
+    builder = StateGraph(_MiniState)
+    builder.add_node("ok", lambda _s: {"text": "done"})
+    builder.add_edge(START, "ok")
+    builder.add_edge("ok", END)
+    graph = builder.compile(checkpointer=None)
+
+    jobs = InMemoryJobRepository()
+    ctx = WorkspaceContext(workspace_id="ws-1")
+    job, _ = await jobs.create(
+        ctx,
+        job_type=JobType.INTERACTIVE,
+        conversation_id="conv-nocp",
+        agent_id="agent-1",
+        request={},
+        idempotency_key="k-nocp",
+    )
+    await run_graph_job(
+        jobs=jobs,
+        graph=graph,
+        ctx=ctx,
+        job=job,
+        graph_input={"text": "hi"},
+        config=make_thread_config("ws-1", "conv-nocp"),
     )
     stored = await jobs.get(ctx, job.job_id)
     assert stored is not None
@@ -93,9 +129,95 @@ async def test_run_graph_job_interrupt_transitions_to_waiting_approval() -> None
     assert stored is not None
     assert stored.status is JobStatus.WAITING_APPROVAL
     assert stored.approval_id == "apr_test"
+    assert stored.finished_at is None
     found = await jobs.find_by_approval_id(ctx, "apr_test")
     assert found is not None
     assert found.job_id == job.job_id
+
+
+@pytest.mark.asyncio
+async def test_run_graph_job_emits_sse_events_and_orders_waiting_approval_before_approval_required(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    builder = StateGraph(_MiniState)
+
+    def approval_request_node(state: _MiniState) -> _MiniState:
+        return {
+            "execution_trace": [
+                TraceEvent(
+                    event_type=EventType.APPROVAL_REQUIRED.value,
+                    data={"approval_id": "apr_sse_1", "action": "send_invoice"},
+                ),
+                TraceEvent(
+                    event_type=EventType.MESSAGE_FINAL.value,
+                    data={"text": "Waiting for approval."},
+                ),
+            ]
+        }
+
+    def gate_node(state: _MiniState) -> _MiniState:
+        interrupt({"approval_id": "apr_sse_1"})
+        return {"text": "resumed"}
+
+    builder.add_node("approval_request", approval_request_node)
+    builder.add_node("approval_gate", gate_node)
+    builder.add_edge(START, "approval_request")
+    builder.add_edge("approval_request", "approval_gate")
+    builder.add_edge("approval_gate", END)
+    graph = builder.compile(checkpointer=InMemorySaver())
+
+    jobs = InMemoryJobRepository()
+    ctx = WorkspaceContext(workspace_id="ws-1")
+    job, _ = await jobs.create(
+        ctx,
+        job_type=JobType.RESUME,
+        conversation_id="conv-sse",
+        agent_id="agent-1",
+        request={},
+        idempotency_key="k-sse",
+    )
+    bus = EventBus()
+    orig_publish = bus.publish
+    seen_at_approval_publish: dict[str, object] = {}
+
+    def _wrapped_publish(**kwargs):
+        if kwargs["event_type"] is EventType.APPROVAL_REQUIRED:
+            stored = jobs._jobs.get((kwargs["workspace_id"], kwargs["job_id"]))
+            seen_at_approval_publish["status"] = stored.status if stored else None
+            seen_at_approval_publish["approval_id"] = stored.approval_id if stored else None
+        return orig_publish(**kwargs)
+
+    monkeypatch.setattr(bus, "publish", _wrapped_publish)
+    received: list[EventEnvelope] = []
+
+    async def _collect() -> None:
+        sub = bus.subscribe("ws-1", "conv-sse")
+        try:
+            for _ in range(2):
+                ev = await anext(sub)
+                if ev is not None:
+                    received.append(ev)
+        finally:
+            await sub.aclose()
+
+    collector = asyncio.create_task(_collect())
+    await asyncio.sleep(0)
+
+    await run_graph_job(
+        jobs=jobs,
+        graph=graph,
+        ctx=ctx,
+        job=job,
+        graph_input={"text": "resume"},
+        config=make_thread_config("ws-1", "conv-sse"),
+        event_bus=bus,
+        channel="whatsapp",
+    )
+    await asyncio.wait_for(collector, timeout=1.0)
+
+    assert seen_at_approval_publish["status"] is JobStatus.WAITING_APPROVAL
+    assert seen_at_approval_publish["approval_id"] == "apr_sse_1"
+    assert [e.type for e in received] == [EventType.APPROVAL_REQUIRED, EventType.MESSAGE_FINAL]
 
 
 @pytest.mark.asyncio
@@ -299,7 +421,7 @@ async def test_run_graph_job_marks_failed_when_running_transition_raises() -> No
 
 
 @pytest.mark.asyncio
-async def test_run_graph_job_cancellation_leaves_job_running() -> None:
+async def test_run_graph_job_cancellation_marks_running_job_failed() -> None:
     started = asyncio.Event()
     builder = StateGraph(_MiniState)
 
@@ -341,4 +463,60 @@ async def test_run_graph_job_cancellation_leaves_job_running() -> None:
 
     stored = await jobs.get(ctx, job.job_id)
     assert stored is not None
-    assert stored.status is JobStatus.RUNNING
+    assert stored.status is JobStatus.FAILED
+    assert stored.error == ERROR_CANCELLED
+    assert stored.finished_at is not None
+
+
+@pytest.mark.asyncio
+async def test_run_graph_job_cancellation_preserves_waiting_approval() -> None:
+    from langgraph.types import Interrupt
+
+    yielded = asyncio.Event()
+    gate = asyncio.Event()
+
+    class _FakeGraph:
+        checkpointer = None
+
+        async def astream(self, *_args, **_kwargs):
+            yield (
+                "updates",
+                {
+                    "__interrupt__": (
+                        Interrupt(value={"approval_id": "apr_run_cancel"}, id="int-1"),
+                    )
+                },
+            )
+            yielded.set()
+            await gate.wait()
+
+    jobs = InMemoryJobRepository()
+    ctx = WorkspaceContext(workspace_id="ws-1")
+    job, _ = await jobs.create(
+        ctx,
+        job_type=JobType.INTERACTIVE,
+        conversation_id="conv-cancel-wait",
+        agent_id="agent-1",
+        request={},
+        idempotency_key="k-cw",
+    )
+    task = asyncio.create_task(
+        run_graph_job(
+            jobs=jobs,
+            graph=_FakeGraph(),  # type: ignore[arg-type]
+            ctx=ctx,
+            job=job,
+            graph_input={},
+            config=make_thread_config("ws-1", "conv-cancel-wait"),
+        )
+    )
+    await asyncio.wait_for(yielded.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    stored = await jobs.get(ctx, job.job_id)
+    assert stored is not None
+    assert stored.status is JobStatus.WAITING_APPROVAL
+    assert stored.approval_id == "apr_run_cancel"
+    assert stored.finished_at is None

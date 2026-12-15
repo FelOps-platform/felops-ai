@@ -2,8 +2,8 @@
 
 The decision comes from the injected ``PolicyEvaluator``; this node adds only
 the fail-closed guards: a call that never made it through ``tool_selector``, or
-a missing evaluator, is a ``DENY``.  ``REQUIRE_APPROVAL`` is routed to the
-responder by the graph until ``approval_gate`` (task 3.2) exists.
+a missing evaluator, is a ``DENY``.  ``REQUIRE_APPROVAL`` is routed to
+``approval_request`` and ``approval_gate`` (ADR-0009).
 
 Import rule: only felops.domain and felops.ports are imported here.
 """

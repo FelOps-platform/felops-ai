@@ -82,3 +82,12 @@ def freeze_value(value: Any) -> Any:
         if isinstance(value, container_type):
             return freezer(value)
     return copy.deepcopy(value)
+
+
+def unfreeze_value(value: Any) -> Any:
+    """Recursively convert frozen/immutable containers back to plain JSON primitives."""
+    if isinstance(value, Mapping):
+        return {str(key): unfreeze_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [unfreeze_value(item) for item in value]
+    return copy.deepcopy(value)

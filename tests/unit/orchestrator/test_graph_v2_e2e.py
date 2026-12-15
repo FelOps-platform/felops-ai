@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.types import Command
 from mocks.mock_backend.app import MockBackendConfig, create_app
 
 from felops.adapters.connector import BackendConnector, BackendConnectorConfig
@@ -20,7 +21,7 @@ from felops.domain.agent import AgentConfig, AgentInstructions, AgentToolConfig,
 from felops.domain.events import EventEnvelope, EventType
 from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.retrieval_types import RetrievedChunk
-from felops.domain.state import STATE_TYPES, AgentState, TraceEvent
+from felops.domain.state import STATE_TYPES, AgentState, ApprovalStatus, TraceEvent
 from felops.domain.tools import CatalogSnapshot, ProposedToolCall
 from felops.orchestrator.graph import build_graph, make_thread_config
 from felops.services.executor import Executor, ExecutorOptions
@@ -140,11 +141,12 @@ def _state(
 
 
 async def _stream_v2(
-    graph: Any, state: AgentState, config: dict[str, Any]
+    graph: Any, state: Any, config: dict[str, Any]
 ) -> tuple[dict[str, Any], list[TraceEvent]]:
     """Run Graph v2 via ``astream`` collecting both live ``custom`` and ``updates`` events."""
     final_state: dict[str, Any] = {}
     traces: list[TraceEvent] = []
+    interrupts: Any = None
     async for mode, payload in graph.astream(
         state, config=config, stream_mode=["values", "updates", "custom"]
     ):
@@ -153,13 +155,18 @@ async def _stream_v2(
         elif mode == "custom" and isinstance(payload, TraceEvent):
             traces.append(payload)
         elif mode == "updates" and isinstance(payload, dict):
-            for node_output in payload.values():
-                if isinstance(node_output, dict):
-                    traces.extend(
-                        ev
-                        for ev in (node_output.get("execution_trace") or ())
-                        if isinstance(ev, TraceEvent)
-                    )
+            if "__interrupt__" in payload:
+                interrupts = payload["__interrupt__"]
+            for node_name, node_output in payload.items():
+                if node_name == "__interrupt__" or not isinstance(node_output, dict):
+                    continue
+                traces.extend(
+                    ev
+                    for ev in (node_output.get("execution_trace") or ())
+                    if isinstance(ev, TraceEvent)
+                )
+    if interrupts is not None:
+        final_state["__interrupt__"] = interrupts
     return final_state, traces
 
 
@@ -304,7 +311,7 @@ async def test_unselected_lookup_falls_back_safely_when_no_tools_are_effective()
     assert "can't perform" in result["messages"][-1].content.lower()
 
 
-# -- requires_approval fail-closed (task 3.3) ------------------------------
+# -- requires_approval pause & resume (task 3.2) ---------------------------
 
 
 @pytest.mark.asyncio
@@ -313,11 +320,11 @@ async def test_unselected_lookup_falls_back_safely_when_no_tools_are_effective()
     [
         (
             "Send invoice INV-2210 for 349 AED to sara.ali@example.com",
-            "requires human approval",
+            "requires approval from an authorized team member",
         ),
         (
             "أرسل لي الفاتورة INV-2210 بمبلغ 349 درهم إلى sara.ali@example.com",
-            "موافقة بشرية",
+            "موافقة أحد أعضاء الفريق المخوّلين",
         ),
     ],
 )
@@ -347,11 +354,130 @@ async def test_requires_approval_fails_closed_without_calling_backend(
     assert mock_app.state.mock_backend.tool_calls == []
     assert result["policy_decision"].decision is PolicyDecision.REQUIRE_APPROVAL
     assert result["policy_decision"].reason == "requires_approval"
+    assert "__interrupt__" in result
+    interrupt_val = result["__interrupt__"][0].value
+    assert interrupt_val["approval_id"].startswith("apr_")
+    assert interrupt_val["action"] == "send_invoice"
+    assert interrupt_val["integration"] == "quickbooks"
+    assert len(result["pending_approvals"]) == 1
+    assert result["pending_approvals"][0].status is ApprovalStatus.PENDING
+    assert result["active_approval_id"] == result["pending_approvals"][0].approval_id
     assert expected_fragment in result["messages"][-1].content
     assert result["tool_calls"] == []
-    assert not any(
-        e.event_type in {"tool.started", "tool.completed"} for e in trace_events
-    )
+    trace_types = [e.event_type for e in trace_events]
+    assert "approval.required" in trace_types
+    assert "message.final" in trace_types
+    assert not any(t in {"tool.started", "tool.completed"} for t in trace_types)
+
+
+@pytest.mark.asyncio
+async def test_requires_approval_approved_resume_executes_backend_with_approver_attribution() -> (
+    None
+):
+    async with _open_backend() as (mock_app, registry, policy, executor):
+        llm = ScriptedLLM(
+            [
+                tool_step(
+                    "send_invoice",
+                    {
+                        "invoice_number": "INV-2210",
+                        "amount": 349.0,
+                        "recipient_email": "sara.ali@example.com",
+                        "order_number": "#1042",
+                    },
+                    call_id="call_inv",
+                ),
+                answer_step("Invoice INV-2210 has been emailed to sara.ali@example.com."),
+            ]
+        )
+        graph = _build_v2_graph(llm, registry, policy, executor)
+        state, thread_cfg = _state(
+            "Send invoice INV-2210 for 349 AED to sara.ali@example.com",
+            conversation_id="conv-apr-approve-e2e",
+        )
+
+        paused, pause_events = await _stream_v2(graph, state, thread_cfg)
+        assert mock_app.state.mock_backend.tool_calls == []
+        approval_id = paused["active_approval_id"]
+
+        resumed, resume_events = await _stream_v2(
+            graph,
+            Command(resume={"decision": "approved", "approver_id": "usr_admin_1"}),
+            thread_cfg,
+        )
+
+    assert len(mock_app.state.mock_backend.tool_calls) == 1
+    assert mock_app.state.mock_backend.tool_calls[0]["toolId"] == "send_invoice"
+    assert resumed["pending_approvals"][0].status is ApprovalStatus.APPROVED
+    assert resumed["pending_approvals"][0].approver_id == "usr_admin_1"
+    assert resumed["approved_by"] is None
+    assert resumed["active_approval_id"] is None
+    assert "INV-2210" in resumed["messages"][-1].content
+
+    pause_types = [e.event_type for e in pause_events]
+    resume_types = [e.event_type for e in resume_events]
+    assert pause_types.count("approval.required") == 1
+    assert "approval.required" not in resume_types
+    assert resume_types.count("approval.resolved") == 1
+    resolved = next(e for e in resume_events if e.event_type == "approval.resolved")
+    assert resolved.data == {
+        "approval_id": approval_id,
+        "decision": "approved",
+        "approver_id": "usr_admin_1",
+    }
+    completed = next(e for e in resume_events if e.event_type == "tool.completed")
+    assert completed.data["initiated_by"] == "usr_admin_1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "expected_fragment"),
+    [
+        (
+            "Send invoice INV-2210 for 349 AED to sara.ali@example.com",
+            "rejected",
+        ),
+        (
+            "أرسل لي الفاتورة INV-2210 بمبلغ 349 درهم إلى sara.ali@example.com",
+            "رفض",
+        ),
+    ],
+)
+async def test_requires_approval_rejected_resume_blocks_backend_with_localized_reply(
+    query: str, expected_fragment: str
+) -> None:
+    async with _open_backend() as (mock_app, registry, policy, executor):
+        llm = ScriptedLLM(
+            [
+                tool_step(
+                    "send_invoice",
+                    {
+                        "invoice_number": "INV-2210",
+                        "amount": 349.0,
+                        "recipient_email": "sara.ali@example.com",
+                        "order_number": "#1042",
+                    },
+                    call_id="call_inv_rej",
+                )
+            ]
+        )
+        graph = _build_v2_graph(llm, registry, policy, executor)
+        state, thread_cfg = _state(query, conversation_id=f"conv-apr-rej-{hash(query)}")
+
+        await _stream_v2(graph, state, thread_cfg)
+        resumed, resume_events = await _stream_v2(
+            graph,
+            Command(resume={"decision": "rejected", "approver_id": "usr_admin_2"}),
+            thread_cfg,
+        )
+
+    assert mock_app.state.mock_backend.tool_calls == []
+    assert resumed["pending_approvals"][0].status is ApprovalStatus.REJECTED
+    assert resumed["pending_approvals"][0].approver_id == "usr_admin_2"
+    assert expected_fragment in resumed["messages"][-1].content.lower()
+    resume_types = [e.event_type for e in resume_events]
+    assert "approval.resolved" in resume_types
+    assert not any(t in {"tool.started", "tool.completed"} for t in resume_types)
 
 
 # -- invalid arguments -----------------------------------------------------

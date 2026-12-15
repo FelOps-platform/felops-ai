@@ -97,6 +97,8 @@ class TestGraphCompiles:
             "reasoner",
             "tool_selector",
             "policy_check",
+            "approval_request",
+            "approval_gate",
             "executor",
             "responder",
             "__end__",

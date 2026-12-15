@@ -11,18 +11,38 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Task 3.1 on `gamal/feature/3.1-postgres-checkpointer`, 13 December 2026)
+## Verified technical state (updated for Task 3.2 [#164] and Task 3.5 [PR #163], 15 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
   mismatch, 500 when the token is unset ([`deps.py`](../src/felops/api/deps.py)).
 - **Messages** ([`routes/messages.py`](../src/felops/api/routes/messages.py)):
-  `POST /workspaces/{workspace_id}/conversations/{conversation_id}/messages` returns 202 with a
-  `job_id`. `Idempotency-Key` is required (400 without it); a repeated key returns the same `job_id`;
-  a second job on a busy conversation gets 409. Requests carry per-request `agent_config`
-  (`StrictAgentConfig`), and `MessageService` stores an isolated `agent_config` copy on `Job` and
-  `AgentState` while recomputing `effective_tools` via `ToolRegistryPort.recompute`. Jobs and the key
-  ledger are in memory ([`message_service.py`](../src/felops/services/message_service.py)).
+  `POST /workspaces/{workspace_id}/conversations/{conversation_id}/messages` returns `202` with a
+  `job_id`; `Idempotency-Key` is required (`400` without it, blank keys rejected); a repeated key
+  returns the stored `job_id` from `JobRepository`; a second `queued`, `running`, or
+  `waiting_approval` job on the same conversation returns `409` with `{"job_id": "<id>"}` (with a
+  checkpoint fallback `409` if the thread is paused without a job row). Requests carry per-request
+  `agent_config` (`StrictAgentConfig`), and `MessageService` stores an isolated `agent_config` copy
+  on `Job` and `AgentState` while recomputing `effective_tools` via `ToolRegistryPort.recompute`.
+  `MessageService` delegates persistence to `JobRepository` (`PostgresJobRepository` when Postgres
+  is configured, `InMemoryJobRepository` otherwise) and executes turns via `run_graph_job()`. On
+  LangGraph `__interrupt__`, `run_graph_job()` commits `WAITING_APPROVAL` + `approval_id` BEFORE
+  flushing `approval.required` and the holding `message.final` to `EventBus`, suppresses
+  `job.completed`, and preserves `WAITING_APPROVAL` jobs across `CancelledError` and `shutdown()`.
+- **Jobs** ([`routes/jobs.py`](../src/felops/api/routes/jobs.py), [`domain/job.py`](../src/felops/domain/job.py)):
+  `GET /workspaces/{workspace_id}/jobs/{job_id}` returns exact Contract §8
+  `{"status": "queued | running | waiting_approval | done | failed"}` (`404 job_not_found` for
+  unknown, non-UUID, or cross-workspace IDs). [`domain/job.py`](../src/felops/domain/job.py)
+  enforces `ALLOWED_FROM` transitions via `validate_transition()` (requiring non-blank `approval_id`
+  exclusively for `waiting_approval`, allowing `error` exclusively for `failed`), hydrates
+  `locale`/`sender`/`agent_config` from `request` JSONB (`hydrate_job_metadata`), and defines
+  `ActiveJobExists` / `DuplicateApprovalId`. [`ports/jobs.py`](../src/felops/ports/jobs.py) defines
+  workspace-scoped `JobRepository` (`create`, `get`, `find_by_approval_id`, `transition`).
+  [`PostgresJobRepository`](../src/felops/adapters/postgres/jobs.py) (`0002_jobs.sql`) persists jobs
+  with `finished_at` on terminal transitions and enforces workspace-scoped partial unique indexes
+  (`jobs_idempotency_uq`, `jobs_approval_uq`, `jobs_one_active_per_conversation_uq`,
+  `jobs_one_waiting_approval_per_conversation_uq`, `jobs_one_interactive_open_per_conversation_uq`);
+  [`InMemoryJobRepository`](../src/felops/services/jobs.py) provides full fallback parity.
 - **Config validation** ([`routes/agents.py`](../src/felops/api/routes/agents.py)):
   `POST /workspaces/{workspace_id}/agents/{agent_id}/config:validate` validates `StrictAgentConfig`
   and returns `{valid: true, errors: [], warnings: [], effective_tools}` (minimal task 2.5 stub;
@@ -35,28 +55,41 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `POST /workspaces/{workspace_id}/knowledge-sources` (202; requires and echoes a positive integer
   `source_id` assigned by the Backend, returning 409 on duplicate `(workspace_id, source_id)`) and
   `GET .../knowledge-sources/{source_id}`. Records live in an in-memory store; the routes answer
-  503 when ingestion is not configured. No jobs, approvals or mode endpoints exist yet; the
-  global catalog push lives under Tool registry below.
+  503 when ingestion is not configured. No approvals decision or mode endpoints exist yet;
+  `GET .../jobs/{job_id}` is documented under Jobs above; the global catalog push lives under Tool
+  registry below.
 - **Graph v2** ([`graph.py`](../src/felops/orchestrator/graph.py), [`nodes/`](../src/felops/orchestrator/nodes/)):
-  `guardrails_in → router → retriever / reasoner → tool_selector → policy_check → executor → responder`.
+  `guardrails_in → router → retriever / reasoner → tool_selector → policy_check → (approval_request → approval_gate | executor | responder)`.
   A blocked input goes straight to the responder; `human_control` ends silently; `question` goes
   `retriever → reasoner`; `task` routes to `reasoner` when tools are wired (else `responder`).
-  `reasoner` proposes at most `tools.max_steps` calls per turn over `ToolRegistryPort.effective_for`,
+  `reasoner` proposes at most `tools.max_steps` calls per turn over `ToolRegistryPort.effective_for`
+  (with a transient post-approval continuation user message when resuming after a holding reply),
   `tool_selector` validates JSON Schema arguments and assigns `params_hash` + per-attempt `idem_key`,
-  `policy_check` evaluates `PolicyEvaluator` (`ALLOW` → `executor`; `DENY` and `REQUIRE_APPROVAL`
-  route fail-closed to `responder` until Task 3.2 `approval_gate` lands), and `executor` streams
-  `tool.*` live via [`emit_to_stream`](../src/felops/orchestrator/stream_events.py) and loops
+  `policy_check` evaluates `PolicyEvaluator` (`ALLOW` → `executor`; `DENY` → `responder`;
+  `REQUIRE_APPROVAL` → `approval_request → approval_gate` per [ADR-0009](adr/ADR-0009-two-node-approval-gate-interrupt.md)).
+  `approval_request` freezes `Approval.params`, renders deterministic `effect_summary`
+  (`render_effect_summary`), sets `expires_at` (`tools.approval_ttl_seconds`, default 86400s), emits
+  `approval.required` and a localized EN/AR holding reply before `approval_gate` suspends via
+  `interrupt()` and enforces fail-closed resume checks (`approver_id`, TTL, `params_hash`,
+  resume-time `agent_config` + `E_s` + catalog + schema) emitting `approval.resolved`.
+  `executor` passes `initiated_by = approved_by or "auto"`, clears `approved_by` on exit, streams
+  `tool.*` live via [`emit_to_stream`](../src/felops/orchestrator/stream_events.py), and loops
   successful calls back to `reasoner` or hands off on `TOOL_FAILED` / `CONNECTOR_NOT_CONNECTED`.
 - **Checkpoints** ([`adapters/postgres/`](../src/felops/adapters/postgres/), [`migrate.py`](../src/felops/app/migrate.py)):
   `DatabaseSettings.checkpointer_backend` supports `auto`, `postgres`, and `memory`. `auto`
   wires LangGraph's `AsyncPostgresSaver` (with `JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)`)
   over the shared `PostgresPool` (`psycopg_pool.AsyncConnectionPool`, preserving existing DSN `options=`
-  and serializing concurrent `open()`/`close()` calls) when `DATABASE__URL` is
+  and serializing concurrent `open()`/`close()` calls, with `prepare_threshold=None` disabling
+  automatic prepared statements for PgBouncer compatibility) when `DATABASE__URL` is
   configured, and falls back to `InMemorySaver` otherwise; `memory` skips `PostgresPool` creation
   unless a pool is explicitly injected. Forward-only SQL migrations (`felops_schema_migrations`,
   autocommit guard, session advisory lock with leak-proof close on unlock failure, `SET LOCAL
-  statement_timeout = 0`, SHA-256 checksum checks) run via `uv run python -m felops.app.migrate`
-  and on startup when enabled. Postgres vendors (`psycopg`, `psycopg_pool`,
+  statement_timeout = 0`, SHA-256 checksum checks, and `prepare=False` in [`migrations.py`](../src/felops/adapters/postgres/migrations.py)
+  so multi-statement SQL files execute cleanly on real Postgres) run via `uv run python -m felops.app.migrate`
+  and on startup when enabled; the numbered migrations now include
+  [`0001_baseline.sql`](../src/felops/adapters/postgres/sql/0001_baseline.sql) and
+  [`0002_jobs.sql`](../src/felops/adapters/postgres/sql/0002_jobs.sql) (`jobs` table plus
+  workspace-scoped partial unique indexes). Postgres vendors (`psycopg`, `psycopg_pool`,
   `langgraph_checkpoint_postgres`) are forbidden across `services`, `orchestrator`, `domain`,
   `ports`, and `api` via `import-linter` (`7` contracts) and deferred off import paths.
 - **Wiring** ([`container.py`](../src/felops/app/container.py), [`main.py`](../src/felops/api/main.py)):
@@ -64,7 +97,10 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   TEI embeddings and Qdrant when their URLs are set, `PostgresPool` (`Container.postgres`) and
   `AsyncPostgresSaver` when Postgres checkpointing is active (opened lazily and initialized via
   `startup_container()`, with `postgres.close` pushed first onto `AsyncExitStack` so LIFO teardown
-  runs `message_service.shutdown()` before closing the pool), `BackendConnector` when
+  runs `message_service.shutdown()` before closing the pool), `Container.jobs` wiring
+  `PostgresJobRepository(PostgresPool)` when Postgres is active (falling back to
+  `InMemoryJobRepository` otherwise) into both `MessageService` and `get_jobs`
+  ([`deps.py`](../src/felops/api/deps.py)), `BackendConnector` when
   `BACKEND__URL` and `AUTH__AI_IDENTITY_TOKEN` are set, a dense retriever over embeddings/vector
   store, an ingestion pipeline (`HttpSourceFetcher`, `LightweightPdfParser` over `pdfplumber` +
   `pypdfium2` and `LightweightDocxParser` over `python-docx` + `lxml`, with `LocalFileImageStore`
@@ -118,8 +154,8 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   against `ToolRegistry.effective_for` (`DENY` outside `E_s` or on missing `agent_config`) and
   `requires_approval` (`REQUIRE_APPROVAL` / `ALLOW`), and is wired into `policy_check` in
   [`graph.py`](../src/felops/orchestrator/graph.py).
-- **Ports** ([`ports/`](../src/felops/ports/)): connector, embedding, ingestion, llm, memory, policy,
-  prompts, retrieval, tools, vector. No memory adapter exists.
+- **Ports** ([`ports/`](../src/felops/ports/)): connector, embedding, ingestion, jobs, llm, memory,
+  policy, prompts, retrieval, tools, vector. No memory adapter exists.
 - **Mocks** ([`mocks/`](../mocks/)): the mock backend serves `/catalog`, `/catalog/push`, config
   fixtures, `/files` (text, binary `.pdf`/`.docx`, and `.html` KB documents), `/webhooks/ai`, and
   `POST /internal/workspaces/{workspace_id}/tools/call` ([`app.py`](../mocks/mock_backend/app.py)).
@@ -142,7 +178,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   config check on pushes and pull requests to `dev` and `main`. CI sets no `LLM__API_KEY`, so the
   `live` tests skip ([`test_litellm_live.py`](../tests/unit/adapters/test_litellm_live.py)).
 
-## Execution Plan progress (local git and GitHub, 12 December 2026)
+## Execution Plan progress (local git and GitHub, 15 December 2026)
 
 Task names follow the Execution Plan at `ffa6fa3`. States come from GitHub issues and pull requests:
 Done is a closed issue with a merged PR; In review is an open PR; Not started is an open issue with
@@ -199,15 +235,15 @@ was not read.
 | 2.9 | Retrieval eval seed | Done ([brief](work/2.9-retrieval-eval-seed/brief.md), [plan](work/2.9-retrieval-eval-seed/plan.md)) | [#31](https://github.com/FelOps-platform/felops-ai/issues/31) | [#160](https://github.com/FelOps-platform/felops-ai/pull/160) |
 | 2.10 | Catalog sync | Done ([brief](work/2.10-catalog-sync/brief.md), [plan](work/2.10-catalog-sync/plan.md)) | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | [#158](https://github.com/FelOps-platform/felops-ai/pull/158) |
 
-**P3, Approval and resume:** one done, one implemented on `gamal/feature/3.1-postgres-checkpointer` (pending PR), one in review, eight not started, one superseded.
+**P3, Approval and resume:** four done (Task 3.1 [#162](https://github.com/FelOps-platform/felops-ai/pull/162), Task 3.2 [#164](https://github.com/FelOps-platform/felops-ai/pull/164), Task 3.3 [#133](https://github.com/FelOps-platform/felops-ai/pull/133), Task 3.5 [#163](https://github.com/FelOps-platform/felops-ai/pull/163)), one in review (Task 3.6 [#135](https://github.com/FelOps-platform/felops-ai/pull/135)), six not started, one superseded.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
-| 3.1 | Postgres checkpointer | Implemented on `gamal/feature/3.1-postgres-checkpointer` (pending PR; [brief](work/3.1-postgres-checkpointer/brief.md), [plan](work/3.1-postgres-checkpointer/plan.md)) | [#32](https://github.com/FelOps-platform/felops-ai/issues/32) | – |
-| 3.2 | `approval_gate` | Not started | [#33](https://github.com/FelOps-platform/felops-ai/issues/33) | – |
+| 3.1 | Postgres checkpointer | Done ([brief](work/3.1-postgres-checkpointer/brief.md), [plan](work/3.1-postgres-checkpointer/plan.md)) | [#32](https://github.com/FelOps-platform/felops-ai/issues/32) | [#162](https://github.com/FelOps-platform/felops-ai/pull/162) |
+| 3.2 | `approval_gate` | Done ([brief](work/3.2-approval-gate/brief.md), [plan](work/3.2-approval-gate/plan.md), [ADR-0009](adr/ADR-0009-two-node-approval-gate-interrupt.md)) | [#33](https://github.com/FelOps-platform/felops-ai/issues/33) | [#164](https://github.com/FelOps-platform/felops-ai/pull/164) |
 | 3.3 | Policy v1: `requires_approval` | Done | [#34](https://github.com/FelOps-platform/felops-ai/issues/34) | [#133](https://github.com/FelOps-platform/felops-ai/pull/133) |
 | 3.4 | Approval decision endpoint | Not started | [#35](https://github.com/FelOps-platform/felops-ai/issues/35) | – |
-| 3.5 | Jobs table, `GET .../jobs/{id}` | Not started | [#36](https://github.com/FelOps-platform/felops-ai/issues/36) | – |
+| 3.5 | Jobs table, `GET .../jobs/{id}` | Done ([brief](work/3.5-jobs-table-status-endpoint/brief.md), [plan](work/3.5-jobs-table-status-endpoint/plan.md)) | [#36](https://github.com/FelOps-platform/felops-ai/issues/36) | [#163](https://github.com/FelOps-platform/felops-ai/pull/163) |
 | 3.6 | Idempotency ledger | In review | [#37](https://github.com/FelOps-platform/felops-ai/issues/37) | [#135](https://github.com/FelOps-platform/felops-ai/pull/135) |
 | 3.7 | Tool outcome handling (the issue still says Verifier v0, marked superseded) | Superseded | [#38](https://github.com/FelOps-platform/felops-ai/issues/38) | [#136](https://github.com/FelOps-platform/felops-ai/pull/136) (closed) |
 | 3.8 | Planner v0 | Not started | [#39](https://github.com/FelOps-platform/felops-ai/issues/39) | – |
@@ -222,23 +258,25 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## In flight
 
-- **Open Phase 3 PR:** [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (task 3.6 idempotency ledger); see the table above.
+- **Open Phase 3 PR:** [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (Task 3.6 idempotency ledger); see the table above.
 - **[#38](https://github.com/FelOps-platform/felops-ai/issues/38)** (task 3.7): a 27 November comment marks the Verifier v0 scope superseded
   because verification moved to the Backend ([ADR-0004](adr/ADR-0004-backend-owns-verification.md)).
 
 ## Known gaps
 
-- **Approval gate not wired yet:** `PolicyEngine` v1 (task 3.3) returns `REQUIRE_APPROVAL` for
-  approval-flagged tools while `approval_gate` (`interrupt()`) lands in task 3.2, so Graph v2
-  (task 2.4) treats `REQUIRE_APPROVAL` fail-closed at `policy_check → responder` until task 3.2 lands.
+- **Approval HTTP resume endpoint pending:** Task `3.2` wires internal pause/resume (`approval_request` → `approval_gate` and `MessageService` `waiting_approval` locking), while the HTTP `POST /workspaces/{workspace_id}/approvals/{approval_id}/decision` endpoint belongs to Task `3.4`.
+- **Approval completion transition pending:** moving a paused job `waiting_approval → done | failed` once an approval decision arrives belongs to Task `3.4`; today the paused job keeps `waiting_approval` until then.
+- **Orphaned jobs after an ungraceful crash:** a process crash can leave `queued` / `running` rows behind, and startup does not resume or fail them yet; recovery is Task `5.8`.
+- **No Backend webhooks yet:** `job.completed` and `approval.required` webhooks to Backend `POST /webhooks/ai` are Task `3.10`.
+- **`ingest` jobs are not persisted yet:** they remain in `KnowledgeSourceService`'s in-memory store until Task `3.11`, even though `0002_jobs.sql` already permits `job_type = 'ingest'`.
 - **Catalog sync built; full `config:validate` diagnostics still pending:** Task 2.10 `#158` adds
   the `PUT /catalog` push and the startup `GET /catalog?full=true` pull with fail-soft seeding (see
   Tool registry above). What remains is task 4.10's richer validation: `config:validate` still
   returns the minimal task 2.5 stub, so user-facing `unknown_tool` / `tool_removed` /
   `tool_unreachable` diagnostics are not built yet.
 - **`tool.*` events are stream-only:** live `tool.started` / `tool.completed` reach SSE through
-  LangGraph's `custom` stream ([`emit_to_stream`](../src/felops/orchestrator/stream_events.py)), but
-  `state.execution_trace` records only `retrieval.completed` and `message.final`. The canonical
+  LangGraph's `custom` stream ([`emit_to_stream`](../src/felops/orchestrator/stream_events.py)), while
+  `state.execution_trace` records `retrieval.completed`, `approval.required`, `approval.resolved`, and `message.final`. The canonical
   `/trace` endpoint and Postgres events table are task 4.4.
 - **Router and responder prompts are inactive:** `prompts/platform/router.md` and
   `prompts/platform/responder.md` exist, but `router` and `responder` are deterministic Python nodes,
@@ -261,5 +299,4 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## Unknown
 
-- Whether `make up` brings the stack to healthy on `dev` (`d51256d`); not run for this page.
 - Code on open PR [#135](https://github.com/FelOps-platform/felops-ai/pull/135); only its GitHub metadata was read.

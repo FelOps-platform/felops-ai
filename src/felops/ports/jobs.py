@@ -24,17 +24,27 @@ class JobRepository(Protocol):
     ) -> tuple[Job, bool]:
         """Insert a queued job and return ``(job, created)``.
 
+        Raises ``ValueError`` if ``idempotency_key`` is not ``None`` and is blank/whitespace.
         If ``idempotency_key`` is already stored for ``ctx.workspace_id``, returns
         ``(stored_job, False)`` without inserting a new row.
-        If another ``queued`` or ``running`` job exists on ``conversation_id`` in
-        ``ctx.workspace_id``, raises ``ActiveJobExists``.
+
+        Concurrency rules on ``(ctx.workspace_id, conversation_id)``:
+        - For ``JobType.INTERACTIVE``, if any ``queued``, ``running``, or ``waiting_approval``
+          job exists on the conversation, raises ``ActiveJobExists``.
+        - For ``JobType.RESUME``, allowed while a job is ``waiting_approval``; raises
+          ``ActiveJobExists`` if another ``queued`` or ``running`` interactive/resume job
+          exists on the conversation.
         """
 
     async def get(self, ctx: WorkspaceContext, job_id: UUID | str) -> Job | None:
         """Return the job if it exists in ``ctx.workspace_id``, else ``None``."""
 
     async def find_by_approval_id(self, ctx: WorkspaceContext, approval_id: str) -> Job | None:
-        """Return the job paused on ``approval_id`` in ``ctx.workspace_id``, else ``None``."""
+        """Return the job matching ``(ctx.workspace_id, approval_id)`` regardless of status.
+
+        Callers that require an active pause (such as Task 3.4 approval resume) must
+        verify ``job.status is JobStatus.WAITING_APPROVAL``.
+        """
 
     async def transition(
         self,
@@ -46,6 +56,15 @@ class JobRepository(Protocol):
         approval_id: str | None = None,
     ) -> bool:
         """Transition ``job_id`` to ``to`` if its current status is in ``ALLOWED_FROM[to]``.
+
+        Validates arguments via ``validate_transition(to, approval_id, error=error)``:
+        ``error`` is accepted only when ``to is JobStatus.FAILED``, and a non-blank
+        (stripped) ``approval_id`` is required when and only when
+        ``to is JobStatus.WAITING_APPROVAL``.
+
+        Raises ``DuplicateApprovalId`` if ``(ctx.workspace_id, approval_id)`` is already
+        assigned to another job, and ``ActiveJobExists`` if entering ``waiting_approval``
+        while another ``waiting_approval`` job already exists on the conversation.
 
         Returns ``True`` if updated, ``False`` if missing, owned by another workspace,
         or the transition is not allowed from the current status.

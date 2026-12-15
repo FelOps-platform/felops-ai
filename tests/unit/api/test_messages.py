@@ -298,3 +298,22 @@ def test_second_turn_keeps_checkpointed_history(client: TestClient) -> None:
     config = {"configurable": {"thread_id": "ws-turns:conv-turns"}}
     messages = app.state.graph.get_state(config).values["messages"]
     assert len(messages) == 4  # human, ai, human, ai
+
+
+def test_checkpoint_paused_conversation_busy_returns_409(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from felops.services.message_service import ConversationBusy
+
+    async def _raise_paused(_command):
+        raise ConversationBusy(conversation_id="conv-paused", approval_id="apr_restart_1")
+
+    monkeypatch.setattr(app.state.container.message_service, "submit_message", _raise_paused)
+    resp = client.post(
+        "/workspaces/ws-1/conversations/conv-paused/messages",
+        headers=_headers("key-paused-409"),
+        json=_valid_payload(),
+    )
+    assert resp.status_code == 409
+    assert "apr_restart_1" in resp.json()["detail"]

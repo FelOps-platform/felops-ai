@@ -454,6 +454,7 @@ class ToolsSettings(BaseModel):
     catalog_path: NonBlankStr = "fixtures/catalog/catalog.json"
     subagents_dir: NonBlankStr = "config/subagents"
     max_steps: int = Field(default=1, ge=1, le=5)
+    approval_ttl_seconds: float = Field(default=86_400.0, gt=0, allow_inf_nan=False)
 
     def resolve_catalog_path(self) -> Path:
         return _resolve_under_project_root(self.catalog_path)

@@ -22,6 +22,7 @@ is derived from ``effect_summary`` (§4.3).
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
@@ -30,6 +31,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 _NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 _CATALOG_FIELDS: tuple[str, ...] = (
     "tool_id",
@@ -102,6 +104,34 @@ class ToolSpec(BaseModel, frozen=True):
     def is_side_effecting(self) -> bool:
         """Return ``True`` when the tool declares a non-null ``effect_summary``."""
         return self.side_effect_class is SideEffectClass.SIDE_EFFECTING
+
+
+def render_template(template: str | None, values: Mapping[str, Any]) -> str:
+    """Substitute flat ``{field}`` placeholders and leave everything else literal.
+
+    Templates are backend-owned strings, so dotted paths, indexing, and format
+    specs are left literal rather than evaluated against Python objects.
+    """
+    if not template:
+        return ""
+    return _PLACEHOLDER.sub(
+        lambda match: (
+            str(values[match.group(1)])
+            if match.group(1) in values
+            else match.group(0)
+        ),
+        template,
+    )
+
+
+def render_effect_summary(spec: ToolSpec, arguments: Mapping[str, Any]) -> str:
+    """Render a tool's declared effect, or describe a read-only call's arguments."""
+    if spec.effect_summary:
+        return render_template(spec.effect_summary, arguments)
+    params_str = ", ".join(f"{key}={arguments[key]}" for key in sorted(arguments))
+    if params_str:
+        return f"Run {spec.tool_id} ({params_str})"
+    return f"Run {spec.tool_id}"
 
 
 def effective_tools(
