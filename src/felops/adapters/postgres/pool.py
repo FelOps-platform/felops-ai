@@ -51,7 +51,7 @@ class PostgresPool:
         self._lifecycle_lock = asyncio.Lock()
         # AsyncPostgresSaver.setup() runs CREATE INDEX CONCURRENTLY (requires
         # autocommit=True) and indexes rows by column name (dict_row).
-        # prepare_threshold=0 keeps transaction-pooler (PgBouncer) compatibility.
+        # prepare_threshold=None disables automatic prepared statements for PgBouncer compatibility.
         self._pool: AsyncConnectionPool[AsyncConnection[DictRow]] = AsyncConnectionPool(
             conninfo=config.dsn,
             min_size=config.min_size,
@@ -62,7 +62,7 @@ class PostgresPool:
             open=False,
             kwargs={
                 "autocommit": True,
-                "prepare_threshold": 0,
+                "prepare_threshold": None,
                 "row_factory": dict_row,
                 "connect_timeout": max(1, math.ceil(config.connect_timeout)),
                 "options": _build_pool_options(config.dsn, config.statement_timeout_ms),

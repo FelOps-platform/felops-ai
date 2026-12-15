@@ -59,11 +59,12 @@ felops-ai/
 │   │   ├── 2.10-catalog-sync/      # brief.md, plan.md (catalog sync: PUT /catalog + startup pull)
 │   │   ├── 3.1-postgres-checkpointer/ # brief.md, plan.md (shared Postgres pool, SQL migrations, checkpointer)
 │   │   ├── 3.2-approval-gate/      # brief.md, plan.md (two-node approval_request -> approval_gate, interrupt pause & fail-closed resume)
+│   │   ├── 3.5-jobs-table-status-endpoint/ # brief.md, plan.md (Postgres jobs table, JobRepository, GET /jobs/{id})
 │   │   └── pre-p3-hardening/       # plan.md (H1/H2, M1–M6, L1–L2, L4–L6 fixes; deferred items)
 │   ├── project-context.md          # verified technical state on dev
 │   └── tree.txt                    # repository structure map (this file)
 │
-├── tests/                          # unit (adapters incl. test_docx_parser_security.py, test_postgres_config_and_pool.py, test_postgres_migrations.py, test_postgres_checkpointer.py, api incl. test_agents.py, app, domain incl. test_approval_helpers.py, evals, mocks, orchestrator incl. test_approval_gate.py, ports/test_ingestion_ports.py, services), integration (incl. test_postgres_checkpointer_live.py, test_approval_gate_live.py), support/docx_builder.py, fakes
+├── tests/                          # unit (adapters incl. test_docx_parser_security.py, test_postgres_config_and_pool.py, test_postgres_migrations.py, test_postgres_checkpointer.py, test_postgres_jobs.py, api incl. test_agents.py, test_jobs.py, app, domain incl. test_approval_helpers.py, evals, mocks, orchestrator incl. test_approval_gate.py, ports/test_ingestion_ports.py, ports/test_job_repository_contract.py, services incl. test_run_graph_job.py), integration (incl. test_postgres_checkpointer_live.py, test_approval_gate_live.py, test_jobs_live.py), support/docx_builder.py, fakes (incl. jobs.py, job_contract.py)
 │
 └── src/felops/
     ├── domain/                     # shared language, pure logic (§4.1 inv.7). No I/O. Anyone may import.
@@ -71,7 +72,7 @@ felops-ai/
     │   ├── agent.py                # P0·0.3 — AgentRef, AgentConfig, constant customer_support
     │   ├── events.py               # P0·0.3 — event envelope (§7.2)
     │   ├── ingestion.py            # P1·1.3, #152 — SourceType, PageRoute, ExtractedImageRef, ParsedDocument, IngestionError
-    │   ├── job.py                  # job status models (approval_id on waiting_approval)
+    │   ├── job.py                  # P1·1.7, P3·3.2, P3·3.5 — JobStatus, JobType, ALLOWED_FROM, validate_transition, ActiveJobExists, DuplicateApprovalId, hydrate_job_metadata
     │   ├── knowledge_source.py     # source record domain model
     │   ├── memory.py               # memory scope and item types
     │   ├── policy.py               # P2·2.3 — PolicyDecision, Decision (§4 Policy)
@@ -85,6 +86,7 @@ felops-ai/
     │   ├── connector.py            # P0·0.6, #148 — Connector (Backend REST call, idem_key required)
     │   ├── embedding.py            # P0·0.5 — EmbeddingModel, EmbeddingError
     │   ├── ingestion.py            # P1·1.3, #152 — TextFetcher, SourceFetcher, DocumentParser, VisionClient, ImageStore, Chunker
+    │   ├── jobs.py                 # P3·3.5 — JobRepository (create, get, find_by_approval_id, transition)
     │   ├── llm.py                  # P0·0.4 — LLMProvider
     │   ├── memory.py               # P0·0.6 — MemoryStore
     │   ├── policy.py               # P2·2.3 — PolicyEvaluator (§4 Policy, §5.1)
@@ -99,7 +101,7 @@ felops-ai/
     │   ├── embedding/              # P1·1.2 — tei.py (async TEI BGE-M3 client)
     │   ├── ingestion/              # P1·1.3, #152, #156, #157 — fetcher.py (HttpSourceFetcher), _markdown.py, _pdf_config.py, pdf_parser.py, _pdf_layout.py, _docx_config.py, docx_parser.py, _docx_layout.py, _url_config.py, url_parser.py, vision.py, image_store.py, chunker.py
     │   ├── llm/                    # P0·0.7 — litellm.py, _common.py · vllm P8
-    │   ├── postgres/               # P3·3.1 — config.py, pool.py, migrations.py, checkpointer.py, sql/0001_baseline.sql
+    │   ├── postgres/               # P3·3.1, P3·3.5 — config.py, pool.py, migrations.py, checkpointer.py, jobs.py (PostgresJobRepository), sql/0001_baseline.sql, sql/0002_jobs.sql
     │   ├── prompts/                # P0·0.7, #147 — file_store.py (ADR-0006)
     │   └── vector/                 # P1·1.1 — qdrant.py (QdrantVectorStore)
     │   # grows: heading_chunker P3·3.12 · arabic_norm P4 · memory P4 · rerank P8 · guardrails P9
@@ -110,8 +112,9 @@ felops-ai/
     │   ├── event_bus.py            # P1·1.8 — in-process per-conversation EventBus
     │   ├── executor.py             # P2·2.2 — Executor v0 (Connector + ToolRegistry + tool.* events)
     │   ├── ingestion/              # P1·1.3, #152 — pipeline.py (IngestionPipeline), text.py (normalization & hashing)
+    │   ├── jobs.py                 # P3·3.5 — InMemoryJobRepository (parity fallback when Postgres is disabled)
     │   ├── knowledge_sources.py    # P1·1.9 — InMemorySourceStore, KnowledgeSourceService
-    │   ├── message_service.py      # P1·1.7, P2·2.5, P2·2.6 — async message job runner, agent_config snapshot + effective_tools recompute, TraceEvent dispatch & Idempotency-Key ledger
+    │   ├── message_service.py      # P1·1.7, P2·2.5, P2·2.6, P3·3.5 — async message job runner (run_graph_job), JobRepository-backed idempotency & pause lifecycle, agent_config snapshot + effective_tools recompute, TraceEvent dispatch
     │   ├── model_gateway.py        # P0 — one provider, direct (plan §5 map) · v1 P5 · tiers P8
     │   ├── policy.py               # P2·2.3 / P3·3.3 — PolicyEngine v1 (allowlist + requires_approval, §4 Policy)
     │   ├── retrieval/              # P1·1.4 — dense.py (DenseRetriever)
@@ -135,16 +138,16 @@ felops-ai/
     │   # grows: planner P3 · guardrails_out, memory_writer P4 · sub_agent_selector P10 (§6.6 seam)
     │
     ├── app/                        # composition root (Factory §5.3). ONLY place importing adapters.
-    │   ├── container.py            # P0, #152, P2·2.4, P2·2.10, P3·3.1 — wire graph, PostgresPool/AsyncPostgresSaver, startup_container, ingestion, connectors, tools, late catalog_source
+    │   ├── container.py            # P0, #152, P2·2.4, P2·2.10, P3·3.1, P3·3.5 — wire graph, PostgresPool/AsyncPostgresSaver, Container.jobs (PostgresJobRepository / InMemoryJobRepository), startup_container, ingestion, connectors, tools, late catalog_source
     │   ├── migrate.py              # P3·3.1 — python -m felops.app.migrate CLI runner
     │   └── settings.py             # Pydantic settings merging config/default.yaml, .env, and __ env overrides
     │   # grows: webhooks P3 · startup P5
     │
     ├── api/                        # thin FastAPI transport (§7). No logic.
-    │   ├── main.py                 # P0, P2·2.10, P3·3.1 — app factory, lifespan (startup_container, startup catalog sync, LIFO postgres.close), /health
-    │   ├── deps.py                 # P0, P2·2.5, P3·3.1 — get_workspace_context, verify_backend_identity, get_tool_registry, get_postgres (§2.3)
+    │   ├── main.py                 # P0, P2·2.10, P3·3.1, P3·3.5 — app factory, lifespan (startup_container, startup catalog sync, LIFO postgres.close), /health, jobs router
+    │   ├── deps.py                 # P0, P2·2.5, P3·3.1, P3·3.5 — get_workspace_context, verify_backend_identity, get_tool_registry, get_postgres, get_jobs (§2.3)
     │   ├── knowledge_sources.py    # P1·1.9, #151 — POST/GET /workspaces/{workspace_id}/knowledge-sources
-    │   ├── routes/                 # agents.py (config:validate P2·2.5), catalog.py (PUT /catalog P2·2.10), events.py (SSE P1·1.8), messages.py (202+job_id P1·1.7)
+    │   ├── routes/                 # agents.py (config:validate P2·2.5), catalog.py (PUT /catalog P2·2.10), events.py (SSE P1·1.8), jobs.py (GET /jobs/{job_id} P3·3.5), messages.py (202+job_id P1·1.7)
     │   └── schemas/                # agents.py, catalog.py (catalog push P2·2.10), messages.py — §7.1 Pydantic request/response models
     │
     └── observability/              # reserved for §3 tracing & structured logging

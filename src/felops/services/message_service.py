@@ -1,28 +1,31 @@
 """Submit-message use case (§2.2, §7.1, §8.2 step 1).
 
 Responsibilities:
-  1. Check in-memory idempotency ledger for duplicate Idempotency-Key.
-  2. Check no other job is currently running on the same conversation.
-  3. Create a Job with status=QUEUED.
-  4. Resolve AgentRef (V1: static customer_support, external).
-  5. Build initial AgentState from the request.
-  6. Spawn an asyncio background task that:
-     a. Sets job status to RUNNING.
-     b. Streams graph updates with the initial state and thread config.
-     c. Sets job status to DONE on success, FAILED on exception.
-  7. Return the Job (caller extracts job_id for the 202 response).
+  1. Enforce workspace/conversation concurrency and idempotency via ``JobRepository``.
+  2. Check persisted checkpoint approval state as defense-in-depth.
+  3. Create a ``Job`` with status=``QUEUED`` via ``JobRepository``.
+  4. Resolve ``AgentRef`` (V1: static customer_support, external) and ``effective_tools``.
+  5. Build initial ``AgentState`` from the request.
+  6. Spawn an asyncio background task running ``run_graph_job()`` which:
+     a. Sets job status to ``RUNNING``.
+     b. Streams graph updates and custom deltas to ``EventBus``.
+     c. On approval interrupt, commits ``WAITING_APPROVAL`` + ``approval_id`` before
+        emitting ``approval.required`` / holding reply, leaving the job paused.
+     d. On clean completion, sets job status to ``DONE`` and emits ``job.completed``.
+     e. On exception or non-paused cancellation, sets job status to ``FAILED``.
+  7. Return the ``Job`` (caller extracts ``job_id`` for the 202 response).
 
 Future extension points (documented, not built):
-  - Task 3.4: resume_job() function for approval decisions.
-  - Task 3.5: replace in-memory dicts with Postgres-backed JobRepository.
-  - Task 3.10: webhook call at step 6c.
-  - Task 5.8: startup recovery scan of RUNNING jobs.
+  - Task 3.4: ``resume_job()`` reusing ``run_graph_job()`` for approval decisions.
+  - Task 3.10: webhook delivery on job completion / pause.
+  - Task 5.8: startup recovery scan of orphaned ``QUEUED`` / ``RUNNING`` jobs.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import inspect
 import logging
 import re
@@ -37,11 +40,13 @@ from langgraph.graph.state import CompiledStateGraph
 
 from felops.domain.agent import DEFAULT_AUDIENCE, DEFAULT_SUB_AGENT_ID
 from felops.domain.events import EventType
-from felops.domain.job import Job, JobSender, JobStatus, JobType
+from felops.domain.job import ActiveJobExists, Job, JobSender, JobStatus, JobType
 from felops.domain.state import AgentConfig, ApprovalStatus, TraceEvent
 from felops.domain.workspace import WorkspaceContext, make_thread_id, workspace_ctx_var
+from felops.ports.jobs import JobRepository
 from felops.ports.tools import ToolRegistryPort
 from felops.services.event_bus import EventBus
+from felops.services.jobs import InMemoryJobRepository
 
 logger = logging.getLogger(__name__)
 
@@ -65,20 +70,390 @@ def _is_retryable(exc: BaseException) -> bool:
     return isinstance(exc, _TRANSIENT_ERRORS)
 
 
-def _extract_interrupt_approval_id(interrupts: Any) -> str | None:
-    if isinstance(interrupts, Mapping):
-        items: Sequence[Any] = (interrupts,)
-    elif isinstance(interrupts, Sequence) and not isinstance(interrupts, (str, bytes)):
-        items = interrupts
-    else:
-        items = (interrupts,)
+def _normalize_interrupt_items(raw_interrupts: Any) -> tuple[Any, ...]:
+    if raw_interrupts is None:
+        return ()
+    if isinstance(raw_interrupts, Mapping):
+        return (raw_interrupts,)
+    if isinstance(raw_interrupts, Sequence) and not isinstance(raw_interrupts, (str, bytes)):
+        return tuple(raw_interrupts)
+    return (raw_interrupts,)
+
+
+def _extract_approval_id_from_interrupts(raw_interrupts: Any, *, strict: bool) -> str | None:
+    items = _normalize_interrupt_items(raw_interrupts)
+    if not items:
+        return None
     for item in items:
         value = getattr(item, "value", item)
         if isinstance(value, Mapping):
             raw_id = value.get("approval_id")
             if isinstance(raw_id, str) and raw_id.strip():
                 return raw_id.strip()
+    if strict:
+        raise ValueError("interrupt payload must be a dict containing a non-empty 'approval_id'")
     return None
+
+
+async def _extract_interrupt_approval_id(
+    graph: CompiledStateGraph,
+    config: RunnableConfig,
+) -> tuple[bool, str | None]:
+    """Inspect graph state after execution when a checkpointer is attached.
+
+    Returns ``(interrupted, approval_id)``. Raises ``ValueError`` if interrupted
+    without a mapping payload containing a non-empty string ``"approval_id"``.
+    """
+    if getattr(graph, "checkpointer", None) is None:
+        return False, None
+    aget_state = getattr(graph, "aget_state", None)
+    if not inspect.iscoroutinefunction(aget_state):
+        return False, None
+    snapshot = await aget_state(config)
+    if snapshot is None:
+        return False, None
+    interrupts: list[Any] = list(_normalize_interrupt_items(getattr(snapshot, "interrupts", None)))
+    for task in getattr(snapshot, "tasks", None) or ():
+        interrupts.extend(_normalize_interrupt_items(getattr(task, "interrupts", None)))
+    if not interrupts:
+        return False, None
+    return True, _extract_approval_id_from_interrupts(interrupts, strict=True)
+
+
+async def _transition_job_record(
+    jobs: JobRepository,
+    ctx: WorkspaceContext,
+    job: Job,
+    to: JobStatus,
+    *,
+    error: str | None = None,
+    approval_id: str | None = None,
+) -> bool:
+    updated = await jobs.transition(
+        ctx,
+        job.job_id,
+        to,
+        error=error,
+        approval_id=approval_id,
+    )
+    if updated:
+        now = datetime.now(timezone.utc)
+        job.status = to
+        if error is not None:
+            job.error = error
+        if approval_id is not None:
+            job.approval_id = approval_id.strip()
+        job.updated_at = now
+        if to in {JobStatus.DONE, JobStatus.FAILED}:
+            job.finished_at = now
+    return updated
+
+
+def _publish_event(
+    event_bus: EventBus | None,
+    job: Job,
+    event_type: EventType,
+    data: dict[str, Any],
+    sub_agent_id: str = DEFAULT_SUB_AGENT_ID,
+) -> None:
+    """Publish one event for ``job`` without allowing bus errors to fail it."""
+    if event_bus is None:
+        return
+    try:
+        event_bus.publish(
+            event_type=event_type,
+            workspace_id=job.workspace_id,
+            agent_id=job.agent_id,
+            conversation_id=job.conversation_id,
+            job_id=job.job_id,
+            sub_agent_id=sub_agent_id,
+            data=data,
+        )
+    except Exception:
+        logger.exception("Failed to publish %s for job %s.", event_type.value, job.job_id)
+
+
+def _emit_trace_event_to_bus(
+    event_bus: EventBus | None,
+    job: Job,
+    channel: str,
+    trace_event: TraceEvent,
+    sub_agent_id: str,
+    *,
+    streamed: bool = False,
+) -> bool:
+    try:
+        event_type = EventType(trace_event.event_type)
+    except ValueError:
+        logger.warning("Unknown trace event type %r; skipping.", trace_event.event_type)
+        return False
+
+    if event_type is EventType.MESSAGE_DELTA and channel == "whatsapp":
+        return False
+
+    data = dict(trace_event.data)
+
+    if event_type is EventType.MESSAGE_FINAL and channel != "whatsapp" and not streamed:
+        text = data.get("text")
+        if isinstance(text, str):
+            # NOTE: post-completion chunking, NOT token streaming (Task 1.8 Phase D
+            # replaces this).
+            for chunk in _iter_text_deltas(text):
+                _publish_event(
+                    event_bus,
+                    job,
+                    EventType.MESSAGE_DELTA,
+                    {"text": chunk},
+                    sub_agent_id,
+                )
+
+    _publish_event(event_bus, job, event_type, data, sub_agent_id)
+    return event_type is EventType.MESSAGE_FINAL
+
+
+def _collect_update_trace_events(update: Mapping[str, Any]) -> tuple[list[TraceEvent], bool]:
+    events: list[TraceEvent] = []
+    has_approval_required = False
+    for node_name, node_output in update.items():
+        if node_name == "__interrupt__" or not isinstance(node_output, dict):
+            continue
+        for trace_event in node_output.get("execution_trace") or ():
+            if not isinstance(trace_event, TraceEvent):
+                logger.warning("Malformed execution trace entry; skipping.")
+                continue
+            if trace_event.event_type == EventType.APPROVAL_REQUIRED.value:
+                has_approval_required = True
+            events.append(trace_event)
+    return events, has_approval_required
+
+
+# Interface for task 3.2: when approval_gate calls interrupt(payload),
+# payload must be a dict containing a non-empty string key "approval_id".
+# Per ADR-0009, orchestrator nodes remain pure and never touch JobRepository directly;
+# run_graph_job() buffers pre-interrupt approval.required events and commits
+# WAITING_APPROVAL + approval_id BEFORE emitting approval.required to EventBus.
+#
+# Hand-off notes for downstream tasks:
+# - Task 3.4 / 3.10: Design §6.5 is silent on whether the paused waiting_approval job
+#   transitions to DONE on resume; keep waiting_approval -> done|failed in ALLOWED_FROM
+#   and avoid emitting a duplicate job.completed webhook if transitioned.
+# - Task 5.8: startup recovery should handle orphaned queued jobs alongside running jobs.
+# - Task 7.10: Postgres Idempotency-Key persistence for messages is covered by jobs_idempotency_uq.
+async def run_graph_job(
+    *,
+    jobs: JobRepository,
+    graph: CompiledStateGraph,
+    ctx: WorkspaceContext,
+    job: Job,
+    graph_input: Any,
+    config: RunnableConfig,
+    event_bus: EventBus | None = None,
+    channel: str = "",
+    sub_agent_id: str = DEFAULT_SUB_AGENT_ID,
+) -> None:
+    """Run one graph invocation, stream SSE events, and record the job outcome.
+
+    ``graph_input`` is the initial state for interactive jobs and a
+    ``Command(resume=...)`` for resume jobs (Task 3.4 reuses this function).
+    """
+    streamed = False
+    final_published = False
+    paused_approval_id: str | None = None
+    pending_approval_id: str | None = None
+    buffered_approval_events: list[TraceEvent] = []
+
+    def _flush_buffered() -> None:
+        nonlocal final_published
+        if not buffered_approval_events:
+            return
+        for trace_event in buffered_approval_events:
+            final_published = (
+                _emit_trace_event_to_bus(
+                    event_bus,
+                    job,
+                    channel,
+                    trace_event,
+                    sub_agent_id,
+                    streamed=streamed,
+                )
+                or final_published
+            )
+        buffered_approval_events.clear()
+
+    async def _enter_waiting_approval(approval_id: str) -> None:
+        nonlocal paused_approval_id, pending_approval_id
+        pending_approval_id = approval_id
+        updated = await _transition_job_record(
+            jobs,
+            ctx,
+            job,
+            JobStatus.WAITING_APPROVAL,
+            approval_id=approval_id,
+        )
+        if not updated and job.status is not JobStatus.WAITING_APPROVAL:
+            stored = await jobs.get(ctx, job.job_id)
+            if stored is not None and stored.status is JobStatus.WAITING_APPROVAL:
+                job.status = stored.status
+                job.approval_id = stored.approval_id
+                job.updated_at = stored.updated_at
+            else:
+                buffered_approval_events.clear()
+                return
+        paused_approval_id = job.approval_id or approval_id
+        _flush_buffered()
+
+    try:
+        if not await _transition_job_record(jobs, ctx, job, JobStatus.RUNNING):
+            logger.warning("Job %s could not transition to running; skipping.", job.job_id)
+            return
+
+        async for mode, payload in graph.astream(
+            graph_input,
+            config=config,
+            stream_mode=["updates", "custom"],
+        ):
+            if mode == "updates":
+                if not isinstance(payload, dict):
+                    continue
+                trace_events, has_approval_required = _collect_update_trace_events(payload)
+                if payload.get("__interrupt__"):
+                    approval_id = _extract_approval_id_from_interrupts(
+                        payload["__interrupt__"],
+                        strict=True,
+                    )
+                    if approval_id is None:
+                        raise ValueError("interrupt payload must contain a non-empty 'approval_id'")
+                    if trace_events:
+                        buffered_approval_events.extend(trace_events)
+                    await _enter_waiting_approval(approval_id)
+                elif has_approval_required or buffered_approval_events:
+                    buffered_approval_events.extend(trace_events)
+                else:
+                    for trace_event in trace_events:
+                        final_published = (
+                            _emit_trace_event_to_bus(
+                                event_bus,
+                                job,
+                                channel,
+                                trace_event,
+                                sub_agent_id,
+                                streamed=streamed,
+                            )
+                            or final_published
+                        )
+            elif mode == "custom":
+                if isinstance(payload, TraceEvent):
+                    # Live node events (tool.*) take the same path as trace events.
+                    final_published = (
+                        _emit_trace_event_to_bus(
+                            event_bus,
+                            job,
+                            channel,
+                            payload,
+                            sub_agent_id,
+                            streamed=streamed,
+                        )
+                        or final_published
+                    )
+                    if (
+                        payload.event_type == EventType.MESSAGE_DELTA.value
+                        and channel != "whatsapp"
+                    ):
+                        streamed = True
+                elif (
+                    channel != "whatsapp"
+                    and isinstance(payload, dict)
+                    and isinstance(payload.get("text"), str)
+                ):
+                    _publish_event(
+                        event_bus,
+                        job,
+                        EventType.MESSAGE_DELTA,
+                        {"text": payload["text"]},
+                        sub_agent_id,
+                    )
+                    streamed = True
+
+        if paused_approval_id is None and not final_published:
+            interrupted, fallback_approval_id = await _extract_interrupt_approval_id(graph, config)
+            if interrupted:
+                if fallback_approval_id is None:
+                    raise ValueError("interrupt payload must contain a non-empty 'approval_id'")
+                await _enter_waiting_approval(fallback_approval_id)
+
+        if paused_approval_id is None and buffered_approval_events:
+            _flush_buffered()
+
+        if paused_approval_id is not None or job.status is JobStatus.WAITING_APPROVAL:
+            logger.info(
+                "Job %s paused waiting for approval %s (workspace=%s, conversation=%s).",
+                job.job_id,
+                job.approval_id or paused_approval_id,
+                job.workspace_id,
+                job.conversation_id,
+            )
+            return
+
+        transitioned = await _transition_job_record(jobs, ctx, job, JobStatus.DONE)
+        if transitioned and final_published:
+            _publish_event(
+                event_bus,
+                job,
+                EventType.JOB_COMPLETED,
+                {"status": job.status.value},
+                sub_agent_id,
+            )
+        logger.info("Job %s completed with status=%s.", job.job_id, job.status.value)
+    except asyncio.CancelledError:
+        target_approval_id = paused_approval_id or pending_approval_id
+        if target_approval_id is not None or job.status is JobStatus.WAITING_APPROVAL:
+            if target_approval_id is not None and job.status is not JobStatus.WAITING_APPROVAL:
+                try:
+                    await asyncio.shield(
+                        _transition_job_record(
+                            jobs,
+                            ctx,
+                            job,
+                            JobStatus.WAITING_APPROVAL,
+                            approval_id=target_approval_id,
+                        )
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to persist waiting_approval during cancellation of job %s.",
+                        job.job_id,
+                    )
+            raise
+        try:
+            await asyncio.shield(
+                _transition_job_record(jobs, ctx, job, JobStatus.FAILED, error=ERROR_CANCELLED)
+            )
+        except Exception:
+            logger.exception("Failed to transition cancelled job %s to failed.", job.job_id)
+        raise
+    except Exception as exc:
+        logger.exception(
+            "Job %s failed (workspace=%s, conversation=%s).",
+            job.job_id,
+            job.workspace_id,
+            job.conversation_id,
+        )
+        if paused_approval_id is None and job.status is not JobStatus.WAITING_APPROVAL:
+            try:
+                await _transition_job_record(jobs, ctx, job, JobStatus.FAILED, error=ERROR_INTERNAL)
+            except Exception:
+                logger.exception("Failed to mark job %s as failed.", job.job_id)
+            _publish_event(
+                event_bus,
+                job,
+                EventType.ERROR,
+                {
+                    "code": ERROR_INTERNAL,
+                    "retryable": _is_retryable(exc),
+                    "message": "Internal error",
+                },
+                sub_agent_id,
+            )
 
 
 @dataclass(frozen=True)
@@ -94,6 +469,7 @@ class SubmitMessageCommand:
     locale: str
     sender: JobSender | None
     agent_config: AgentConfig
+    request: dict[str, Any] | None = None
 
 
 class DuplicateIdempotencyKey(Exception):
@@ -137,16 +513,9 @@ class ConversationBusy(Exception):
 
 
 class MessageService:
-    """Stateful service managing job submission and the idempotency ledger.
+    """Stateful service managing job submission and background graph execution.
 
     Instantiated once per process (in the Container) and shared across requests.
-
-    Attributes:
-        _idempotency_ledger: (workspace_id, idempotency_key) → Job. In-memory for P1.
-        _active_jobs:        (workspace_id, conversation_id) → Job for non-terminal
-                             jobs only (one-job-per-conversation).
-        _jobs:               (workspace_id, job_id) → Job for status lookup (task 3.5).
-        _tasks:              Strong refs to running background tasks.
     """
 
     def __init__(
@@ -154,22 +523,23 @@ class MessageService:
         graph: CompiledStateGraph,
         event_bus: EventBus | None = None,
         tool_registry: ToolRegistryPort | None = None,
+        jobs: JobRepository | None = None,
     ) -> None:
         self._graph = graph
         self._event_bus = event_bus if event_bus is not None else EventBus()
         self._tool_registry = tool_registry
-        self._idempotency_ledger: dict[tuple[str, str], Job] = {}
-        self._active_jobs: dict[tuple[str, str], Job] = {}
-        self._jobs: dict[tuple[str, str], Job] = {}
+        self._jobs: JobRepository = jobs if jobs is not None else InMemoryJobRepository()
+        self._in_flight_jobs: dict[tuple[str, str], tuple[WorkspaceContext, Job]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._tasks_by_job: dict[tuple[str, str], asyncio.Task[None]] = {}
 
     @property
     def event_bus(self) -> EventBus:
         return self._event_bus
 
-    def get_job(self, workspace_id: str, job_id: str) -> Job | None:
-        """Look up a job by workspace and id. Used by GET /jobs/{id} (task 3.5)."""
-        return self._jobs.get((workspace_id, job_id))
+    async def get_job(self, ctx: WorkspaceContext, job_id: str) -> Job | None:
+        """Look up a job by workspace context and id."""
+        return await self._jobs.get(ctx, job_id)
 
     async def _pending_checkpoint_approval(self, thread_config: RunnableConfig) -> str | None:
         """Return a pending ``approval_id`` if *thread_config* is paused at an approval gate."""
@@ -182,10 +552,12 @@ class MessageService:
         if snapshot is None:
             return None
 
-        interrupts: list[Any] = list(getattr(snapshot, "interrupts", None) or ())
+        interrupts: list[Any] = list(
+            _normalize_interrupt_items(getattr(snapshot, "interrupts", None))
+        )
         for task in getattr(snapshot, "tasks", None) or ():
-            interrupts.extend(getattr(task, "interrupts", None) or ())
-        approval_id = _extract_interrupt_approval_id(interrupts)
+            interrupts.extend(_normalize_interrupt_items(getattr(task, "interrupts", None)))
+        approval_id = _extract_approval_id_from_interrupts(interrupts, strict=False)
         if approval_id is not None:
             return approval_id
 
@@ -194,67 +566,41 @@ class MessageService:
         if next_nodes and isinstance(values, Mapping):
             active_id = values.get("active_approval_id")
             if isinstance(active_id, str) and active_id.strip():
+                cleaned_active_id = active_id.strip()
                 for item in values.get("pending_approvals") or ():
                     if (
-                        getattr(item, "approval_id", None) == active_id
+                        getattr(item, "approval_id", None) == cleaned_active_id
                         and getattr(item, "status", None) is ApprovalStatus.PENDING
                     ):
-                        return active_id
+                        return cleaned_active_id
         return None
 
     async def submit_message(self, command: SubmitMessageCommand) -> Job:
         """Submit a new message for processing.
 
         Raises DuplicateIdempotencyKey if the key was already seen in this workspace.
-        Raises ConversationBusy if a non-terminal job exists or the thread is paused in
-        ``waiting_approval`` on its persisted checkpoint.
+        Raises ConversationBusy if a non-terminal or waiting_approval job exists,
+        or if the thread is paused in ``waiting_approval`` on its persisted checkpoint.
         """
-        # 1. Idempotency check
-        ledger_key = (command.workspace.workspace_id, command.idempotency_key)
-        existing = self._idempotency_ledger.get(ledger_key)
-        if existing is not None:
-            raise DuplicateIdempotencyKey(existing)
-
-        # 2. One-job-per-conversation check (in-memory slot + persisted checkpoint guard)
-        conv_key = (command.workspace.workspace_id, command.conversation_id)
-        active = self._active_jobs.get(conv_key)
-        if active is not None:
-            raise ConversationBusy(active)
-
-        thread_config: RunnableConfig = {
-            "configurable": {
-                "thread_id": make_thread_id(command.workspace.workspace_id, command.conversation_id)
-            }
-        }
-        paused_approval_id = await self._pending_checkpoint_approval(thread_config)
-        if paused_approval_id is not None:
-            raise ConversationBusy(
-                conversation_id=command.conversation_id,
-                approval_id=paused_approval_id,
-            )
-
-        # Re-check in-memory guards after awaiting checkpointer state to prevent races.
-        existing = self._idempotency_ledger.get(ledger_key)
-        if existing is not None:
-            raise DuplicateIdempotencyKey(existing)
-        active = self._active_jobs.get(conv_key)
-        if active is not None:
-            raise ConversationBusy(active)
-
-        # 3. Build everything that can fail BEFORE touching any shared state.
-        #    Deep-copy agent_config onto both Job and turn_input so caller mutations
-        #    never alter the run's isolated snapshot (§2.2, §4.3).
         run_config = command.agent_config.model_copy(deep=True)
-        job = Job(
-            job_type=JobType.INTERACTIVE,
-            workspace_id=command.workspace.workspace_id,
-            agent_id=command.agent_id,
-            conversation_id=command.conversation_id,
-            idempotency_key=command.idempotency_key,
-            locale=command.locale,
-            sender=command.sender,
-            agent_config=run_config,
+        request_payload = (
+            copy.deepcopy(dict(command.request))
+            if command.request is not None
+            else {
+                "agent_id": command.agent_id,
+                "channel": command.channel,
+                "sender": command.sender.model_dump(mode="json") if command.sender else None,
+                "content": command.content,
+                "locale": command.locale,
+                "agent_config": run_config.model_dump(mode="json"),
+            }
         )
+        request_payload.setdefault("locale", command.locale)
+        if request_payload.get("sender") is None and command.sender is not None:
+            request_payload["sender"] = command.sender.model_dump(mode="json")
+        if not request_payload.get("agent_config"):
+            request_payload["agent_config"] = run_config.model_dump(mode="json")
+
         # Only this turn's fields: a full AgentState would overwrite checkpointed
         # channels (plan, tool_calls, pending_approvals, ...) on turn 2+.
         effective_tools = (
@@ -281,43 +627,125 @@ class MessageService:
             "effective_tools": effective_tools,
             "messages": [HumanMessage(content=command.content)],
         }
-        # The background task gets its own context with the workspace bound.
-        task_context = contextvars.copy_context()
-        task_context.run(workspace_ctx_var.set, command.workspace)
+        thread_config: RunnableConfig = {
+            "configurable": {
+                "thread_id": make_thread_id(command.workspace.workspace_id, command.conversation_id)
+            }
+        }
 
-        # 4. Register and spawn. Nothing below can raise, so a registered job
-        #    always gets a task that will release its slot.
-        self._idempotency_ledger[ledger_key] = job
-        self._active_jobs[conv_key] = job
-        self._jobs[(job.workspace_id, job.job_id)] = job
-        task = asyncio.create_task(
-            self._run_graph(job, turn_input, thread_config),
-            name=f"job-{job.job_id}",
-            context=task_context,
-        )
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        paused_approval_id = await self._pending_checkpoint_approval(thread_config)
+        if paused_approval_id is not None:
+            paused_job = await self._jobs.find_by_approval_id(
+                command.workspace, paused_approval_id
+            )
+            if paused_job is None or paused_job.status is not JobStatus.WAITING_APPROVAL:
+                raise ConversationBusy(
+                    conversation_id=command.conversation_id,
+                    approval_id=paused_approval_id,
+                )
+
+        try:
+            job, created = await self._jobs.create(
+                command.workspace,
+                job_type=JobType.INTERACTIVE,
+                conversation_id=command.conversation_id,
+                agent_id=command.agent_id,
+                request=request_payload,
+                idempotency_key=command.idempotency_key,
+            )
+        except ActiveJobExists as exc:
+            active_job = await self._jobs.get(command.workspace, exc.job_id)
+            if active_job is None:
+                active_job = Job(
+                    job_id=str(exc.job_id),
+                    workspace_id=command.workspace.workspace_id,
+                    agent_id=command.agent_id,
+                    conversation_id=command.conversation_id,
+                )
+            raise ConversationBusy(active_job) from exc
+
+        if not created:
+            raise DuplicateIdempotencyKey(job)
+
+        job_key = (job.workspace_id, job.job_id)
+        try:
+            thread_config["configurable"]["job_id"] = job.job_id
+
+            # The background task gets its own context with the workspace bound.
+            task_context = contextvars.copy_context()
+            task_context.run(workspace_ctx_var.set, command.workspace)
+
+            self._in_flight_jobs[job_key] = (command.workspace, job)
+            task = asyncio.create_task(
+                self._run_graph(job, turn_input, thread_config),
+                name=f"job-{job.job_id}",
+                context=task_context,
+            )
+            self._tasks.add(task)
+            self._tasks_by_job[job_key] = task
+
+            def _cleanup_task(
+                done_task: asyncio.Task[None], key: tuple[str, str] = job_key
+            ) -> None:
+                self._tasks.discard(done_task)
+                if self._tasks_by_job.get(key) is done_task:
+                    self._tasks_by_job.pop(key, None)
+
+            task.add_done_callback(_cleanup_task)
+        except Exception:
+            self._in_flight_jobs.pop(job_key, None)
+            self._tasks_by_job.pop(job_key, None)
+            try:
+                await self._transition_job(
+                    command.workspace, job, JobStatus.FAILED, error=ERROR_INTERNAL
+                )
+            except Exception:
+                logger.exception("Failed to transition unstarted job %s to failed.", job.job_id)
+            raise
         return job
 
     async def shutdown(self) -> None:
-        """Cancel in-flight jobs and wait for them to finish (app shutdown)."""
-        tasks = list(self._tasks)
-        for task in tasks:
+        """Cancel non-paused in-flight jobs and wait for them to finish (app shutdown)."""
+        waiting_tasks = {
+            self._tasks_by_job[key]
+            for key, (_, job) in self._in_flight_jobs.items()
+            if job.status is JobStatus.WAITING_APPROVAL and key in self._tasks_by_job
+        }
+        tasks_to_cancel = [task for task in self._tasks if task not in waiting_tasks]
+        for task in tasks_to_cancel:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        for job in list(self._active_jobs.values()):
+        if tasks_to_cancel:
+            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+
+        for key, (ctx, job) in list(self._in_flight_jobs.items()):
             if job.status is JobStatus.WAITING_APPROVAL:
                 continue
-            self._finish(job, JobStatus.FAILED, ERROR_CANCELLED)
+            self._in_flight_jobs.pop(key, None)
+            self._tasks_by_job.pop(key, None)
+            try:
+                await self._transition_job(ctx, job, JobStatus.FAILED, error=ERROR_CANCELLED)
+            except Exception:
+                logger.exception(
+                    "Failed to transition in-flight job %s during shutdown.", job.job_id
+                )
 
-    def _finish(self, job: Job, status: JobStatus, error: str | None = None) -> None:
-        """Move a job to a terminal state and free its conversation slot."""
-        job.status = status
-        job.error = error
-        job.finished_at = datetime.now(timezone.utc)
-        conv_key = (job.workspace_id, job.conversation_id)
-        if self._active_jobs.get(conv_key) is job:
-            del self._active_jobs[conv_key]
+    async def _transition_job(
+        self,
+        ctx: WorkspaceContext,
+        job: Job,
+        to: JobStatus,
+        *,
+        error: str | None = None,
+        approval_id: str | None = None,
+    ) -> bool:
+        return await _transition_job_record(
+            self._jobs,
+            ctx,
+            job,
+            to,
+            error=error,
+            approval_id=approval_id,
+        )
 
     def _publish(
         self,
@@ -327,18 +755,7 @@ class MessageService:
         sub_agent_id: str = DEFAULT_SUB_AGENT_ID,
     ) -> None:
         """Publish one event for this job without allowing bus errors to fail it."""
-        try:
-            self._event_bus.publish(
-                event_type=event_type,
-                workspace_id=job.workspace_id,
-                agent_id=job.agent_id,
-                conversation_id=job.conversation_id,
-                job_id=job.job_id,
-                sub_agent_id=sub_agent_id,
-                data=data,
-            )
-        except Exception:
-            logger.exception("Failed to publish %s for job %s.", event_type.value, job.job_id)
+        _publish_event(self._event_bus, job, event_type, data, sub_agent_id)
 
     async def _run_graph(
         self,
@@ -346,16 +763,8 @@ class MessageService:
         turn_input: dict[str, Any],
         thread_config: RunnableConfig,
     ) -> None:
-        """Background task that runs the LangGraph graph for one job.
-
-        On approval interrupt, sets ``WAITING_APPROVAL`` immediately and returns
-        without calling ``_finish`` so the conversation slot stays locked until
-        Task 3.4 ``resume_job()`` resumes or expires the run.
-
-        Future extension points:
-          - Task 3.10: call webhook sender for job.completed here.
-        """
-        job.status = JobStatus.RUNNING
+        """Background task that runs the LangGraph graph for one job."""
+        ctx = WorkspaceContext(workspace_id=job.workspace_id)
         channel = str(turn_input.get("channel", ""))
         raw_sub_agent_id = turn_input.get("sub_agent_id")
         sub_agent_id = (
@@ -363,114 +772,22 @@ class MessageService:
             if isinstance(raw_sub_agent_id, str) and raw_sub_agent_id.strip()
             else DEFAULT_SUB_AGENT_ID
         )
+        job_key = (job.workspace_id, job.job_id)
         try:
-            streamed = False
-            final_published = False
-            paused_approval_id: str | None = None
-            async for mode, payload in self._graph.astream(
-                turn_input,
+            await run_graph_job(
+                jobs=self._jobs,
+                graph=self._graph,
+                ctx=ctx,
+                job=job,
+                graph_input=turn_input,
                 config=thread_config,
-                stream_mode=["updates", "custom"],
-            ):
-                if mode == "updates":
-                    if isinstance(payload, dict) and payload.get("__interrupt__"):
-                        approval_id = _extract_interrupt_approval_id(payload["__interrupt__"])
-                        if approval_id is not None:
-                            paused_approval_id = approval_id
-                            job.status = JobStatus.WAITING_APPROVAL
-                            job.approval_id = approval_id
-                        else:
-                            logger.warning(
-                                "Job %s hit non-approval interrupt "
-                                "(workspace=%s, conversation=%s).",
-                                job.job_id,
-                                job.workspace_id,
-                                job.conversation_id,
-                            )
-                    final_published = (
-                        self._emit_node_updates(
-                            job,
-                            channel,
-                            payload,
-                            sub_agent_id,
-                            streamed=streamed,
-                        )
-                        or final_published
-                    )
-                elif mode == "custom":
-                    if isinstance(payload, TraceEvent):
-                        # Live node events (tool.*) take the same path as trace events.
-                        final_published = (
-                            self._emit_trace_event(
-                                job,
-                                channel,
-                                payload,
-                                sub_agent_id,
-                                streamed=streamed,
-                            )
-                            or final_published
-                        )
-                        if (
-                            payload.event_type == EventType.MESSAGE_DELTA.value
-                            and channel != "whatsapp"
-                        ):
-                            streamed = True
-                    elif (
-                        channel != "whatsapp"
-                        and isinstance(payload, dict)
-                        and isinstance(payload.get("text"), str)
-                    ):
-                        self._publish(
-                            job,
-                            EventType.MESSAGE_DELTA,
-                            {"text": payload["text"]},
-                            sub_agent_id,
-                        )
-                        streamed = True
-        except asyncio.CancelledError:
-            if paused_approval_id is None:
-                self._finish(job, JobStatus.FAILED, ERROR_CANCELLED)
-            raise
-        except Exception as exc:
-            logger.exception(
-                "Job %s failed (workspace=%s, conversation=%s).",
-                job.job_id,
-                job.workspace_id,
-                job.conversation_id,
+                event_bus=self._event_bus,
+                channel=channel,
+                sub_agent_id=sub_agent_id,
             )
-            self._finish(job, JobStatus.FAILED, ERROR_INTERNAL)
-            self._publish(
-                job,
-                EventType.ERROR,
-                {
-                    "code": ERROR_INTERNAL,
-                    "retryable": _is_retryable(exc),
-                    "message": "Internal error",
-                },
-                sub_agent_id,
-            )
-        else:
-            if paused_approval_id is not None:
-                job.status = JobStatus.WAITING_APPROVAL
-                job.approval_id = paused_approval_id
-                logger.info(
-                    "Job %s paused waiting for approval %s (workspace=%s, conversation=%s).",
-                    job.job_id,
-                    job.approval_id,
-                    job.workspace_id,
-                    job.conversation_id,
-                )
-                return
-            if job.status is JobStatus.RUNNING:
-                self._finish(job, JobStatus.DONE)
-            if job.status is JobStatus.DONE and final_published:
-                self._publish(
-                    job,
-                    EventType.JOB_COMPLETED,
-                    {"status": job.status.value},
-                    sub_agent_id,
-                )
-            logger.info("Job %s completed successfully.", job.job_id)
+        finally:
+            self._in_flight_jobs.pop(job_key, None)
+            self._tasks_by_job.pop(job_key, None)
 
     def _emit_node_updates(
         self,
@@ -482,23 +799,18 @@ class MessageService:
         streamed: bool = False,
     ) -> bool:
         final_published = False
-        for node_name, node_output in update.items():
-            if node_name == "__interrupt__" or not isinstance(node_output, dict):
-                continue
-            for trace_event in node_output.get("execution_trace") or ():
-                if not isinstance(trace_event, TraceEvent):
-                    logger.warning("Malformed execution trace entry; skipping.")
-                    continue
-                final_published = (
-                    self._emit_trace_event(
-                        job,
-                        channel,
-                        trace_event,
-                        sub_agent_id,
-                        streamed=streamed,
-                    )
-                    or final_published
+        trace_events, _ = _collect_update_trace_events(update)
+        for trace_event in trace_events:
+            final_published = (
+                self._emit_trace_event(
+                    job,
+                    channel,
+                    trace_event,
+                    sub_agent_id,
+                    streamed=streamed,
                 )
+                or final_published
+            )
         return final_published
 
     def _emit_trace_event(
@@ -510,29 +822,11 @@ class MessageService:
         *,
         streamed: bool = False,
     ) -> bool:
-        try:
-            event_type = EventType(trace_event.event_type)
-        except ValueError:
-            logger.warning("Unknown trace event type %r; skipping.", trace_event.event_type)
-            return False
-
-        if event_type is EventType.MESSAGE_DELTA and channel == "whatsapp":
-            return False
-
-        data = dict(trace_event.data)
-
-        if event_type is EventType.MESSAGE_FINAL and channel != "whatsapp" and not streamed:
-            text = data.get("text")
-            if isinstance(text, str):
-                # NOTE: post-completion chunking, NOT token streaming (Task 1.8 Phase D
-                # replaces this).
-                for chunk in _iter_text_deltas(text):
-                    self._publish(
-                        job,
-                        EventType.MESSAGE_DELTA,
-                        {"text": chunk},
-                        sub_agent_id,
-                    )
-
-        self._publish(job, event_type, data, sub_agent_id)
-        return event_type is EventType.MESSAGE_FINAL
+        return _emit_trace_event_to_bus(
+            self._event_bus,
+            job,
+            channel,
+            trace_event,
+            sub_agent_id,
+            streamed=streamed,
+        )

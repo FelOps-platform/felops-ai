@@ -107,7 +107,7 @@ def test_postgres_pool_lazy_init_config_and_safe_repr(monkeypatch: pytest.Monkey
         "open": False,
         "kwargs": {
             "autocommit": True,
-            "prepare_threshold": 0,
+            "prepare_threshold": None,
             "row_factory": dict_row,
             "connect_timeout": 5,
             "options": "-c statement_timeout=15000",

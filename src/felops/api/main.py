@@ -7,6 +7,7 @@ from felops.api.knowledge_sources import router as knowledge_sources_router
 from felops.api.routes.agents import router as agents_router
 from felops.api.routes.catalog import router as catalog_router
 from felops.api.routes.events import router as events_router
+from felops.api.routes.jobs import router as jobs_router
 from felops.api.routes.messages import router as messages_router
 from felops.app.container import init_container, startup_container
 from felops.services.catalog_sync import sync_catalog_on_startup
@@ -68,6 +69,7 @@ app.include_router(knowledge_sources_router)
 app.include_router(agents_router)
 app.include_router(catalog_router)
 app.include_router(messages_router)
+app.include_router(jobs_router)
 app.include_router(events_router)
 
 

@@ -104,6 +104,7 @@ flowchart TD
 - **Interrupt detection (`src/felops/services/message_service.py`):** In `_run_graph()`, watches `mode == "updates"` payloads for `"__interrupt__"`. When an `approval_id` is extracted, immediately updates `job.status = JobStatus.WAITING_APPROVAL` and `job.approval_id = approval_id` (preserving them across `shutdown()` and post-interrupt cancellation), while non-approval interrupts are ignored rather than locking the conversation.
 - **Lock, restart guard & event suppression:** When paused in `WAITING_APPROVAL`, returns without calling `_finish(job, ...)`—keeping `(workspace_id, conversation_id)` in `_active_jobs`—and on `submit_message()` also inspects the thread's checkpointer via `aget_state()` so a fresh `MessageService` after restart raises `ConversationBusy` (`409`) instead of overwriting a paused checkpoint. Suppresses `EventType.JOB_COMPLETED` while paused.
 - **Shutdown preservation:** `shutdown()` skips cancelling `WAITING_APPROVAL` jobs in `self._active_jobs.values()` so paused approvals remain resumable across graceful restarts.
+- **Task 3.5 update:** Task `3.5` replaced the in-memory `_active_jobs`/`_finish` tracking with `JobRepository` + `run_graph_job()` while preserving the `waiting_approval` conversation lock (`409`), checkpoint fallback guard, `job.completed` suppression, and `shutdown()` preservation invariants.
 
 ## 4. Delivery roadmap
 

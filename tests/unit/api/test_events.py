@@ -20,6 +20,7 @@ from felops.api.main import app
 from felops.domain.events import EventType
 from felops.domain.job import JobStatus
 from felops.domain.retrieval_types import RetrievedChunk
+from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.graph import build_graph
 from felops.ports.llm import LLMChunk
 from felops.services.event_bus import EventBus
@@ -207,8 +208,9 @@ def _publish_live_event(
 
 async def _wait_for_job(workspace_id: str, job_id: str) -> None:
     service = app.state.container.message_service
+    ctx = WorkspaceContext(workspace_id=workspace_id)
     for _ in range(200):
-        job = service.get_job(workspace_id, job_id)
+        job = await service.get_job(ctx, job_id)
         if job is not None and job.status is JobStatus.DONE:
             return
         if job is not None and job.status is JobStatus.FAILED:
@@ -576,7 +578,10 @@ async def test_live_sse_receives_model_delta_before_generation_finishes(
                 assert generation_finished.is_set()
                 assert "".join(deltas) == final["data"]["text"]
                 assert final["job_id"] == job_id
-                assert service.get_job(workspace_id, job_id).status is JobStatus.DONE
+                final_job = await service.get_job(
+                    WorkspaceContext(workspace_id=workspace_id), job_id
+                )
+                assert final_job is not None and final_job.status is JobStatus.DONE
                 await event_bus.close()
     finally:
         allow_remaining_chunks.set()
@@ -728,5 +733,8 @@ async def test_live_sse_delivers_job_completed_after_message_final(live_server) 
             )
             completed = envelopes[-1]
             assert completed["job_id"] == job_id
-            assert service.get_job(workspace_id, job_id).status is JobStatus.DONE
+            completed_job = await service.get_job(
+                WorkspaceContext(workspace_id=workspace_id), job_id
+            )
+            assert completed_job is not None and completed_job.status is JobStatus.DONE
             await event_bus.close()

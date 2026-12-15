@@ -11,6 +11,7 @@ from felops.app.settings import Settings
 from felops.domain.workspace import WorkspaceContext, coerce_domain_id, workspace_ctx_var
 from felops.ports.connector import Connector
 from felops.ports.embedding import EmbeddingModel
+from felops.ports.jobs import JobRepository
 from felops.ports.tools import ToolRegistryPort
 from felops.ports.vector import VectorStore
 from felops.services.event_bus import EventBus
@@ -173,3 +174,13 @@ def get_tool_registry(request: Request) -> ToolRegistryPort:
             detail="tool_registry_not_configured",
         )
     return registry
+
+
+def get_jobs(request: Request) -> JobRepository:
+    container = getattr(request.app.state, "container", None)
+    if container is None:
+        raise RuntimeError("Container has not been initialized on app.state.")
+    jobs = getattr(container, "jobs", None)
+    if jobs is None:
+        raise RuntimeError("JobRepository has not been initialized in the container.")
+    return jobs

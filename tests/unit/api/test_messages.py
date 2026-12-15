@@ -286,14 +286,15 @@ def test_second_turn_keeps_checkpointed_history(client: TestClient) -> None:
     import time
 
     url = "/workspaces/ws-turns/conversations/conv-turns/messages"
-    service = app.state.container.message_service
+    auth_headers = {"Authorization": "Bearer test-backend-token"}
     for key in ("turn-1", "turn-2"):
         job_id = client.post(url, headers=_headers(key), json=_valid_payload()).json()["job_id"]
+        job_url = f"/workspaces/ws-turns/jobs/{job_id}"
         for _ in range(200):  # wait up to ~2s for the stub graph to finish
-            if service.get_job("ws-turns", job_id).status == "done":
+            if client.get(job_url, headers=auth_headers).json()["status"] == "done":
                 break
             time.sleep(0.01)
-        assert service.get_job("ws-turns", job_id).status == "done"
+        assert client.get(job_url, headers=auth_headers).json()["status"] == "done"
     config = {"configurable": {"thread_id": "ws-turns:conv-turns"}}
     messages = app.state.graph.get_state(config).values["messages"]
     assert len(messages) == 4  # human, ai, human, ai

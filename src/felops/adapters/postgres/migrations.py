@@ -163,9 +163,9 @@ async def run_migrations(
                     async with conn.transaction():
                         await conn.execute("SET LOCAL statement_timeout = 0")
                         if migration.sql.strip():
-                            # Omit params so psycopg v3 executes in simple query mode
-                            # and supports multi-statement SQL migration files.
-                            await conn.execute(migration.sql)
+                            # Pass prepare=False so psycopg v3 executes in simple query mode and
+                            # supports multi-statement SQL files even if pooling enables prepares.
+                            await conn.execute(migration.sql, prepare=False)
                         await conn.execute(
                             "INSERT INTO felops_schema_migrations (version, name, checksum) "
                             "VALUES (%s, %s, %s)",

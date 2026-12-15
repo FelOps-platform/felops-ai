@@ -215,6 +215,18 @@ async def _delete_threads(dsn: str, thread_ids: list[str]) -> None:
         await setup_postgres_checkpointer(checkpointer)
         for thread_id in thread_ids:
             await checkpointer.adelete_thread(thread_id)
+            if ":" in thread_id:
+                ws_id, conv_id = thread_id.split(":", 1)
+                async with pool.connection() as conn:
+                    cur = await conn.execute(
+                        "SELECT to_regclass('public.jobs') IS NOT NULL AS exists"
+                    )
+                    row = await cur.fetchone()
+                    if row and row.get("exists"):
+                        await conn.execute(
+                            "DELETE FROM jobs WHERE workspace_id = %s AND conversation_id = %s",
+                            (ws_id, conv_id),
+                        )
     finally:
         await pool.close()
 
@@ -942,7 +954,10 @@ async def test_message_service_waiting_approval_and_sse_envelopes_with_postgres_
                         agent_config=agent_config,
                     )
                 )
-            assert exc_info.value.existing_job is job
+            assert exc_info.value.existing_job is not None
+            assert exc_info.value.existing_job.job_id == job.job_id
+            assert exc_info.value.existing_job.status is JobStatus.WAITING_APPROVAL
+            assert exc_info.value.existing_job.approval_id == job.approval_id
 
             await container.message_service.shutdown()
             assert job.status is JobStatus.WAITING_APPROVAL

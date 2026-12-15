@@ -14,9 +14,9 @@ Without one shared Postgres driver, connection pool lifecycle, and migration con
 ## Decision
 
 - **Single async Postgres driver and shared pool (`src/felops/adapters/postgres/`):** Standardize on `psycopg[binary]==3.3.10`, `psycopg-pool==3.3.4`, and `langgraph-checkpoint-postgres==3.3.0` behind one shared `AsyncConnectionPool` wrapper in `src/felops/adapters/postgres/`. Because `langgraph-checkpoint-postgres` natively requires `psycopg` v3, standardizing all Postgres adapters on `psycopg` avoids running dual `asyncpg` and `psycopg` pools in one process. Open PR [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (Task `3.6`, idempotency ledger) must align its `asyncpg` path onto this shared `psycopg` pool when rebased or merged.
-- **Pool configuration and lifecycle:** Construct `AsyncConnectionPool` with `open=False` (no eager sockets on import or container construction; opened lazily during FastAPI `lifespan`) and `kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row}`.
+- **Pool configuration and lifecycle:** Construct `AsyncConnectionPool` with `open=False` (no eager sockets on import or container construction; opened lazily during FastAPI `lifespan`) and `kwargs={"autocommit": True, "prepare_threshold": None, "row_factory": dict_row}`.
   - `autocommit=True` is mandatory because `AsyncPostgresSaver.setup()` runs `CREATE INDEX CONCURRENTLY`, which PostgreSQL rejects inside a transaction block; multi-statement application SQL uses explicit `async with conn.transaction():`.
-  - `prepare_threshold=0` disables server-side prepared statements to keep transaction-pooler (PgBouncer) compatibility.
+  - `prepare_threshold=None` disables server-side prepared statements in `psycopg` v3 (unlike `0`, which prepares on first execution) to keep transaction-pooler (PgBouncer) compatibility.
   - `row_factory=dict_row` provides consistent named-column row access across adapters.
   - Pool bounds (`min_size`, `max_size`, `connect_timeout`, `pool_timeout`, `max_idle`, `max_lifetime`) and URL scheme validation fail fast before opening sockets, and the redacted DSN exposes no password in `repr()`, logs, or exceptions.
   - In FastAPI `lifespan`, register `postgres.close` **first** on `AsyncExitStack` so LIFO teardown runs `message_service.shutdown()` (cancelling and awaiting in-flight graph tasks) strictly **before** closing the Postgres pool.
@@ -54,7 +54,7 @@ Without one shared Postgres driver, connection pool lifecycle, and migration con
 
 ### Benefits
 
-- One bounded `psycopg_pool.AsyncConnectionPool` serves LangGraph checkpoints and all upcoming Phase 3/4 repositories (`3.5`, `3.6`, `3.11`, `4.4`).
+- One bounded `psycopg_pool.AsyncConnectionPool` serves LangGraph checkpoints, the Task `3.5` `jobs` repository, and the remaining upcoming Phase 3/4 repositories (`3.6`, `3.11`, `4.4`).
 - Full restart durability for graph state, `agent_config`, `effective_tools`, execution trace, and paused `interrupt()` runs, while local/offline unit tests continue running on `InMemorySaver`.
 - Strict `import-linter` contracts keep Postgres vendor packages isolated inside `adapters/postgres/` and `app/` wiring ([ADR-0001](ADR-0001-ports-and-adapters-layering.md)).
 
@@ -77,7 +77,8 @@ Without one shared Postgres driver, connection pool lifecycle, and migration con
 - [x] Complete Task `3.1` Slices 2–4: settings, shared `PostgresPool` and migration runner, `AsyncPostgresSaver` wiring, and restart/isolation/pause-resume verification.
 - [ ] Rebase and align open PR [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (Task `3.6` idempotency ledger) onto the shared `psycopg` pool and numbered SQL migration runner.
 - [ ] Flag the M8 V1 catalog persistence deferral in the consolidated Backend contract-sync PR so `ai-service-contract.md` §1 and `ai_system_design_and_architecture.md` §4.3 reflect V1 reality.
-- [ ] Build Tasks `3.5` (`jobs`), `3.11` (`knowledge_sources`), and `4.4` (`events`) schemas as numbered forward-only `.sql` migrations on this runner.
+- [x] Build Task `3.5` (`jobs`) schema as numbered forward-only migration `0002_jobs.sql`.
+- [ ] Build Tasks `3.11` (`knowledge_sources`) and `4.4` (`events`) schemas as numbered forward-only `.sql` migrations on this runner.
 
 ## References
 
