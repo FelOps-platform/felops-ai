@@ -16,7 +16,6 @@ Responsibilities:
   7. Return the ``Job`` (caller extracts ``job_id`` for the 202 response).
 
 Future extension points (documented, not built):
-  - Task 3.4: ``resume_job()`` reusing ``run_graph_job()`` for approval decisions.
   - Task 3.10: webhook delivery on job completion / pause.
   - Task 5.8: startup recovery scan of orphaned ``QUEUED`` / ``RUNNING`` jobs.
 """
@@ -37,6 +36,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command
 
 from felops.domain.agent import DEFAULT_AUDIENCE, DEFAULT_SUB_AGENT_ID
 from felops.domain.events import EventType
@@ -234,9 +234,9 @@ def _collect_update_trace_events(update: Mapping[str, Any]) -> tuple[list[TraceE
 # WAITING_APPROVAL + approval_id BEFORE emitting approval.required to EventBus.
 #
 # Hand-off notes for downstream tasks:
-# - Task 3.4 / 3.10: Design §6.5 is silent on whether the paused waiting_approval job
-#   transitions to DONE on resume; keep waiting_approval -> done|failed in ALLOWED_FROM
-#   and avoid emitting a duplicate job.completed webhook if transitioned.
+# - Task 3.10: the paused waiting_approval job is finalized silently to DONE by
+#   MessageService.resume_approval(); avoid emitting a duplicate job.completed webhook
+#   for it (the resume job emits its own completion).
 # - Task 5.8: startup recovery should handle orphaned queued jobs alongside running jobs.
 # - Task 7.10: Postgres Idempotency-Key persistence for messages is covered by jobs_idempotency_uq.
 async def run_graph_job(
@@ -472,6 +472,34 @@ class SubmitMessageCommand:
     request: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class ResumeApprovalCommand:
+    """All inputs needed to deliver an approval decision and resume its run."""
+
+    workspace: WorkspaceContext
+    approval_id: str
+    decision: str
+    approver_id: str
+    agent_config: AgentConfig
+    note: str | None = None
+
+
+class ApprovalNotFound(Exception):
+    """Raised when no resumable pending approval matches the workspace and approval id."""
+
+    def __init__(self, approval_id: str) -> None:
+        self.approval_id = approval_id
+        super().__init__(f"Approval not found or not pending: {approval_id}")
+
+
+class ApprovalResumeBusy(Exception):
+    """Raised when another active job blocks creating the resume job."""
+
+    def __init__(self, job_id: str) -> None:
+        self.job_id = job_id
+        super().__init__(f"Conversation already has an active job: {job_id}")
+
+
 class DuplicateIdempotencyKey(Exception):
     """Raised when the same Idempotency-Key is reused for a workspace."""
 
@@ -541,16 +569,20 @@ class MessageService:
         """Look up a job by workspace context and id."""
         return await self._jobs.get(ctx, job_id)
 
-    async def _pending_checkpoint_approval(self, thread_config: RunnableConfig) -> str | None:
-        """Return a pending ``approval_id`` if *thread_config* is paused at an approval gate."""
+    async def _checkpoint_pause_state(
+        self, thread_config: RunnableConfig
+    ) -> tuple[str | None, Mapping[str, Any]]:
+        """Return ``(pending_approval_id, snapshot_values)`` for *thread_config*."""
         if getattr(self._graph, "checkpointer", None) is None:
-            return None
+            return (None, {})
         aget_state = getattr(self._graph, "aget_state", None)
         if not inspect.iscoroutinefunction(aget_state):
-            return None
+            return (None, {})
         snapshot = await aget_state(thread_config)
         if snapshot is None:
-            return None
+            return (None, {})
+        values = getattr(snapshot, "values", None)
+        values_map: Mapping[str, Any] = values if isinstance(values, Mapping) else {}
 
         interrupts: list[Any] = list(
             _normalize_interrupt_items(getattr(snapshot, "interrupts", None))
@@ -559,10 +591,9 @@ class MessageService:
             interrupts.extend(_normalize_interrupt_items(getattr(task, "interrupts", None)))
         approval_id = _extract_approval_id_from_interrupts(interrupts, strict=False)
         if approval_id is not None:
-            return approval_id
+            return (approval_id, values_map)
 
         next_nodes = getattr(snapshot, "next", None)
-        values = getattr(snapshot, "values", None)
         if next_nodes and isinstance(values, Mapping):
             active_id = values.get("active_approval_id")
             if isinstance(active_id, str) and active_id.strip():
@@ -572,7 +603,21 @@ class MessageService:
                         getattr(item, "approval_id", None) == cleaned_active_id
                         and getattr(item, "status", None) is ApprovalStatus.PENDING
                     ):
-                        return cleaned_active_id
+                        return (cleaned_active_id, values_map)
+        return (None, values_map)
+
+    async def _pending_checkpoint_approval(self, thread_config: RunnableConfig) -> str | None:
+        """Return a pending ``approval_id`` if *thread_config* is paused at an approval gate."""
+        approval_id, _ = await self._checkpoint_pause_state(thread_config)
+        return approval_id
+
+    @staticmethod
+    def _request_field(job: Job, key: str) -> str | None:
+        """Read a non-blank string field from a persisted job request snapshot."""
+        request = job.request if isinstance(job.request, Mapping) else {}
+        value = request.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
         return None
 
     async def submit_message(self, command: SubmitMessageCommand) -> Job:
@@ -635,6 +680,11 @@ class MessageService:
 
         paused_approval_id = await self._pending_checkpoint_approval(thread_config)
         if paused_approval_id is not None:
+            active_resume = await self._jobs.find_active_resume_by_approval_id(
+                command.workspace, command.conversation_id, paused_approval_id
+            )
+            if active_resume is not None:
+                raise ConversationBusy(active_resume)
             paused_job = await self._jobs.find_by_approval_id(
                 command.workspace, paused_approval_id
             )
@@ -704,6 +754,186 @@ class MessageService:
             raise
         return job
 
+    async def resume_approval(self, command: ResumeApprovalCommand) -> Job:
+        """Deliver an approval decision, spawn the resume run, and finalize the pause.
+
+        A paused job that is already terminal is still retryable while its
+        checkpoint shows the approval pending (for example after an earlier
+        resume failed before consuming the interrupt). Raises ApprovalNotFound
+        when the approval is unknown, belongs to another workspace, was already
+        decided, or its checkpoint no longer shows it pending. Raises
+        ApprovalResumeBusy when another active job is already running on the
+        conversation.
+        """
+        approval_id = command.approval_id.strip()
+        if not approval_id:
+            raise ApprovalNotFound(command.approval_id)
+
+        paused_job = await self._jobs.find_by_approval_id(command.workspace, approval_id)
+        if paused_job is None:
+            raise ApprovalNotFound(approval_id)
+        if paused_job.status is not JobStatus.WAITING_APPROVAL:
+            active_resume = await self._jobs.find_active_resume_by_approval_id(
+                command.workspace, paused_job.conversation_id, approval_id
+            )
+            if active_resume is not None:
+                raise ApprovalResumeBusy(active_resume.job_id)
+
+        thread_config: RunnableConfig = {
+            "configurable": {
+                "thread_id": make_thread_id(
+                    command.workspace.workspace_id, paused_job.conversation_id
+                )
+            }
+        }
+        snapshot_approval_id, snapshot_values = await self._checkpoint_pause_state(thread_config)
+        if snapshot_approval_id != approval_id:
+            raise ApprovalNotFound(approval_id)
+
+        raw_channel = snapshot_values.get("channel")
+        if isinstance(raw_channel, str) and raw_channel.strip():
+            channel = raw_channel.strip()
+        else:
+            channel = self._request_field(paused_job, "channel") or ""
+        raw_sub_agent_id = snapshot_values.get("sub_agent_id")
+        if isinstance(raw_sub_agent_id, str) and raw_sub_agent_id.strip():
+            sub_agent_id = raw_sub_agent_id.strip()
+        else:
+            sub_agent_id = (
+                self._request_field(paused_job, "sub_agent_id") or DEFAULT_SUB_AGENT_ID
+            )
+
+        run_config = command.agent_config.model_copy(deep=True)
+        config_json = run_config.model_dump(mode="json")
+        resume_payload: dict[str, Any] = {
+            "approval_id": approval_id,
+            "decision": command.decision,
+            "approver_id": command.approver_id,
+            "agent_config": config_json,
+        }
+        if command.note is not None:
+            resume_payload["note"] = command.note
+
+        request_payload: dict[str, Any] = {
+            "approval_id": approval_id,
+            "paused_job_id": paused_job.job_id,
+            "decision": command.decision,
+            "approver_id": command.approver_id,
+            "note": command.note,
+            "agent_config": config_json,
+        }
+        if channel:
+            request_payload["channel"] = channel
+        if sub_agent_id:
+            request_payload["sub_agent_id"] = sub_agent_id
+
+        try:
+            job, created = await self._jobs.create(
+                command.workspace,
+                job_type=JobType.RESUME,
+                conversation_id=paused_job.conversation_id,
+                agent_id=paused_job.agent_id,
+                request=request_payload,
+                idempotency_key=None,
+            )
+        except ActiveJobExists as exc:
+            raise ApprovalResumeBusy(str(exc.job_id)) from exc
+        if not created:
+            raise ApprovalResumeBusy(job.job_id)
+
+        job_key = (job.workspace_id, job.job_id)
+        start_event = asyncio.Event()
+        task: asyncio.Task[None] | None = None
+        try:
+            # Re-check after create so a concurrent resume that completed between
+            # the initial check and this insert cannot spawn a second run.
+            refreshed_approval_id, _ = await self._checkpoint_pause_state(thread_config)
+            if refreshed_approval_id != approval_id:
+                raise ApprovalNotFound(approval_id)
+            thread_config["configurable"]["job_id"] = job.job_id
+            task_context = contextvars.copy_context()
+            task_context.run(workspace_ctx_var.set, command.workspace)
+
+            self._in_flight_jobs[job_key] = (command.workspace, job)
+            task = asyncio.create_task(
+                self._run_resume_graph(
+                    job,
+                    resume_payload,
+                    thread_config,
+                    channel,
+                    sub_agent_id,
+                    start_event,
+                ),
+                name=f"job-{job.job_id}",
+                context=task_context,
+            )
+            self._tasks.add(task)
+            self._tasks_by_job[job_key] = task
+
+            def _cleanup_task(
+                done_task: asyncio.Task[None], key: tuple[str, str] = job_key
+            ) -> None:
+                self._tasks.discard(done_task)
+                if self._tasks_by_job.get(key) is done_task:
+                    self._tasks_by_job.pop(key, None)
+
+            task.add_done_callback(_cleanup_task)
+        except BaseException as exc:
+            self._in_flight_jobs.pop(job_key, None)
+            self._tasks_by_job.pop(job_key, None)
+            if task is not None:
+                self._tasks.discard(task)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            await self._fail_unstarted_job(
+                command.workspace,
+                job,
+                error=(
+                    ERROR_CANCELLED
+                    if isinstance(exc, (asyncio.CancelledError, ApprovalNotFound))
+                    else ERROR_INTERNAL
+                ),
+            )
+            raise
+
+        assert task is not None
+        try:
+            if paused_job.status is JobStatus.WAITING_APPROVAL:
+                finalized = await self._transition_job(
+                    command.workspace, paused_job, JobStatus.DONE
+                )
+                if not finalized:
+                    raise ApprovalNotFound(approval_id)
+        except BaseException:
+            self._in_flight_jobs.pop(job_key, None)
+            self._tasks_by_job.pop(job_key, None)
+            self._tasks.discard(task)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await self._fail_unstarted_job(
+                command.workspace, job, error=ERROR_CANCELLED
+            )
+            raise
+        start_event.set()
+        return job
+
+    async def _fail_unstarted_job(
+        self,
+        ctx: WorkspaceContext,
+        job: Job,
+        *,
+        error: str,
+    ) -> None:
+        """Mark a resume job failed when it cannot reach ``run_graph_job``."""
+        try:
+            await asyncio.shield(
+                self._transition_job(ctx, job, JobStatus.FAILED, error=error)
+            )
+        except Exception:
+            logger.exception(
+                "Failed to transition unstarted job %s to failed.", job.job_id
+            )
+
     async def shutdown(self) -> None:
         """Cancel non-paused in-flight jobs and wait for them to finish (app shutdown)."""
         waiting_tasks = {
@@ -756,6 +986,47 @@ class MessageService:
     ) -> None:
         """Publish one event for this job without allowing bus errors to fail it."""
         _publish_event(self._event_bus, job, event_type, data, sub_agent_id)
+
+    async def _run_resume_graph(
+        self,
+        job: Job,
+        resume_payload: dict[str, Any],
+        thread_config: RunnableConfig,
+        channel: str,
+        sub_agent_id: str,
+        start_event: asyncio.Event,
+    ) -> None:
+        """Background task that resumes one paused run via ``Command(resume=...)``."""
+        ctx = WorkspaceContext(workspace_id=job.workspace_id)
+        job_key = (job.workspace_id, job.job_id)
+        started = False
+        try:
+            await start_event.wait()
+            started = True
+            await run_graph_job(
+                jobs=self._jobs,
+                graph=self._graph,
+                ctx=ctx,
+                job=job,
+                graph_input=Command(resume=resume_payload),
+                config=thread_config,
+                event_bus=self._event_bus,
+                channel=channel,
+                sub_agent_id=sub_agent_id,
+            )
+        except asyncio.CancelledError:
+            if not started:
+                await self._fail_unstarted_job(ctx, job, error=ERROR_CANCELLED)
+            raise
+        except Exception:
+            logger.exception("Resume job %s raised before completing.", job.job_id)
+            if not started:
+                await self._fail_unstarted_job(ctx, job, error=ERROR_INTERNAL)
+            else:
+                raise
+        finally:
+            self._in_flight_jobs.pop(job_key, None)
+            self._tasks_by_job.pop(job_key, None)
 
     async def _run_graph(
         self,
