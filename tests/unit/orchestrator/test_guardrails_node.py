@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from langchain_core.messages import AIMessage, HumanMessage
 
 from felops.domain.agent import HandoffReason
 from felops.domain.retrieval_types import RetrievedChunk
-from felops.domain.state import AgentState
+from felops.domain.state import AgentState, Plan, PlanStep
 from felops.orchestrator.nodes.guardrails import (
     guardrails_in,
     make_guardrails_in_node,
@@ -20,6 +22,10 @@ _EXPECTED_RESET = {
     "citations": [],
     "confidence": 0.0,
     "handoff": None,
+    "plan": None,
+    "plan_step_args": {},
+    "plan_started_at": None,
+    "plan_elapsed_seconds": 0.0,
     "proposed_tool_call": None,
     "selected_tool_call": None,
     "policy_decision": None,
@@ -70,6 +76,10 @@ class TestStaleStateReset:
             confidence=0.9,
             handoff=HandoffReason.LOW_CONFIDENCE,
             guardrails_blocked=False,
+            plan=Plan(steps=[PlanStep(step_id="step_1", description="stale step")], cursor=1),
+            plan_step_args={"step_1": {"order_id": "1042"}},
+            plan_started_at=datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc),
+            plan_elapsed_seconds=12.5,
             needs_clarification=True,
             active_approval_id="apr_stale",
             approved_by="usr_stale",
@@ -83,6 +93,10 @@ class TestStaleStateReset:
         assert update["citations"] == []
         assert update["confidence"] == 0.0
         assert update["handoff"] is None
+        assert update["plan"] is None
+        assert update["plan_step_args"] == {}
+        assert update["plan_started_at"] is None
+        assert update["plan_elapsed_seconds"] == 0.0
         assert update["guardrails_blocked"] is False
         assert update["needs_clarification"] is False
         assert update["active_approval_id"] is None
@@ -94,6 +108,7 @@ class TestStaleStateReset:
         assert first["retrieved_context"] is not second["retrieved_context"]
         assert first["citations"] is not second["citations"]
         assert first["turn_tool_calls"] is not second["turn_tool_calls"]
+        assert first["plan_step_args"] is not second["plan_step_args"]
 
 
 class TestBlockPredicate:

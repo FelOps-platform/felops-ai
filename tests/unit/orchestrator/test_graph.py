@@ -93,6 +93,7 @@ class TestGraphCompiles:
             "__start__",
             "guardrails_in",
             "router",
+            "planner",
             "retriever",
             "reasoner",
             "tool_selector",

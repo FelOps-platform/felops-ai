@@ -16,11 +16,15 @@ from typing import Any
 from felops.domain.agent import AgentRef
 from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.state import AgentState
+from felops.orchestrator.nodes._plan_utils import fail_active_plan
 from felops.ports.policy import PolicyEvaluator
 
 
-def _deny(reason: str) -> dict[str, Any]:
-    return {"policy_decision": Decision(decision=PolicyDecision.DENY, reason=reason)}
+def _deny(state: AgentState, reason: str) -> dict[str, Any]:
+    return {
+        "policy_decision": Decision(decision=PolicyDecision.DENY, reason=reason),
+        **fail_active_plan(state),
+    }
 
 
 def make_policy_check_node(
@@ -31,15 +35,19 @@ def make_policy_check_node(
     def policy_check_node(state: AgentState) -> dict[str, Any]:
         call = state.selected_tool_call
         if call is None:
-            return _deny(state.tool_selection_error or "missing_tool_call")
+            return _deny(state, state.tool_selection_error or "missing_tool_call")
         if policy_evaluator is None:
-            return _deny("policy_unconfigured")
+            return _deny(state, "policy_unconfigured")
         agent_ref = AgentRef(
             agent_id=state.agent_id,
             sub_agent_id=state.sub_agent_id,
             audience=state.audience,
         )
-        return {"policy_decision": policy_evaluator.evaluate(call, agent_ref, state.agent_config)}
+        decision = policy_evaluator.evaluate(call, agent_ref, state.agent_config)
+        update: dict[str, Any] = {"policy_decision": decision}
+        if decision.decision is PolicyDecision.DENY:
+            update.update(fail_active_plan(state))
+        return update
 
     return policy_check_node
 

@@ -173,6 +173,16 @@ def _tool_succeeded(state: AgentState) -> bool:
     return any((call.outcome or {}).get("status") == "succeeded" for call in state.turn_tool_calls)
 
 
+def _has_completed_knowledge_answer(state: AgentState) -> bool:
+    return (
+        state.plan is not None
+        and state.plan.is_complete()
+        and any(s.tool_id is None and s.status == "done" for s in state.plan.steps)
+        and isinstance(state.draft_answer, str)
+        and bool(state.draft_answer.strip())
+    )
+
+
 def _duplicate_tool_result(state: AgentState) -> str:
     results: list[str] = []
     for call in state.turn_tool_calls:
@@ -240,7 +250,12 @@ def _select_reply(
             key = _DENY_REASON_TO_KEY.get(decision.reason or "", "tool_denied")
             return _localized(key, is_arabic=is_arabic), []
 
-    if state.route == "task" and not _tool_succeeded(state) and not state.needs_clarification:
+    if (
+        state.route == "task"
+        and not _tool_succeeded(state)
+        and not state.needs_clarification
+        and not _has_completed_knowledge_answer(state)
+    ):
         return _localized("task_fallback", is_arabic=is_arabic), []
 
     if state.route == "greeting":
