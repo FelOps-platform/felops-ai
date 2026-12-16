@@ -21,8 +21,10 @@ from felops.domain.ingestion import SourceType
 from felops.orchestrator.graph import build_graph
 from felops.ports.connector import Connector
 from felops.ports.embedding import EmbeddingModel
+from felops.ports.events import EventSender
 from felops.ports.ingestion import ImageStore, VisionClient
 from felops.ports.jobs import JobRepository
+from felops.ports.knowledge_sources import KnowledgeSourceRepository
 from felops.ports.llm import LLMProvider
 from felops.ports.policy import PolicyEvaluator
 from felops.ports.prompts import PromptStore
@@ -33,7 +35,10 @@ from felops.services.event_bus import EventBus
 from felops.services.executor import Executor
 from felops.services.ingestion.pipeline import IngestionPipeline
 from felops.services.jobs import InMemoryJobRepository
-from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
+from felops.services.knowledge_sources import (
+    InMemoryKnowledgeSourceRepository,
+    KnowledgeSourceService,
+)
 from felops.services.message_service import MessageService
 from felops.services.policy import PolicyEngine
 from felops.services.retrieval.dense import DenseRetriever
@@ -134,6 +139,7 @@ def init_container(
     policy_evaluator: PolicyEvaluator | None = None,
     tool_executor: ToolExecutor | None = None,
     jobs: JobRepository | None = None,
+    event_sender: EventSender | None = None,
 ) -> Container:
     """Build the process-level container once.
 
@@ -321,6 +327,12 @@ def init_container(
     if graph.checkpointer is None:
         raise RuntimeError("Graph was built without a checkpointer.")
 
+    resolved_image_store: ImageStore | None = image_store
+    if ingestion_enabled and resolved_image_store is None:
+        from felops.adapters.ingestion.image_store import LocalFileImageStore
+
+        resolved_image_store = LocalFileImageStore(image_store_root)
+
     ingestion = None
     if ingestion_enabled:
         assert resolved_embedding is not None
@@ -329,16 +341,13 @@ def init_container(
         assert pdf_parser_config is not None
         assert docx_parser_config is not None
         assert url_parser_config is not None
+        assert resolved_image_store is not None
         # Defer importing pdfplumber/pypdfium2/python-docx/trafilatura until ingestion is enabled.
         from felops.adapters.ingestion.docx_parser import LightweightDocxParser
-        from felops.adapters.ingestion.image_store import LocalFileImageStore
         from felops.adapters.ingestion.pdf_parser import LightweightPdfParser
         from felops.adapters.ingestion.url_parser import TrafilaturaUrlParser
 
         fetch_settings = resolved_settings.ingestion.fetch
-        resolved_image_store = (
-            image_store if image_store is not None else LocalFileImageStore(image_store_root)
-        )
         resolved_vision_client = _resolve_vision_client(
             resolved_settings,
             vision_client,
@@ -390,10 +399,6 @@ def init_container(
             },
         )
 
-    knowledge_sources = None
-    if ingestion is not None:
-        knowledge_sources = KnowledgeSourceService(store=InMemorySourceStore(), pipeline=ingestion)
-
     resolved_jobs: JobRepository
     if jobs is not None:
         resolved_jobs = jobs
@@ -403,6 +408,27 @@ def init_container(
         resolved_jobs = PostgresJobRepository(resolved_postgres)
     else:
         resolved_jobs = InMemoryJobRepository()
+
+    knowledge_sources = None
+    if ingestion is not None:
+        assert resolved_vector_store is not None
+        source_repository: KnowledgeSourceRepository
+        if resolved_postgres is not None:
+            from felops.adapters.postgres.knowledge_sources import (
+                PostgresKnowledgeSourceRepository,
+            )
+
+            source_repository = PostgresKnowledgeSourceRepository(resolved_postgres)
+        else:
+            source_repository = InMemoryKnowledgeSourceRepository()
+        knowledge_sources = KnowledgeSourceService(
+            repository=source_repository,
+            pipeline=ingestion,
+            jobs=resolved_jobs,
+            vector_store=resolved_vector_store,
+            image_store=resolved_image_store,
+            sender=event_sender,
+        )
 
     return Container(
         settings=resolved_settings,

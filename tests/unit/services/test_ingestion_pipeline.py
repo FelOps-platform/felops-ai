@@ -1987,3 +1987,86 @@ async def test_http_source_fetcher_url_dns_total_timeout_failover_and_compressio
     res = await pipe.ingest(source(SourceType.URL, ref="https://example.com/bypass"))
     assert res.status is IngestionStatus.FAILED
     assert res.error is IngestionErrorCode.PARSE_FAILED
+
+
+async def test_dedupe_skips_embed_delete_and_upsert_on_matching_fingerprint():
+    from felops.services.ingestion import compute_index_fingerprint
+
+    embedding = FakeEmbeddingModel()
+    store = FakeVectorStore()
+    pipe = pipeline(model=embedding, store=store)
+    first = await pipe.ingest(source(ref="hello world"))
+    assert first.status is IngestionStatus.READY
+    first_upserts = store.upsert_calls
+    first_deletes = store.delete_calls
+    first_embeds = embedding.embed_documents_calls
+    fingerprint = compute_index_fingerprint(
+        content_hash=first.content_hash,
+        model_id=embedding.model_id,
+    )
+
+    second = await pipe.ingest(
+        source(ref="hello world"), reuse_if_fingerprint=fingerprint
+    )
+    assert second.status is IngestionStatus.READY
+    assert second.chunks == first.chunks
+    assert second.content_hash == first.content_hash
+    assert embedding.embed_documents_calls == first_embeds
+    assert store.delete_calls == first_deletes
+    assert store.upsert_calls == first_upserts
+
+
+async def test_dedupe_runs_when_content_or_embedding_model_changes():
+    from felops.services.ingestion import compute_index_fingerprint
+
+    embedding = FakeEmbeddingModel()
+    store = FakeVectorStore()
+    pipe = pipeline(model=embedding, store=store)
+    first = await pipe.ingest(source(ref="hello world"))
+    assert first.status is IngestionStatus.READY
+    first_embeds = embedding.embed_documents_calls
+    first_upserts = store.upsert_calls
+    first_fingerprint = compute_index_fingerprint(
+        content_hash=first.content_hash,
+        model_id=embedding.model_id,
+    )
+
+    changed = await pipe.ingest(
+        source(ref="goodbye world"), reuse_if_fingerprint=first_fingerprint
+    )
+    assert changed.status is IngestionStatus.READY
+    assert changed.content_hash != first.content_hash
+    assert embedding.embed_documents_calls > first_embeds
+    assert store.upsert_calls > first_upserts
+
+    other = FakeEmbeddingModel(model_id="other-model")
+    other_pipe = pipeline(model=other, store=store)
+    changed_embeds = embedding.embed_documents_calls
+    changed_upserts = store.upsert_calls
+    model_changed = await other_pipe.ingest(
+        source(ref="goodbye world"), reuse_if_fingerprint=first_fingerprint
+    )
+    assert model_changed.status is IngestionStatus.READY
+    assert other.embed_documents_calls >= 1
+    assert store.upsert_calls > changed_upserts
+    assert embedding.embed_documents_calls == changed_embeds
+
+
+async def test_dedupe_never_skips_a_failing_parse():
+    from felops.services.ingestion import compute_index_fingerprint
+
+    pipe = pipeline()
+    failed = await pipe.ingest(source(ref="   "))
+    assert failed.status is IngestionStatus.FAILED
+    assert failed.error is IngestionErrorCode.EMPTY_CONTENT
+
+    good = await pipe.ingest(source(ref="hello world"))
+    fingerprint = compute_index_fingerprint(
+        content_hash=good.content_hash,
+        model_id=pipe.embedding_model.model_id,
+    )
+    still_failed = await pipe.ingest(
+        source(ref="   "), reuse_if_fingerprint=fingerprint
+    )
+    assert still_failed.status is IngestionStatus.FAILED
+    assert still_failed.error is IngestionErrorCode.EMPTY_CONTENT

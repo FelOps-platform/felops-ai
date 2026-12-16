@@ -14,6 +14,7 @@ if TYPE_CHECKING:
         setup_postgres_checkpointer,
     )
     from felops.adapters.postgres.jobs import PostgresJobRepository
+    from felops.adapters.postgres.knowledge_sources import PostgresKnowledgeSourceRepository
     from felops.adapters.postgres.migrations import (
         MIGRATION_ADVISORY_LOCK_KEY,
         Migration,
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 
 _POOL_EXPORTS = frozenset({"PostgresPool"})
 _JOBS_EXPORTS = frozenset({"PostgresJobRepository"})
+_KNOWLEDGE_SOURCES_EXPORTS = frozenset({"PostgresKnowledgeSourceRepository"})
 _MIGRATION_EXPORTS = frozenset(
     {
         "MIGRATION_ADVISORY_LOCK_KEY",
@@ -55,6 +57,7 @@ __all__ = [
     "MigrationError",
     "PostgresConfig",
     "PostgresJobRepository",
+    "PostgresKnowledgeSourceRepository",
     "PostgresPool",
     "applied_migrations",
     "build_postgres_checkpointer",
@@ -77,6 +80,10 @@ def __getattr__(name: str) -> Any:
         from felops.adapters.postgres import jobs
 
         return getattr(jobs, name)
+    if name in _KNOWLEDGE_SOURCES_EXPORTS:
+        from felops.adapters.postgres import knowledge_sources
+
+        return getattr(knowledge_sources, name)
     if name in _MIGRATION_EXPORTS:
         from felops.adapters.postgres import migrations
 

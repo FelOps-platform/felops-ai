@@ -30,7 +30,11 @@ from felops.domain.ingestion import (
 )
 from felops.ports.ingestion import VisionClient
 from felops.services.ingestion import IngestionPipeline
-from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
+from felops.services.jobs import InMemoryJobRepository
+from felops.services.knowledge_sources import (
+    InMemoryKnowledgeSourceRepository,
+    KnowledgeSourceService,
+)
 from tests.fakes.retrieval import FakeEmbeddingModel, FakeVectorStore
 from tests.support.docx_builder import (
     build_en_sample_policy_docx,
@@ -117,7 +121,13 @@ def _build_test_client(
         max_binary_bytes=max_docx_bytes,
         max_binary_bytes_by_type={SourceType.DOCX: max_docx_bytes},
     )
-    service = KnowledgeSourceService(store=InMemorySourceStore(), pipeline=pipeline)
+    service = KnowledgeSourceService(
+        repository=InMemoryKnowledgeSourceRepository(),
+        pipeline=pipeline,
+        jobs=InMemoryJobRepository(),
+        vector_store=vector_store,
+        image_store=image_store,
+    )
     test_app = FastAPI()
     test_app.include_router(router)
     test_app.state.knowledge_sources = service

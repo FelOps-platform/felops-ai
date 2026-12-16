@@ -30,6 +30,7 @@ from felops.ports.ingestion import (
     TextFetcher,
 )
 from felops.ports.vector import VectorStore, VectorStoreError
+from felops.services.ingestion.fingerprint import compute_index_fingerprint
 from felops.services.ingestion.text import (
     MAX_INGESTION_BYTES,
     compute_content_hash,
@@ -262,7 +263,12 @@ class IngestionPipeline:
         )
         return parsed.text, chars_limit, parsed.images
 
-    async def ingest(self, source: IngestionSource) -> IngestionResult:
+    async def ingest(
+        self,
+        source: IngestionSource,
+        *,
+        reuse_if_fingerprint: str | None = None,
+    ) -> IngestionResult:
         content_hash: str | None = None
         parsed_images: tuple[ExtractedImageRef, ...] = ()
         try:
@@ -300,6 +306,19 @@ class IngestionPipeline:
                 )
             if not chunks:
                 raise IngestionError(IngestionErrorCode.EMPTY_CONTENT, "Input text is empty")
+            if reuse_if_fingerprint is not None:
+                fingerprint = compute_index_fingerprint(
+                    content_hash=document.content_hash,
+                    model_id=self.embedding_model.model_id,
+                )
+                if fingerprint == reuse_if_fingerprint:
+                    return IngestionResult(
+                        source_id=source.source_id,
+                        agent_id=source.agent_id,
+                        status=IngestionStatus.READY,
+                        chunks=len(chunks),
+                        content_hash=document.content_hash,
+                    )
             vectors = []
             for offset in range(0, len(chunks), self.embed_batch_size):
                 batch = chunks[offset : offset + self.embed_batch_size]

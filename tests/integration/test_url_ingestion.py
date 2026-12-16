@@ -20,7 +20,11 @@ from felops.adapters.ingestion import (
 from felops.api.knowledge_sources import router
 from felops.domain.ingestion import ChunkingConfig, SourceType
 from felops.services.ingestion import IngestionPipeline
-from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
+from felops.services.jobs import InMemoryJobRepository
+from felops.services.knowledge_sources import (
+    InMemoryKnowledgeSourceRepository,
+    KnowledgeSourceService,
+)
 from tests.fakes.retrieval import FakeEmbeddingModel, FakeVectorStore
 
 _TOKEN = "test-backend-token"
@@ -76,7 +80,12 @@ def _build_client_with_fetcher(
         max_binary_bytes=max_url_bytes,
         max_binary_bytes_by_type={SourceType.URL: max_url_bytes},
     )
-    service = KnowledgeSourceService(store=InMemorySourceStore(), pipeline=pipeline)
+    service = KnowledgeSourceService(
+        repository=InMemoryKnowledgeSourceRepository(),
+        pipeline=pipeline,
+        jobs=InMemoryJobRepository(),
+        vector_store=vector_store,
+    )
     test_app = FastAPI()
     test_app.include_router(router)
     test_app.state.knowledge_sources = service

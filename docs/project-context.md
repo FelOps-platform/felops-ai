@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Task 3.2 [#164] and Task 3.5 [PR #163], 15 December 2026)
+## Verified technical state (updated for Task 3.2 [#164], Task 3.5 [PR #163] and Task 3.11 offline verification, 16 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -51,13 +51,37 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `GET /workspaces/{workspace_id}/conversations/{conversation_id}/events` streams per-conversation
   events via the in-process [`EventBus`](../src/felops/services/event_bus.py) with `Last-Event-ID`
   replay and periodic keepalives ([#144](https://github.com/FelOps-platform/felops-ai/pull/144)). `retrieval.completed` (via `execution_trace`) and live `tool.*` (via [`emit_to_stream`](../src/felops/orchestrator/stream_events.py) on LangGraph's `custom` stream) reach the bus with the full 10-field envelope (`event_id`, per-conversation `seq`, `ts`, `type`, `workspace_id`, `agent_id`, `sub_agent_id`, `conversation_id`, `job_id`, `data`) and the contract `data` keys across all channels including `whatsapp` (task 2.6).
-- **Knowledge sources** ([`knowledge_sources.py`](../src/felops/api/knowledge_sources.py)):
-  `POST /workspaces/{workspace_id}/knowledge-sources` (202; requires and echoes a positive integer
-  `source_id` assigned by the Backend, returning 409 on duplicate `(workspace_id, source_id)`) and
-  `GET .../knowledge-sources/{source_id}`. Records live in an in-memory store; the routes answer
-  503 when ingestion is not configured. No approvals decision or mode endpoints exist yet;
-  `GET .../jobs/{job_id}` is documented under Jobs above; the global catalog push lives under Tool
-  registry below.
+- **Knowledge sources** ([`knowledge_sources.py`](../src/felops/api/knowledge_sources.py), [`services/knowledge_sources.py`](../src/felops/services/knowledge_sources.py), [`adapters/postgres/knowledge_sources.py`](../src/felops/adapters/postgres/knowledge_sources.py)):
+  `POST /workspaces/{workspace_id}/knowledge-sources` requires a positive integer `source_id`
+  and returns `202 {source_id, status}`; repeating a `source_id` in the same workspace is
+  idempotent while `processing`, starts a fresh attempt if `ready`/`failed`, and returns
+  `409 source_agent_mismatch` or `source_metadata_mismatch` for a different agent, type or name.
+  `GET .../knowledge-sources/{source_id}` returns exactly `{status, chunks, error}` (`404
+  source_not_found` across workspaces/unknown IDs). `POST .../knowledge-sources/{source_id}/retry`
+  requires a non-blank `ref`, accepts only a `failed` source (`409 source_not_failed`), cleans
+  prior vectors/images and returns `202 {source_id, processing}`;
+  `DELETE .../knowledge-sources/{source_id}` and
+  `DELETE .../agents/{agent_id}/knowledge-sources` return `204` idempotently, cancel/fence
+  in-flight work, clean vectors (required; `502 vector_store_unavailable` keeps the row) and
+  images (best-effort). `KnowledgeSourceRepository` has a Postgres adapter (`0003_knowledge_sources.sql`,
+  workspace-scoped `(workspace_id, source_id)` key, no unique `content_hash` index) and an
+  in-memory parity adapter; the Postgres adapter is selected when Postgres is active. Each accepted
+  submit attempt and retry records one `jobs` row with `job_type="ingest"` and
+  `conversation_id=""`, stores only source metadata (never `ref`), and uses the latest `job_id`
+  on the source row. Same-source re-ingestion compares `content_hash` plus an indexing
+  fingerprint (`INGESTION_INDEX_VERSION` and embedding `model_id`) and skips embed/delete/upsert
+  only when the prior status was `ready` and the fingerprint matches ([`fingerprint.py`](../src/felops/services/ingestion/fingerprint.py)).
+  Each status write emits `ingestion.status` through the async `EventSender` seam
+  ([`ports/events.py`](../src/felops/ports/events.py)) with `seq: 0`, empty `conversation_id`,
+  the ingest `job_id` and integer `source_id`/`agent_id` in `data`; sender failures are logged
+  without rolling back the durable status. No webhook HTTP transport is wired here (Task 3.10);
+  the proposed contract clarifications (required retry `ref`, nullable/optional `seq` for
+  non-conversation events) are recorded in
+  [`docs/work/3.11-ingestion-status/plan.md`](work/3.11-ingestion-status/plan.md) and need the
+  Backend copy updated in the same coordinated contract change. Live Postgres verification of the
+  Task 3.11 integration test is still pending a reachable Postgres (the test skips cleanly offline).
+  No approvals decision or mode endpoints exist yet; `GET .../jobs/{job_id}` is documented under
+  Jobs above; the global catalog push lives under Tool registry below.
 - **Graph v2** ([`graph.py`](../src/felops/orchestrator/graph.py), [`nodes/`](../src/felops/orchestrator/nodes/)):
   `guardrails_in → router → retriever / reasoner → tool_selector → policy_check → (approval_request → approval_gate | executor | responder)`.
   A blocked input goes straight to the responder; `human_control` ends silently; `question` goes
@@ -87,9 +111,12 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   statement_timeout = 0`, SHA-256 checksum checks, and `prepare=False` in [`migrations.py`](../src/felops/adapters/postgres/migrations.py)
   so multi-statement SQL files execute cleanly on real Postgres) run via `uv run python -m felops.app.migrate`
   and on startup when enabled; the numbered migrations now include
-  [`0001_baseline.sql`](../src/felops/adapters/postgres/sql/0001_baseline.sql) and
+  [`0001_baseline.sql`](../src/felops/adapters/postgres/sql/0001_baseline.sql),
   [`0002_jobs.sql`](../src/felops/adapters/postgres/sql/0002_jobs.sql) (`jobs` table plus
-  workspace-scoped partial unique indexes). Postgres vendors (`psycopg`, `psycopg_pool`,
+  workspace-scoped partial unique indexes) and
+  [`0003_knowledge_sources.sql`](../src/felops/adapters/postgres/sql/0003_knowledge_sources.sql)
+  (durable `knowledge_sources` table with status invariants and an agent-purge index). Postgres
+  vendors (`psycopg`, `psycopg_pool`,
   `langgraph_checkpoint_postgres`) are forbidden across `services`, `orchestrator`, `domain`,
   `ports`, and `api` via `import-linter` (`7` contracts) and deferred off import paths.
 - **Wiring** ([`container.py`](../src/felops/app/container.py), [`main.py`](../src/felops/api/main.py)):
@@ -109,9 +136,13 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   and `tools.subagents_dir` exist, and `ToolRegistry` + `PolicyEngine` + `Executor` into
   `build_graph()` when `BACKEND__URL` (which requires a valid `AUTH__AI_IDENTITY_TOKEN` at startup)
   and the seed catalog (`tools.catalog_path` copied in [`Dockerfile`](../docker/Dockerfile)) are
-  present. `Container.catalog_source` is built late from the validated connector config, `lifespan`
-  runs the startup sync before serving, and the client is closed on shutdown. When `BACKEND__URL`
-  is omitted, the graph runs RAG-only without proposing unexecutable tools.
+  present. `KnowledgeSourceService` receives the resolved `JobRepository`, vector store, hoisted
+  `ImageStore` and an optional injected `EventSender` (`init_container(..., event_sender=...)`),
+  with `PostgresKnowledgeSourceRepository` when Postgres is active and
+  `InMemoryKnowledgeSourceRepository` otherwise. `Container.catalog_source` is built late from the
+  validated connector config, `lifespan` runs the startup sync before serving, and the client is
+  closed on shutdown. When `BACKEND__URL` is omitted, the graph runs RAG-only without proposing
+  unexecutable tools.
 - **Settings** ([`settings.py`](../src/felops/app/settings.py)): priority is constructor arguments,
   environment (nested with `__`), root `.env`, [`config/default.yaml`](../config/default.yaml),
   then file secrets ([#145](https://github.com/FelOps-platform/felops-ai/pull/145)). Groups:
@@ -154,8 +185,9 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   against `ToolRegistry.effective_for` (`DENY` outside `E_s` or on missing `agent_config`) and
   `requires_approval` (`REQUIRE_APPROVAL` / `ALLOW`), and is wired into `policy_check` in
   [`graph.py`](../src/felops/orchestrator/graph.py).
-- **Ports** ([`ports/`](../src/felops/ports/)): connector, embedding, ingestion, jobs, llm, memory,
-  policy, prompts, retrieval, tools, vector. No memory adapter exists.
+- **Ports** ([`ports/`](../src/felops/ports/)): connector, embedding, events, ingestion, jobs,
+  knowledge_sources, llm, memory, policy, prompts, retrieval, tools, vector. No memory adapter
+  exists.
 - **Mocks** ([`mocks/`](../mocks/)): the mock backend serves `/catalog`, `/catalog/push`, config
   fixtures, `/files` (text, binary `.pdf`/`.docx`, and `.html` KB documents), `/webhooks/ai`, and
   `POST /internal/workspaces/{workspace_id}/tools/call` ([`app.py`](../mocks/mock_backend/app.py)).
