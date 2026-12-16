@@ -533,6 +533,12 @@ async def assert_find_active_resume_by_approval_id_is_active_and_workspace_scope
         await repo.find_active_resume_by_approval_id(ctx_a, "conv-other", "apr_resume_lookup")
         is None
     )
+    assert (
+        await repo.find_active_resume_by_approval_id(
+            ctx_a, "conv-resume-lookup", "apr_other"
+        )
+        is None
+    )
     assert await repo.find_active_resume_by_approval_id(ctx_a, "conv-resume-lookup", "   ") is None
 
     assert await repo.transition(ctx_a, resume.job_id, JobStatus.RUNNING) is True
@@ -541,6 +547,27 @@ async def assert_find_active_resume_by_approval_id_is_active_and_workspace_scope
     )
     assert running is not None and running.job_id == resume.job_id
     assert await repo.transition(ctx_a, resume.job_id, JobStatus.DONE) is True
+    assert (
+        await repo.find_active_resume_by_approval_id(
+            ctx_a, "conv-resume-lookup", "apr_resume_lookup"
+        )
+        is None
+    )
+
+    failed_resume, _ = await repo.create(
+        ctx_a,
+        job_type=JobType.RESUME,
+        conversation_id="conv-resume-lookup",
+        agent_id="agent-1",
+        request={"approval_id": "apr_resume_lookup"},
+        idempotency_key=None,
+    )
+    assert (
+        await repo.transition(
+            ctx_a, failed_resume.job_id, JobStatus.FAILED, error="cancelled"
+        )
+        is True
+    )
     assert (
         await repo.find_active_resume_by_approval_id(
             ctx_a, "conv-resume-lookup", "apr_resume_lookup"

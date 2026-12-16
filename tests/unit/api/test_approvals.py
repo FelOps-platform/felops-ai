@@ -376,6 +376,8 @@ async def test_approved_decision_resumes_once_with_events_and_marks_jobs_done(
         finals = [e for e in events if e.type == EventType.MESSAGE_FINAL]
         assert finals[-1].job_id == resume_job_id
         assert "INV-2210" in finals[-1].data["text"]
+        job_completed = [e for e in events if e.type == EventType.JOB_COMPLETED]
+        assert [e.job_id for e in job_completed] == [resume_job_id]
 
         event_count = len(events)
         again = await _post_decision(h.client, approval_id)
@@ -409,7 +411,9 @@ async def test_rejected_decision_executes_nothing_and_replies_stopped(
         assert resolved[0].data["decision"] == "rejected"
         finals = [e for e in events if e.type == EventType.MESSAGE_FINAL]
         assert finals[-1].job_id == resume_job_id
-        assert finals[-1].data["text"]
+        assert "rejected" in finals[-1].data["text"].casefold()
+        job_completed = [e for e in events if e.type == EventType.JOB_COMPLETED]
+        assert [e.job_id for e in job_completed] == [resume_job_id]
 
 
 @pytest.mark.asyncio
@@ -431,8 +435,14 @@ async def test_expired_decision_fails_closed_over_http(
         assert h.connector.calls == []
         final_state = await h.graph.aget_state(make_thread_config("ws-1", "conv-1"))
         assert final_state.values["pending_approvals"][0].status is ApprovalStatus.EXPIRED
-        resolved = [e for e in _events(h) if e.type == EventType.APPROVAL_RESOLVED]
+        events = _events(h)
+        resolved = [e for e in events if e.type == EventType.APPROVAL_RESOLVED]
         assert resolved[0].data["decision"] == "expired"
+        finals = [e for e in events if e.type == EventType.MESSAGE_FINAL]
+        assert finals[-1].job_id == resume_job_id
+        assert "expired" in finals[-1].data["text"].casefold()
+        job_completed = [e for e in events if e.type == EventType.JOB_COMPLETED]
+        assert [e.job_id for e in job_completed] == [resume_job_id]
 
 
 @pytest.mark.asyncio
@@ -456,8 +466,14 @@ async def test_revoked_decision_fails_closed_over_http(
         assert h.connector.calls == []
         final_state = await h.graph.aget_state(make_thread_config("ws-1", "conv-1"))
         assert final_state.values["pending_approvals"][0].status is ApprovalStatus.REJECTED
-        resolved = [e for e in _events(h) if e.type == EventType.APPROVAL_RESOLVED]
+        events = _events(h)
+        resolved = [e for e in events if e.type == EventType.APPROVAL_RESOLVED]
         assert resolved[0].data["decision"] == "rejected"
+        finals = [e for e in events if e.type == EventType.MESSAGE_FINAL]
+        assert finals[-1].job_id == resume_job_id
+        assert finals[-1].data["text"]
+        job_completed = [e for e in events if e.type == EventType.JOB_COMPLETED]
+        assert [e.job_id for e in job_completed] == [resume_job_id]
 
 
 @pytest.mark.asyncio
@@ -534,6 +550,15 @@ async def test_concurrent_duplicate_decision_returns_409_then_locks_and_unlocks_
             WorkspaceContext(workspace_id="ws-1"), paused_job_id
         )
         assert stored_paused is not None and stored_paused.status is JobStatus.DONE
+        resume_jobs = [
+            job for job in h.repo._jobs.values() if job.job_type is JobType.RESUME
+        ]
+        assert len(resume_jobs) == 1
+        assert resume_jobs[0].job_id == resume_job_id
+        assert resume_jobs[0].request["approver_id"] == "mem_77"
+        assert resume_jobs[0].request["decision"] == "approved"
+        resolved = [e for e in _events(h) if e.type == EventType.APPROVAL_RESOLVED]
+        assert len(resolved) == 1
 
         stale = await _post_decision(h.client, approval_id)
         assert stale.status_code == 404
@@ -600,6 +625,8 @@ async def test_approved_tool_failure_hands_off_end_to_end(
         assert tool_completed[0].data["status"] == "failed"
         finals = [e for e in events if e.type == EventType.MESSAGE_FINAL]
         assert "INV-2210 has been sent" not in finals[-1].data["text"]
+        job_completed = [e for e in events if e.type == EventType.JOB_COMPLETED]
+        assert [e.job_id for e in job_completed] == [resume_job_id]
 
 
 @pytest.mark.asyncio
@@ -614,6 +641,7 @@ async def test_auth_and_validation_failures_leave_approval_pending_and_resumable
     )
     async with _harness(monkeypatch, llm=llm) as h:
         paused_job_id, approval_id = await _pause(h)
+        before_events = _events(h)
 
         no_auth = await _post_decision(h.client, approval_id, headers={})
         assert no_auth.status_code == 401
@@ -622,8 +650,11 @@ async def test_auth_and_validation_failures_leave_approval_pending_and_resumable
 
         invalid_bodies = [
             _decision_body(decision="maybe"),
+            _decision_body(decision="Approved"),
             _decision_body(approver_id="   "),
             _decision_body(note="x" * 2001),
+            {k: v for k, v in _decision_body().items() if k != "decision"},
+            {k: v for k, v in _decision_body().items() if k != "approver_id"},
             {k: v for k, v in _decision_body().items() if k != "agent_config"},
             _decision_body(agent_config=None),
             _decision_body(agent_config={}),
@@ -651,6 +682,9 @@ async def test_auth_and_validation_failures_leave_approval_pending_and_resumable
         assert stored is not None and stored.status is JobStatus.WAITING_APPROVAL
         assert all(job.job_type is not JobType.RESUME for job in h.repo._jobs.values())
         assert h.connector.calls == []
+        assert _events(h) == before_events
+        paused_state = await h.graph.aget_state(make_thread_config("ws-1", "conv-1"))
+        assert paused_state.values["pending_approvals"][0].status is ApprovalStatus.PENDING
 
         corrected = await _post_decision(h.client, approval_id)
         assert corrected.status_code == 202, corrected.text
@@ -663,19 +697,35 @@ async def test_auth_and_validation_failures_leave_approval_pending_and_resumable
 async def test_message_during_resume_window_returns_active_resume_job_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    llm = ScriptedLLM([tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-window")])
+    llm = ScriptedLLM(
+        [
+            tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-window"),
+            answer_step("Invoice INV-2210 has been sent."),
+        ]
+    )
     async with _harness(monkeypatch, llm=llm) as h:
         paused_job_id, approval_id = await _pause(h)
-        ctx = WorkspaceContext(workspace_id="ws-1")
-        assert await h.repo.transition(ctx, paused_job_id, JobStatus.DONE) is True
-        resume_job, _ = await h.repo.create(
-            ctx,
-            job_type=JobType.RESUME,
-            conversation_id="conv-1",
-            agent_id="agent-1",
-            request={"approval_id": approval_id},
-            idempotency_key=None,
-        )
+        finalize_started = asyncio.Event()
+        release_finalize = asyncio.Event()
+        original_transition = h.repo.transition
+
+        async def _gated_transition(ctx, job_id, to, *, error=None, approval_id=None):  # noqa: ANN001
+            updated = await original_transition(
+                ctx, job_id, to, error=error, approval_id=approval_id
+            )
+            if job_id == paused_job_id and to is JobStatus.DONE:
+                finalize_started.set()
+                await release_finalize.wait()
+            return updated
+
+        monkeypatch.setattr(h.repo, "transition", _gated_transition)
+        decision_task = asyncio.create_task(_post_decision(h.client, approval_id))
+        await asyncio.wait_for(finalize_started.wait(), timeout=5.0)
+
+        resume_jobs = [j for j in h.repo._jobs.values() if j.job_type is JobType.RESUME]
+        assert len(resume_jobs) == 1
+        resume_job = resume_jobs[0]
+
         resp = await _post_message(
             h.client,
             idem_key="idem-window",
@@ -683,6 +733,62 @@ async def test_message_during_resume_window_returns_active_resume_job_id(
         )
         assert resp.status_code == 409, resp.text
         assert resp.json() == {"job_id": resume_job.job_id}
+
+        release_finalize.set()
+        decision_resp = await decision_task
+        assert decision_resp.status_code == 202
+        assert decision_resp.json() == {"job_id": resume_job.job_id}
+        await _wait_job_status(h.client, resume_job.job_id, JobStatus.DONE)
+
+
+@pytest.mark.asyncio
+async def test_approver_whitespace_and_omitted_note_persists_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = ScriptedLLM(
+        [
+            tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-trim"),
+            answer_step("Invoice INV-2210 has been sent."),
+        ]
+    )
+    async with _harness(monkeypatch, llm=llm) as h:
+        _, approval_id = await _pause(h)
+        body = {k: v for k, v in _decision_body(approver_id="  mem_77  ").items() if k != "note"}
+        resp = await _post_decision(h.client, approval_id, body=body)
+        assert resp.status_code == 202, resp.text
+        resume_job_id = resp.json()["job_id"]
+        await _wait_job_status(h.client, resume_job_id, JobStatus.DONE)
+
+        stored = await h.repo.get(WorkspaceContext(workspace_id="ws-1"), resume_job_id)
+        assert stored is not None
+        assert stored.request["approver_id"] == "mem_77"
+        assert stored.request["note"] is None
+        assert h.executor.scopes[0].initiated_by == "mem_77"
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_mismatch_returns_404_over_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = ScriptedLLM(
+        [tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-mismatch")]
+    )
+    async with _harness(monkeypatch, llm=llm) as h:
+        paused_job_id, approval_id = await _pause(
+            h, conversation_id="conv-mismatch", idem_key="idem-mismatch"
+        )
+        await h.graph.aupdate_state(
+            make_thread_config("ws-1", "conv-mismatch"),
+            {"active_approval_id": None},
+        )
+        before_events = _events(h, conversation_id="conv-mismatch")
+        mismatch_resp = await _post_decision(h.client, approval_id)
+        assert mismatch_resp.status_code == 404
+        assert mismatch_resp.json() == {"detail": "approval_not_found"}
+        assert _events(h, conversation_id="conv-mismatch") == before_events
+        assert h.connector.calls == []
+        stored = await h.repo.get(WorkspaceContext(workspace_id="ws-1"), paused_job_id)
+        assert stored is not None and stored.status is JobStatus.WAITING_APPROVAL
 
 
 @pytest.mark.asyncio

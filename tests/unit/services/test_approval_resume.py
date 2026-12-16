@@ -19,7 +19,7 @@ from felops.domain.agent import (
     HandoffReason,
 )
 from felops.domain.events import EventType
-from felops.domain.job import JobStatus, JobType
+from felops.domain.job import JobSender, JobStatus, JobType
 from felops.domain.state import ApprovalStatus
 from felops.domain.tools import (
     CatalogSnapshot,
@@ -139,6 +139,7 @@ class _FaultInjectingJobRepository(InMemoryJobRepository):
             raise RuntimeError("injected running transition failure")
         if to is JobStatus.DONE and self.fail_done_job_id == str(job_id):
             self.fail_done_job_id = None
+            await asyncio.sleep(0)
             raise RuntimeError("injected done transition failure")
         return await super().transition(
             ctx, job_id, to, error=error, approval_id=approval_id
@@ -693,7 +694,7 @@ async def test_finalize_failure_aborts_resume_and_keeps_approval_retryable() -> 
     resume_jobs = [job for job in jobs._jobs.values() if job.job_type is JobType.RESUME]
     assert len(resume_jobs) == 1
     assert resume_jobs[0].status is JobStatus.FAILED
-    assert resume_jobs[0].error == ERROR_CANCELLED
+    assert resume_jobs[0].error == ERROR_INTERNAL
     assert conn.calls == []
     still_paused = await graph.aget_state(make_thread_config("ws-1", "conv-1"))
     assert still_paused.values["pending_approvals"][0].status is ApprovalStatus.PENDING
@@ -853,3 +854,131 @@ async def test_submit_message_during_resume_window_reports_active_resume_job() -
     assert busy.value.existing_job is not None
     assert busy.value.existing_job.job_id == resume_job.job_id
     assert conn.calls == []
+
+
+@pytest.mark.asyncio
+async def test_shutdown_awaits_started_running_resume_job_to_completion() -> None:
+    llm = ScriptedLLM(
+        [
+            tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-grace"),
+            answer_step("Invoice INV-2210 has been sent."),
+        ]
+    )
+    connector = _BlockingConnector()
+    graph, reg, _, _ = _build_graph(llm, connector=connector, clock=_MutableClock())
+    jobs = InMemoryJobRepository()
+    service = _service(graph, reg=reg, jobs=jobs)
+    paused_job = await _submit_pause(service)
+    assert paused_job.approval_id is not None
+
+    resume_job = await service.resume_approval(_command(paused_job.approval_id))
+    await asyncio.wait_for(connector.started.wait(), timeout=5.0)
+    assert resume_job.status is JobStatus.RUNNING
+
+    shutdown_task = asyncio.create_task(service.shutdown(resume_grace_seconds=5.0))
+    await asyncio.sleep(0.05)
+    assert not shutdown_task.done()
+
+    connector.release.set()
+    await asyncio.wait_for(shutdown_task, timeout=5.0)
+    stored = await jobs.get(WorkspaceContext(workspace_id="ws-1"), resume_job.job_id)
+    assert stored is not None and stored.status is JobStatus.DONE
+    assert len(connector.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancellation_after_second_interrupt_checkpoint_preserves_waiting_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = ScriptedLLM(
+        [
+            tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-1"),
+            tool_step(
+                "refund_order",
+                {
+                    "order_number": "#1042",
+                    "amount": 50.0,
+                    "reason": "other",
+                },
+                call_id="call-2",
+            ),
+            answer_step("Done."),
+        ]
+    )
+    graph, reg, conn, _ = _build_graph(
+        llm, clock=_MutableClock(), max_tool_steps=2
+    )
+    jobs = InMemoryJobRepository()
+    service = _service(graph, reg=reg, jobs=jobs)
+    cfg = _agent_config(("send_invoice", True), ("refund_order", True))
+    paused_job = await _submit_pause(service, agent_config=cfg)
+    assert paused_job.approval_id is not None
+
+    original_astream = graph.astream
+    cancel_target: asyncio.Task[None] | None = None
+
+    async def _cancelling_astream(*args: Any, **kwargs: Any):  # noqa: ANN202
+        async for mode, payload in original_astream(*args, **kwargs):
+            if mode == "updates" and isinstance(payload, dict) and payload.get("__interrupt__"):
+                assert cancel_target is not None
+                cancel_target.cancel()
+                await asyncio.sleep(0)
+            yield mode, payload
+
+    monkeypatch.setattr(graph, "astream", _cancelling_astream)
+    resume_job = await service.resume_approval(
+        _command(paused_job.approval_id, agent_config=cfg)
+    )
+    cancel_target = service._tasks_by_job[("ws-1", resume_job.job_id)]
+    await _drain(service)
+
+    stored_resume = await jobs.get(WorkspaceContext(workspace_id="ws-1"), resume_job.job_id)
+    assert stored_resume is not None
+    assert stored_resume.status is JobStatus.WAITING_APPROVAL
+    assert stored_resume.approval_id is not None
+    assert stored_resume.approval_id != paused_job.approval_id
+    assert len(conn.calls) == 1
+    assert any(
+        e.type is EventType.APPROVAL_REQUIRED
+        and e.job_id == resume_job.job_id
+        and e.data["approval_id"] == stored_resume.approval_id
+        for e in _events(service)
+    )
+
+
+@pytest.mark.asyncio
+async def test_resume_job_preserves_paused_locale_and_sender() -> None:
+    llm = ScriptedLLM(
+        [
+            tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-meta"),
+            answer_step("تم إرسال الفاتورة INV-2210."),
+        ]
+    )
+    graph, reg, _, _ = _build_graph(llm, clock=_MutableClock())
+    jobs = InMemoryJobRepository()
+    service = _service(graph, reg=reg, jobs=jobs)
+    ctx = WorkspaceContext(workspace_id="ws-1")
+    sender = JobSender(id="cus_ar_1", name="Sara")
+    paused = await service.submit_message(
+        SubmitMessageCommand(
+            workspace=ctx,
+            conversation_id="conv-ar",
+            idempotency_key="idem-ar",
+            agent_id="agent-1",
+            channel="widget",
+            content="أرسل الفاتورة INV-2210",
+            locale="ar",
+            sender=sender,
+            agent_config=_agent_config(("send_invoice", True)),
+        )
+    )
+    await _drain(service)
+    assert paused.approval_id is not None
+
+    resume_job = await service.resume_approval(_command(paused.approval_id))
+    await _drain(service)
+
+    stored_resume = await jobs.get(ctx, resume_job.job_id)
+    assert stored_resume is not None
+    assert stored_resume.locale == "ar"
+    assert stored_resume.sender == sender

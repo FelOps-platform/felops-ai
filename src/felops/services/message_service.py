@@ -406,10 +406,23 @@ async def run_graph_job(
         logger.info("Job %s completed with status=%s.", job.job_id, job.status.value)
     except asyncio.CancelledError:
         target_approval_id = paused_approval_id or pending_approval_id
+        if target_approval_id is None and job.status is not JobStatus.WAITING_APPROVAL:
+            try:
+                interrupted, fallback_approval_id = await asyncio.shield(
+                    _extract_interrupt_approval_id(graph, config)
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to inspect interrupt state during cancellation of job %s.",
+                    job.job_id,
+                )
+            else:
+                if interrupted and fallback_approval_id is not None:
+                    target_approval_id = fallback_approval_id
         if target_approval_id is not None or job.status is JobStatus.WAITING_APPROVAL:
             if target_approval_id is not None and job.status is not JobStatus.WAITING_APPROVAL:
                 try:
-                    await asyncio.shield(
+                    updated = await asyncio.shield(
                         _transition_job_record(
                             jobs,
                             ctx,
@@ -418,11 +431,19 @@ async def run_graph_job(
                             approval_id=target_approval_id,
                         )
                     )
+                    if not updated and job.status is not JobStatus.WAITING_APPROVAL:
+                        stored = await asyncio.shield(jobs.get(ctx, job.job_id))
+                        if stored is not None and stored.status is JobStatus.WAITING_APPROVAL:
+                            job.status = stored.status
+                            job.approval_id = stored.approval_id
+                            job.updated_at = stored.updated_at
                 except Exception:
                     logger.exception(
                         "Failed to persist waiting_approval during cancellation of job %s.",
                         job.job_id,
                     )
+            if job.status is JobStatus.WAITING_APPROVAL and buffered_approval_events:
+                _flush_buffered()
             raise
         try:
             await asyncio.shield(
@@ -821,6 +842,12 @@ class MessageService:
             "approver_id": command.approver_id,
             "note": command.note,
             "agent_config": config_json,
+            "locale": paused_job.locale,
+            "sender": (
+                paused_job.sender.model_dump(mode="json")
+                if paused_job.sender is not None
+                else None
+            ),
         }
         if channel:
             request_payload["channel"] = channel
@@ -843,6 +870,7 @@ class MessageService:
 
         job_key = (job.workspace_id, job.job_id)
         start_event = asyncio.Event()
+        abort_error_ref = [ERROR_CANCELLED]
         task: asyncio.Task[None] | None = None
         try:
             # Re-check after create so a concurrent resume that completed between
@@ -863,6 +891,7 @@ class MessageService:
                     channel,
                     sub_agent_id,
                     start_event,
+                    abort_error_ref=abort_error_ref,
                 ),
                 name=f"job-{job.job_id}",
                 context=task_context,
@@ -879,21 +908,19 @@ class MessageService:
 
             task.add_done_callback(_cleanup_task)
         except BaseException as exc:
+            abort_error = (
+                ERROR_CANCELLED
+                if isinstance(exc, (asyncio.CancelledError, ApprovalNotFound))
+                else ERROR_INTERNAL
+            )
+            abort_error_ref[0] = abort_error
             self._in_flight_jobs.pop(job_key, None)
             self._tasks_by_job.pop(job_key, None)
             if task is not None:
                 self._tasks.discard(task)
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-            await self._fail_unstarted_job(
-                command.workspace,
-                job,
-                error=(
-                    ERROR_CANCELLED
-                    if isinstance(exc, (asyncio.CancelledError, ApprovalNotFound))
-                    else ERROR_INTERNAL
-                ),
-            )
+            await self._fail_unstarted_job(command.workspace, job, error=abort_error)
             raise
 
         assert task is not None
@@ -904,15 +931,19 @@ class MessageService:
                 )
                 if not finalized:
                     raise ApprovalNotFound(approval_id)
-        except BaseException:
+        except BaseException as exc:
+            abort_error = (
+                ERROR_CANCELLED
+                if isinstance(exc, (asyncio.CancelledError, ApprovalNotFound))
+                else ERROR_INTERNAL
+            )
+            abort_error_ref[0] = abort_error
             self._in_flight_jobs.pop(job_key, None)
             self._tasks_by_job.pop(job_key, None)
             self._tasks.discard(task)
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            await self._fail_unstarted_job(
-                command.workspace, job, error=ERROR_CANCELLED
-            )
+            await self._fail_unstarted_job(command.workspace, job, error=abort_error)
             raise
         start_event.set()
         return job
@@ -934,24 +965,49 @@ class MessageService:
                 "Failed to transition unstarted job %s to failed.", job.job_id
             )
 
-    async def shutdown(self) -> None:
-        """Cancel non-paused in-flight jobs and wait for them to finish (app shutdown)."""
+    async def shutdown(self, *, resume_grace_seconds: float = 10.0) -> None:
+        """Cancel non-paused in-flight jobs while allowing started resume jobs a grace period."""
         waiting_tasks = {
             self._tasks_by_job[key]
             for key, (_, job) in self._in_flight_jobs.items()
             if job.status is JobStatus.WAITING_APPROVAL and key in self._tasks_by_job
         }
-        tasks_to_cancel = [task for task in self._tasks if task not in waiting_tasks]
+        running_resume_tasks = {
+            self._tasks_by_job[key]
+            for key, (_, job) in self._in_flight_jobs.items()
+            if (
+                job.job_type is JobType.RESUME
+                and job.status is JobStatus.RUNNING
+                and key in self._tasks_by_job
+            )
+        }
+        tasks_to_cancel = [
+            task
+            for task in self._tasks
+            if task not in waiting_tasks and task not in running_resume_tasks
+        ]
         for task in tasks_to_cancel:
             task.cancel()
         if tasks_to_cancel:
             await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+
+        if running_resume_tasks:
+            _, pending_resume = await asyncio.wait(
+                running_resume_tasks,
+                timeout=max(0.0, resume_grace_seconds),
+            )
+            if pending_resume:
+                for task in pending_resume:
+                    task.cancel()
+                await asyncio.gather(*pending_resume, return_exceptions=True)
 
         for key, (ctx, job) in list(self._in_flight_jobs.items()):
             if job.status is JobStatus.WAITING_APPROVAL:
                 continue
             self._in_flight_jobs.pop(key, None)
             self._tasks_by_job.pop(key, None)
+            if job.status in {JobStatus.DONE, JobStatus.FAILED}:
+                continue
             try:
                 await self._transition_job(ctx, job, JobStatus.FAILED, error=ERROR_CANCELLED)
             except Exception:
@@ -995,6 +1051,8 @@ class MessageService:
         channel: str,
         sub_agent_id: str,
         start_event: asyncio.Event,
+        *,
+        abort_error_ref: list[str] | None = None,
     ) -> None:
         """Background task that resumes one paused run via ``Command(resume=...)``."""
         ctx = WorkspaceContext(workspace_id=job.workspace_id)
@@ -1016,7 +1074,8 @@ class MessageService:
             )
         except asyncio.CancelledError:
             if not started:
-                await self._fail_unstarted_job(ctx, job, error=ERROR_CANCELLED)
+                abort_error = abort_error_ref[0] if abort_error_ref else ERROR_CANCELLED
+                await self._fail_unstarted_job(ctx, job, error=abort_error)
             raise
         except Exception:
             logger.exception("Resume job %s raised before completing.", job.job_id)

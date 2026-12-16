@@ -1,16 +1,20 @@
 """Live Postgres + mock Backend HTTP tests for approval decisions (Task 3.4).
 
 These tests exercise the real FastAPI routes, Postgres checkpointer and jobs
-repository, and the mock Backend over HTTP with a scripted LLM, so they confirm
-AC-1..AC-9 deterministically wherever Postgres is reachable.
+repository, HTTP SSE event stream, and the mock Backend over HTTP with a scripted
+LLM. They confirm AC-1..AC-4, AC-6, AC-7, AC-8 (service restart against durable
+Postgres), and AC-9 deterministically wherever Postgres is reachable; AC-5
+concurrent duplicate 409 is covered by the API/service unit suite.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -162,23 +166,31 @@ async def _wait_done(client: httpx.AsyncClient, workspace_id: str, job_id: str) 
     assert status_value == JobStatus.DONE.value
 
 
+def _current_seq(event_bus: EventBus, workspace_id: str, conversation_id: str) -> int:
+    return int(event_bus._seq.get((workspace_id, conversation_id), 0))
+
+
 async def _collect_until_final(
     event_bus: EventBus,
     workspace_id: str,
     conversation_id: str,
     *,
+    after_seq: int = 0,
     timeout_seconds: float = 30.0,
 ) -> list[EventEnvelope]:
     collected: list[EventEnvelope] = []
 
     async def _drain() -> None:
         async for envelope in event_bus.subscribe(
-            workspace_id, conversation_id, keepalive_seconds=0.05
+            workspace_id,
+            conversation_id,
+            after_seq=after_seq,
+            keepalive_seconds=0.05,
         ):
             if envelope is None:
                 continue
             collected.append(envelope)
-            if envelope.type is EventType.MESSAGE_FINAL:
+            if envelope.type is EventType.JOB_COMPLETED:
                 return
 
     await asyncio.wait_for(_drain(), timeout=timeout_seconds)
@@ -190,9 +202,16 @@ async def _event_watcher(
     event_bus: EventBus,
     workspace_id: str,
     conversation_id: str,
+    *,
+    after_seq: int = 0,
 ) -> AsyncIterator[asyncio.Task[list[EventEnvelope]]]:
     task = asyncio.create_task(
-        _collect_until_final(event_bus, workspace_id, conversation_id)
+        _collect_until_final(
+            event_bus,
+            workspace_id,
+            conversation_id,
+            after_seq=after_seq,
+        )
     )
     await asyncio.sleep(0)
     try:
@@ -370,6 +389,11 @@ async def test_live_http_approval_decision_pause_restart_execute_and_unlock() ->
                 ]
                 assert finals[-1].job_id == resume_job_id
                 assert "INV-2210" in finals[-1].data["text"]
+                job_completed = [
+                    env for env in events if env.type is EventType.JOB_COMPLETED
+                ]
+                assert len(job_completed) == 1
+                assert job_completed[0].job_id == resume_job_id
 
                 calls = mock_app.state.mock_backend.tool_calls
                 assert len(calls) == 1
@@ -423,6 +447,41 @@ async def test_live_http_approval_decision_pause_restart_execute_and_unlock() ->
                 assert next_resp.status_code == 202, next_resp.text
                 await _wait_done(client_2, ws, next_resp.json()["job_id"])
                 assert len(mock_app.state.mock_backend.tool_calls) == 1
+
+                # Confirm the HTTP SSE endpoint replays the resume events cleanly.
+                async def _read_sse_replay() -> list[dict[str, Any]]:
+                    items: list[dict[str, Any]] = []
+                    async with client_2.stream(
+                        "GET",
+                        f"/workspaces/{ws}/conversations/{conv}/events",
+                        headers=_auth_headers(),
+                    ) as sse_resp:
+                        assert sse_resp.status_code == 200
+                        async for line in sse_resp.aiter_lines():
+                            if not line.startswith("data: "):
+                                continue
+                            payload = json.loads(line.removeprefix("data: "))
+                            items.append(payload)
+                            if (
+                                payload.get("type") == EventType.JOB_COMPLETED.value
+                                and payload.get("job_id") == resume_job_id
+                            ):
+                                break
+                    return items
+
+                sse_task = asyncio.create_task(_read_sse_replay())
+                for _ in range(200):
+                    if container_2.event_bus._subscribers.get((ws, conv)):
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+                await container_2.event_bus.close()
+                sse_events = await asyncio.wait_for(sse_task, timeout=10.0)
+                assert any(
+                    ev.get("type") == EventType.APPROVAL_RESOLVED.value
+                    and ev.get("job_id") == resume_job_id
+                    for ev in sse_events
+                )
     finally:
         await _shutdown_container(container_1)
         await _shutdown_container(container_2)
@@ -475,7 +534,10 @@ async def test_live_http_approval_decision_rejected_revoked_expired_and_tool_fai
                 )
                 calls_before = len(mock_app.state.mock_backend.tool_calls)
                 async with _event_watcher(
-                    container.event_bus, ws_rejected, "conv-rej"
+                    container.event_bus,
+                    ws_rejected,
+                    "conv-rej",
+                    after_seq=_current_seq(container.event_bus, ws_rejected, "conv-rej"),
                 ) as events_task:
                     resp = await _post_decision(
                         client,
@@ -489,13 +551,26 @@ async def test_live_http_approval_decision_rejected_revoked_expired_and_tool_fai
                     events = await asyncio.wait_for(events_task, timeout=30.0)
                 assert len(mock_app.state.mock_backend.tool_calls) == calls_before
                 resolved = [
-                    env for env in events if env.type is EventType.APPROVAL_RESOLVED
+                    env
+                    for env in events
+                    if env.type is EventType.APPROVAL_RESOLVED
+                    and env.job_id == resume_job_id
                 ]
+                assert len(resolved) == 1
                 assert resolved[0].data["decision"] == "rejected"
                 assert not any(
                     env.type is EventType.TOOL_COMPLETED for env in events
                 )
-                assert events[-1].type is EventType.MESSAGE_FINAL
+                finals = [
+                    env
+                    for env in events
+                    if env.type is EventType.MESSAGE_FINAL and env.job_id == resume_job_id
+                ]
+                assert finals and finals[-1].data["text"]
+                assert any(
+                    env.type is EventType.JOB_COMPLETED and env.job_id == resume_job_id
+                    for env in events
+                )
                 state_rej = await container.graph.aget_state(
                     make_thread_config(ws_rejected, "conv-rej")
                 )
@@ -514,7 +589,10 @@ async def test_live_http_approval_decision_rejected_revoked_expired_and_tool_fai
                     tools=tools,
                 )
                 async with _event_watcher(
-                    container.event_bus, ws_revoked, "conv-rev"
+                    container.event_bus,
+                    ws_revoked,
+                    "conv-rev",
+                    after_seq=_current_seq(container.event_bus, ws_revoked, "conv-rev"),
                 ) as events_task:
                     resp = await _post_decision(
                         client,
@@ -551,7 +629,10 @@ async def test_live_http_approval_decision_rejected_revoked_expired_and_tool_fai
                     tools=tools,
                 )
                 async with _event_watcher(
-                    container.event_bus, ws_failure, "conv-fail"
+                    container.event_bus,
+                    ws_failure,
+                    "conv-fail",
+                    after_seq=_current_seq(container.event_bus, ws_failure, "conv-fail"),
                 ) as events_task:
                     resp = await _post_decision(
                         client, ws_failure, approval_fail, _decision_body(tools)
@@ -571,12 +652,19 @@ async def test_live_http_approval_decision_rejected_revoked_expired_and_tool_fai
                     env for env in events if env.type is EventType.HANDOFF_REQUESTED
                 ]
                 assert handoffs[-1].data["reason"] == "connector_not_connected"
-                assert events[-1].type is EventType.MESSAGE_FINAL
-                assert "has been sent" not in events[-1].data["text"].casefold()
+                finals = [
+                    env
+                    for env in events
+                    if env.type is EventType.MESSAGE_FINAL and env.job_id == resume_job_id
+                ]
+                assert finals and "has been sent" not in finals[-1].data["text"].casefold()
                 state_fail = await container.graph.aget_state(
                     make_thread_config(ws_failure, "conv-fail")
                 )
-                assert state_fail.values["handoff"] is HandoffReason.CONNECTOR_NOT_CONNECTED
+                assert (
+                    HandoffReason(state_fail.values["handoff"])
+                    is HandoffReason.CONNECTOR_NOT_CONNECTED
+                )
 
                 row_fail = await _fetch_job_row(dsn, ws_failure, resume_job_id)
                 assert row_fail is not None
@@ -587,7 +675,7 @@ async def test_live_http_approval_decision_rejected_revoked_expired_and_tool_fai
 
             # AC-3 expired: a decision at or after expiry fails closed.
             expired_settings = _build_settings(
-                dsn, backend_url, approval_ttl_seconds=0.05
+                dsn, backend_url, approval_ttl_seconds=0.2
             )
             expired_llm = ScriptedLLM(
                 [tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-exp")]
@@ -610,10 +698,23 @@ async def test_live_http_approval_decision_rejected_revoked_expired_and_tool_fai
                     idempotency_key="idem-exp",
                     tools=tools,
                 )
-                await asyncio.sleep(0.2)
+                paused_state = await expired_container.graph.aget_state(
+                    make_thread_config(ws_expired, "conv-exp")
+                )
+                expires_at = paused_state.values["pending_approvals"][0].expires_at
+                deadline = asyncio.get_running_loop().time() + 5.0
+                while datetime.now(timezone.utc) <= expires_at:
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise AssertionError("Approval did not expire before deadline")
+                    await asyncio.sleep(0.05)
                 calls_before = len(mock_app.state.mock_backend.tool_calls)
                 async with _event_watcher(
-                    expired_container.event_bus, ws_expired, "conv-exp"
+                    expired_container.event_bus,
+                    ws_expired,
+                    "conv-exp",
+                    after_seq=_current_seq(
+                        expired_container.event_bus, ws_expired, "conv-exp"
+                    ),
                 ) as events_task:
                     resp = await _post_decision(
                         client, ws_expired, approval_exp, _decision_body(tools)

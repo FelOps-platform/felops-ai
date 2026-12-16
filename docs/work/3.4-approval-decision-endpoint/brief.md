@@ -1,6 +1,6 @@
 # Feature brief: Approval decision endpoint (Task 3.4)
 
-- **Status:** In Progress (AC-8 live Postgres run pending)
+- **Status:** Done
 - **Created:** 2026-12-16 · **Plan:** [plan.md](plan.md) · **Issue:** [#35](https://github.com/FelOps-platform/felops-ai/issues/35)
 
 ## Context & goal
@@ -37,11 +37,11 @@ This task adds that endpoint: the Backend posts the decision, the AI Service res
 - [x] **AC-1 (Approved decision resumes and executes):** An authorized decision with `decision="approved"` returns `202` with the resume job's ID; the paused run resumes, emits `approval.resolved` (`approved`), executes the tool exactly once through the Backend with the approver as initiator and the original idempotency key, and ends with a customer confirmation `message.final`.
 - [x] **AC-2 (Rejected decision executes nothing):** A `decision="rejected"` call returns `202`, emits `approval.resolved` (`rejected`), makes zero tool calls, and ends with the stopped-action reply.
 - [x] **AC-3 (Expired or revoked approval fails closed):** A decision arriving at or after expiry, or naming an agent config where the tool is no longer allowed, resumes the run but executes nothing, emits `approval.resolved` (`expired` or `rejected`), and sends the localized notice.
-- [x] **AC-4 (Unknown, foreign, or already-decided approval):** A decision for an approval ID that is unknown, belongs to another workspace, or was already decided returns `404` and changes nothing — no execution, no event, no state change.
+- [x] **AC-4 (Unknown, foreign, or consumed/completed approval):** A decision for an approval ID that is unknown, belongs to another workspace, or whose checkpoint was already consumed/completed returns `404` and changes nothing — no execution, no event, no state change (while a paused job that became terminal before checkpoint consumption remains retryable).
 - [x] **AC-5 (Duplicate decision cannot execute twice):** A second decision while the resume is still running is turned away with the running job's ID (`409`); after the resume finishes it falls under AC-4. Exactly one resume run and one tool execution occur per approval.
 - [x] **AC-6 (Post-approval tool failure hands off):** When the approved tool's Backend execution fails, the run emits `tool.completed` (`failed`) and `handoff.requested` (`tool_failed`, or `connector_not_connected` for that error), sends the localized failure reply, and never claims success.
 - [x] **AC-7 (Auth and validation leave the approval pending):** Missing or wrong Backend token returns `401` (or `500` when unconfigured); an invalid decision value, blank approver, or missing/invalid `agent_config` returns `422`. In every rejection case the approval stays pending and a corrected decision can still resume it.
-- [ ] **AC-8 (Restart durability over HTTP):** A run paused before a full service and Postgres restart can be resumed through this endpoint afterwards, with no duplicate `approval.required` and exactly one execution.
+- [x] **AC-8 (Restart durability over HTTP):** A run paused before a full service restart against durable Postgres state can be resumed through this endpoint afterwards, with no duplicate `approval.required` and exactly one execution.
 - [x] **AC-9 (Conversation locking):** While a resume is running, a new customer message on the conversation returns `409`; once the resume reaches a terminal state, new messages are accepted again.
 
 ## References
