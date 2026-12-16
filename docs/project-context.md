@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Task 3.2 [#164] and Task 3.5 [PR #163], 15 December 2026)
+## Verified technical state (updated for Task 3.2 [#164], Task 3.4, and Task 3.5 [PR #163], 16 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -29,6 +29,8 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   LangGraph `__interrupt__`, `run_graph_job()` commits `WAITING_APPROVAL` + `approval_id` BEFORE
   flushing `approval.required` and the holding `message.final` to `EventBus`, suppresses
   `job.completed`, and preserves `WAITING_APPROVAL` jobs across `CancelledError` and `shutdown()`.
+- **Approvals** ([`routes/approvals.py`](../src/felops/api/routes/approvals.py), [`schemas/approvals.py`](../src/felops/api/schemas/approvals.py), [`services/message_service.py`](../src/felops/services/message_service.py)):
+  `POST /workspaces/{workspace_id}/approvals/{approval_id}/decision` requires the Backend bearer token and a body with `decision` (`approved` | `rejected`), non-blank `approver_id`, optional `note` (max 2000 chars), and required `agent_config` (`StrictAgentConfig`), returning `202 {"job_id": "<resume job>"}`. Unknown, cross-workspace, or already-decided approvals, or a checkpoint no longer paused at that approval, return `404 approval_not_found`; a decision while the resume job is active returns `409 {"job_id": "<resume job>"}`, and after completion returns `404`. `MessageService.resume_approval()` verifies the checkpoint still has the approval pending (a paused job already terminal remains retryable while its checkpoint is pending), creates a `resume` job with a request snapshot (`approval_id`, `paused_job_id`, `decision`, `approver_id`, `note`, `agent_config`, `channel`, `sub_agent_id`), re-checks the checkpoint after insert, spawns `run_graph_job(Command(resume=...))`, and silently finalizes the paused job to `done` only after that succeeds so the conversation unlocks; a finalize failure aborts the unstarted resume job and keeps the pause retryable, and cancellation before start marks the resume job `failed`; expiry, revocation, and tool-failure handoff remain owned by the approval gate and executor (`tool_failed` / `connector_not_connected`). In the resume window, a new message returns `409 {"job_id": "<resume job>"}` via the active-resume lookup.
 - **Jobs** ([`routes/jobs.py`](../src/felops/api/routes/jobs.py), [`domain/job.py`](../src/felops/domain/job.py)):
   `GET /workspaces/{workspace_id}/jobs/{job_id}` returns exact Contract §8
   `{"status": "queued | running | waiting_approval | done | failed"}` (`404 job_not_found` for
@@ -37,7 +39,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   exclusively for `waiting_approval`, allowing `error` exclusively for `failed`), hydrates
   `locale`/`sender`/`agent_config` from `request` JSONB (`hydrate_job_metadata`), and defines
   `ActiveJobExists` / `DuplicateApprovalId`. [`ports/jobs.py`](../src/felops/ports/jobs.py) defines
-  workspace-scoped `JobRepository` (`create`, `get`, `find_by_approval_id`, `transition`).
+  workspace-scoped `JobRepository` (`create`, `get`, `find_by_approval_id`, `find_active_resume_by_approval_id`, `transition`).
   [`PostgresJobRepository`](../src/felops/adapters/postgres/jobs.py) (`0002_jobs.sql`) persists jobs
   with `finished_at` on terminal transitions and enforces workspace-scoped partial unique indexes
   (`jobs_idempotency_uq`, `jobs_approval_uq`, `jobs_one_active_per_conversation_uq`,
@@ -55,9 +57,9 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `POST /workspaces/{workspace_id}/knowledge-sources` (202; requires and echoes a positive integer
   `source_id` assigned by the Backend, returning 409 on duplicate `(workspace_id, source_id)`) and
   `GET .../knowledge-sources/{source_id}`. Records live in an in-memory store; the routes answer
-  503 when ingestion is not configured. No approvals decision or mode endpoints exist yet;
-  `GET .../jobs/{job_id}` is documented under Jobs above; the global catalog push lives under Tool
-  registry below.
+  503 when ingestion is not configured. No mode endpoints exist yet; the approval decision endpoint,
+  `GET .../jobs/{job_id}`, and the global catalog push are documented under Approvals, Jobs, and
+  Tool registry above/below.
 - **Graph v2** ([`graph.py`](../src/felops/orchestrator/graph.py), [`nodes/`](../src/felops/orchestrator/nodes/)):
   `guardrails_in → router → retriever / reasoner → tool_selector → policy_check → (approval_request → approval_gate | executor | responder)`.
   A blocked input goes straight to the responder; `human_control` ends silently; `question` goes
@@ -264,8 +266,6 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## Known gaps
 
-- **Approval HTTP resume endpoint pending:** Task `3.2` wires internal pause/resume (`approval_request` → `approval_gate` and `MessageService` `waiting_approval` locking), while the HTTP `POST /workspaces/{workspace_id}/approvals/{approval_id}/decision` endpoint belongs to Task `3.4`.
-- **Approval completion transition pending:** moving a paused job `waiting_approval → done | failed` once an approval decision arrives belongs to Task `3.4`; today the paused job keeps `waiting_approval` until then.
 - **Orphaned jobs after an ungraceful crash:** a process crash can leave `queued` / `running` rows behind, and startup does not resume or fail them yet; recovery is Task `5.8`.
 - **No Backend webhooks yet:** `job.completed` and `approval.required` webhooks to Backend `POST /webhooks/ai` are Task `3.10`.
 - **`ingest` jobs are not persisted yet:** they remain in `KnowledgeSourceService`'s in-memory store until Task `3.11`, even though `0002_jobs.sql` already permits `job_type = 'ingest'`.
@@ -300,3 +300,4 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 ## Unknown
 
 - Code on open PR [#135](https://github.com/FelOps-platform/felops-ai/pull/135); only its GitHub metadata was read.
+- The Task 3.4 live Postgres/mock-Backend suite ([`test_approval_decision_live.py`](../tests/integration/test_approval_decision_live.py)) has not been executed yet in the local Windows environment (no Postgres runtime / psycopg binary blocked); AC-8 live confirmation is pending a run on a machine with Postgres.
