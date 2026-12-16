@@ -483,6 +483,72 @@ async def assert_find_by_approval_id_is_workspace_scoped_strips_and_finds_any_st
     assert after_done.status is JobStatus.DONE
 
 
+async def assert_find_active_resume_by_approval_id_is_active_and_workspace_scoped(
+    repo: JobRepository,
+    ctx_factory: Callable[[], WorkspaceContext],
+) -> None:
+    ctx_a, ctx_b = ctx_factory(), ctx_factory()
+    paused, _ = await repo.create(
+        ctx_a,
+        job_type=JobType.INTERACTIVE,
+        conversation_id="conv-resume-lookup",
+        agent_id="agent-1",
+        request={},
+        idempotency_key="k-paused",
+    )
+    assert await repo.transition(ctx_a, paused.job_id, JobStatus.RUNNING) is True
+    assert (
+        await repo.transition(
+            ctx_a, paused.job_id, JobStatus.WAITING_APPROVAL, approval_id="apr_resume_lookup"
+        )
+        is True
+    )
+    assert (
+        await repo.find_active_resume_by_approval_id(
+            ctx_a, "conv-resume-lookup", "apr_resume_lookup"
+        )
+        is None
+    )
+
+    resume, _ = await repo.create(
+        ctx_a,
+        job_type=JobType.RESUME,
+        conversation_id="conv-resume-lookup",
+        agent_id="agent-1",
+        request={"approval_id": "apr_resume_lookup"},
+        idempotency_key=None,
+    )
+    found = await repo.find_active_resume_by_approval_id(
+        ctx_a, "conv-resume-lookup", "  apr_resume_lookup  "
+    )
+    assert found is not None
+    assert found.job_id == resume.job_id
+    assert (
+        await repo.find_active_resume_by_approval_id(
+            ctx_b, "conv-resume-lookup", "apr_resume_lookup"
+        )
+        is None
+    )
+    assert (
+        await repo.find_active_resume_by_approval_id(ctx_a, "conv-other", "apr_resume_lookup")
+        is None
+    )
+    assert await repo.find_active_resume_by_approval_id(ctx_a, "conv-resume-lookup", "   ") is None
+
+    assert await repo.transition(ctx_a, resume.job_id, JobStatus.RUNNING) is True
+    running = await repo.find_active_resume_by_approval_id(
+        ctx_a, "conv-resume-lookup", "apr_resume_lookup"
+    )
+    assert running is not None and running.job_id == resume.job_id
+    assert await repo.transition(ctx_a, resume.job_id, JobStatus.DONE) is True
+    assert (
+        await repo.find_active_resume_by_approval_id(
+            ctx_a, "conv-resume-lookup", "apr_resume_lookup"
+        )
+        is None
+    )
+
+
 async def assert_duplicate_approval_id_raises_within_workspace_allowed_across_workspaces(
     repo: JobRepository,
     ctx_factory: Callable[[], WorkspaceContext],
