@@ -25,6 +25,7 @@ from tests.fakes.job_contract import (
     assert_cross_workspace_transition_returns_false_and_leaves_job_unchanged,
     assert_duplicate_approval_id_raises_within_workspace_allowed_across_workspaces,
     assert_duplicate_idempotency_key_returns_stored_job_unchanged,
+    assert_find_active_resume_by_approval_id_is_active_and_workspace_scoped,
     assert_find_by_approval_id_is_workspace_scoped_strips_and_finds_any_status,
     assert_get_is_workspace_scoped_and_unknown_or_non_uuid_returns_none,
     assert_ingest_job_round_trip_and_non_interference,
@@ -129,6 +130,13 @@ async def test_find_by_approval_id_is_workspace_scoped_strips_and_finds_any_stat
     repo: JobRepository,
 ) -> None:
     await assert_find_by_approval_id_is_workspace_scoped_strips_and_finds_any_status(repo, _ctx)
+
+
+@pytest.mark.asyncio
+async def test_find_active_resume_by_approval_id_is_active_and_workspace_scoped(
+    repo: JobRepository,
+) -> None:
+    await assert_find_active_resume_by_approval_id_is_active_and_workspace_scoped(repo, _ctx)
 
 
 @pytest.mark.asyncio
