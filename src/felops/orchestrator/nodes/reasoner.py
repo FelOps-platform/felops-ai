@@ -6,12 +6,13 @@ Import rule: only ``felops.domain`` and ``felops.ports`` (plus ``langchain_core`
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
 import math
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
@@ -24,7 +25,7 @@ from felops.domain.plan import Plan, PlanStep
 from felops.domain.prompts import format_agent_instructions, render_wizard_block
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentState
-from felops.domain.tools import ProposedToolCall, ToolCall, ToolSpec
+from felops.domain.tools import ProposedToolCall, ToolCall, ToolSpec, render_template
 from felops.orchestrator.nodes._message_utils import content_to_text
 from felops.ports.llm import (
     LLMError,
@@ -140,6 +141,9 @@ _TOOL_GROUNDING_INSTRUCTION = (
     '"answer": "<string>"}.\n'
     "Use an empty citations list when you answer only from tool results. "
     "Only cite chunks from the reference list. Do not invent citation IDs.\n"
+    "State ONLY facts present verbatim in the verified tool execution results or conversation; "
+    "NEVER invent dates, times, reference numbers, amounts, or other details not "
+    "explicitly returned.\n"
     "If the verified tool results below already answer the customer's request, "
     "do not call the same tool again — respond directly with the JSON object."
 )
@@ -252,6 +256,51 @@ def _proposed_tool_call_update(
         "confidence": 0.0,
         "handoff": None,
     }
+
+
+def _fallback_after_succeeded_tools(
+    executed_calls: Sequence[ToolCall],
+    tool_registry: ToolRegistryPort | None,
+    locale: str | None,
+    *,
+    clear_proposal: bool,
+) -> dict[str, Any]:
+    """Build a deterministic confirmation when a post-tool LLM synthesis fails."""
+    specs = (
+        {spec.tool_id: spec for spec in tool_registry.catalog.tools}
+        if tool_registry is not None
+        else {}
+    )
+    summaries: list[str] = []
+    for call in executed_calls:
+        if not _call_succeeded(call):
+            continue
+        spec = specs.get(call.tool_id)
+        if spec is None or not spec.result_summary:
+            continue
+        data = (call.outcome or {}).get("data")
+        values: dict[str, Any] = {}
+        if isinstance(call.arguments, Mapping):
+            values.update(call.arguments)
+        if isinstance(data, Mapping):
+            values.update(data)
+        rendered = render_template(spec.result_summary, values).strip()
+        if rendered:
+            summaries.append(rendered)
+
+    if summaries:
+        answer = "\n".join(summaries)
+    elif (locale or "").strip().lower().startswith("ar"):
+        answer = "تم تنفيذ طلبك بنجاح."
+    else:
+        answer = "Your request has been completed."
+
+    return _draft_update(
+        draft_answer=answer,
+        citations=[],
+        confidence=1.0,
+        clear_proposal=clear_proposal,
+    )
 
 
 def _no_answer(
@@ -753,7 +802,7 @@ async def _stream_reasoner_output(
     task_decline: bool = False,
     clarification_only: bool = False,
     clear_proposal: bool = False,
-    raise_on_tool_use_failed: bool = False,
+    stream_state: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     parser = _AnswerStreamParser()
     writer = _get_stream_writer()
@@ -839,17 +888,13 @@ async def _stream_reasoner_output(
                             writer({"text": pending_delta})
                             pending_delta = ""
                             sent_delta = True
+                            if stream_state is not None:
+                                stream_state["sent_delta"] = True
                 if chunk.finish_reason is not None:
                     terminal_reason = chunk.finish_reason
                     terminal_tool_calls = chunk.tool_calls
     except Exception as exc:
         if sent_delta:
-            raise
-        if (
-            raise_on_tool_use_failed
-            and isinstance(exc, LLMError)
-            and getattr(exc, "code", None) == "tool_use_failed"
-        ):
             raise
         if isinstance(exc, LLMError):
             logger.warning(
@@ -858,8 +903,8 @@ async def _stream_reasoner_output(
                 getattr(exc, "code", None),
                 getattr(exc, "retryable", False),
             )
-        else:
-            logger.warning("unexpected reasoner error: %s", type(exc).__name__)
+            raise
+        logger.warning("unexpected reasoner error: %s", type(exc).__name__)
         return _no_answer(task_decline=False, clear_proposal=clear_proposal)
 
     if terminal_reason == "tool_calls" and allow_tool_calls and terminal_tool_calls:
@@ -1062,6 +1107,8 @@ def make_reasoner_node(
             wizard_version,
         )
 
+        stream_state = {"sent_delta": False}
+
         async def _run_once(*, include_tools: bool) -> dict[str, Any]:
             prompt_sections = [base_rules]
             if persona:
@@ -1163,21 +1210,19 @@ def make_reasoner_node(
                     task_decline=task_decline,
                     clarification_only=clarification_only,
                     clear_proposal=clear_proposal,
-                    raise_on_tool_use_failed=include_tools,
+                    stream_state=stream_state,
                 )
 
             try:
                 response = await _complete_whatsapp(llm, request)
             except LLMError as exc:
-                if include_tools and getattr(exc, "code", None) == "tool_use_failed":
-                    raise
                 logger.warning(
                     "LLM call failed: %s (code=%s retryable=%s)",
                     type(exc).__name__,
                     getattr(exc, "code", None),
                     getattr(exc, "retryable", False),
                 )
-                return _no_answer(task_decline=False, clear_proposal=clear_proposal)
+                raise
             except Exception as exc:
                 logger.warning("unexpected reasoner error: %s", type(exc).__name__)
                 return _no_answer(task_decline=False, clear_proposal=clear_proposal)
@@ -1229,8 +1274,28 @@ def make_reasoner_node(
                 clear_proposal=clear_proposal,
             )
 
+        def _resolve_post_tool_fallback(update: dict[str, Any]) -> dict[str, Any]:
+            if (
+                has_succeeded_tool
+                and update.get("handoff") is HandoffReason.LOW_CONFIDENCE
+                and update.get("draft_answer") is None
+            ):
+                return _fallback_after_succeeded_tools(
+                    executed_calls,
+                    tool_registry,
+                    state.locale,
+                    clear_proposal=clear_proposal,
+                )
+            return update
+
+        async def _run_with_post_tool_fallback(*, include_tools: bool) -> dict[str, Any]:
+            stream_state["sent_delta"] = False
+            return _resolve_post_tool_fallback(await _run_once(include_tools=include_tools))
+
         try:
-            result = await _run_once(include_tools=can_call_tools)
+            result: dict[str, Any] | None = await _run_with_post_tool_fallback(
+                include_tools=can_call_tools
+            )
         except LLMError as exc:
             if active_plan_tool_step is not None:
                 logger.warning(
@@ -1240,9 +1305,31 @@ def make_reasoner_node(
                 )
                 assert state.plan is not None
                 return _plan_step_failed_update(state.plan)
-            if can_call_tools and getattr(exc, "code", None) == "tool_use_failed":
-                logger.warning("reasoner retrying without tools after provider tool_use_failed")
-                return await _run_once(include_tools=False)
+            if stream_state["sent_delta"]:
+                raise
+            try:
+                if can_call_tools and getattr(exc, "code", None) == "tool_use_failed":
+                    logger.warning("reasoner retrying without tools after provider tool_use_failed")
+                    result = await _run_with_post_tool_fallback(include_tools=False)
+                elif getattr(exc, "retryable", False):
+                    logger.warning("reasoner retrying after retryable LLMError")
+                    await asyncio.sleep(0.05)
+                    result = await _run_with_post_tool_fallback(include_tools=can_call_tools)
+                else:
+                    result = None
+            except LLMError:
+                if stream_state["sent_delta"]:
+                    raise
+                result = None
+
+        if result is None:
+            if has_succeeded_tool:
+                return _fallback_after_succeeded_tools(
+                    executed_calls,
+                    tool_registry,
+                    state.locale,
+                    clear_proposal=clear_proposal,
+                )
             return _no_answer(task_decline=False, clear_proposal=clear_proposal)
 
         if active_plan_tool_step is not None:

@@ -12,6 +12,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from felops.domain.agent import HandoffReason
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentConfig, AgentInstructions, AgentState
+from felops.domain.tools import CatalogSnapshot, ToolCall
 from felops.orchestrator.nodes.reasoner import (
     _AnswerStreamParser,
     make_reasoner_node,
@@ -25,6 +26,7 @@ from felops.ports.llm import (
     ProviderCaps,
 )
 from felops.ports.prompts import PromptScope, PromptVersion
+from felops.services.tool_registry import ToolRegistry, load_subagent_specs
 from tests.fakes.llm import StubLLMProvider
 from tests.fakes.prompt import StubPromptStore
 
@@ -1262,3 +1264,141 @@ async def test_whatsapp_reasoner_uses_complete_without_writer_deltas(
     assert llm.stream_calls == 0
     assert llm.requests[0].json_mode is True
     assert writer_events == []
+
+
+class _FlakyOnceStreamLLM:
+    def __init__(self, *, success_text: str, fail_all: bool = False) -> None:
+        self.capabilities = ProviderCaps(tools=False, json_mode=True, max_ctx=8192)
+        self.success_text = success_text
+        self.fail_all = fail_all
+        self.calls = 0
+
+    async def complete(self, req: LLMRequest) -> LLMResponse:
+        raise LLMError("transient error", retryable=True)
+
+    async def stream(self, req: LLMRequest) -> AsyncIterator[LLMChunk]:
+        self.calls += 1
+        if self.fail_all or self.calls == 1:
+            raise LLMError("transient rate limit", retryable=True)
+        yield LLMChunk(delta=self.success_text)
+        yield LLMChunk(finish_reason="stop")
+
+
+@pytest.mark.asyncio
+async def test_retryable_llm_error_retries_once_after_succeeded_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = _FlakyOnceStreamLLM(
+        success_text=_answer_document("Invoice INV-2210 was sent successfully.")
+    )
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+    state = _make_state(retrieved_context=[])
+    state.turn_tool_calls = [
+        ToolCall(
+            call_id="c1",
+            tool_id="send_invoice",
+            idem_key="idem-c1",
+            arguments={
+                "invoice_number": "INV-2210",
+                "amount": 349.0,
+                "recipient_email": "sara.ali@example.com",
+            },
+            outcome={"status": "succeeded", "data": {"status": "sent"}, "error": None},
+        )
+    ]
+
+    result = await make_reasoner_node(llm=llm)(state)
+
+    assert llm.calls == 2
+    assert result["handoff"] is None
+    assert "INV-2210" in (result["draft_answer"] or "")
+
+
+@pytest.mark.asyncio
+async def test_persistent_llm_error_after_succeeded_tool_falls_back_to_result_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    catalog = json.loads((root / "fixtures" / "catalog" / "catalog.json").read_text("utf-8"))
+    reg = ToolRegistry(
+        CatalogSnapshot.model_validate(catalog),
+        dict(load_subagent_specs(root / "config" / "subagents")),
+    )
+    llm = _FlakyOnceStreamLLM(success_text="", fail_all=True)
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+    state = _make_state(retrieved_context=[])
+    state.turn_tool_calls = [
+        ToolCall(
+            call_id="c1",
+            tool_id="send_invoice",
+            idem_key="idem-c1",
+            arguments={
+                "invoice_number": "INV-2210",
+                "amount": 349.0,
+                "recipient_email": "sara.ali@example.com",
+            },
+            outcome={"status": "succeeded", "data": {"status": "sent"}, "error": None},
+        )
+    ]
+
+    result = await make_reasoner_node(llm=llm, tool_registry=reg)(state)
+
+    assert llm.calls == 2
+    assert result["handoff"] is None
+    assert result["confidence"] == 1.0
+    assert result["draft_answer"] == "Invoice INV-2210 sent to sara.ali@example.com"
+
+
+class _MidStreamFailLLM:
+    def __init__(self, *, retryable: bool) -> None:
+        self.capabilities = ProviderCaps(tools=False, json_mode=True, max_ctx=8192)
+        self.retryable = retryable
+        self.calls = 0
+
+    async def complete(self, req: LLMRequest) -> LLMResponse:
+        raise AssertionError("complete() should not be called on streaming channel")
+
+    async def stream(self, req: LLMRequest) -> AsyncIterator[LLMChunk]:
+        self.calls += 1
+        yield LLMChunk(
+            delta=(
+                '{"confidence":0.95,"citations":[],'
+                '"answer":"Partial streamed text longer than 24 chars '
+            )
+        )
+        raise LLMError("stream dropped mid-flight", retryable=self.retryable)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retryable", [True, False])
+async def test_mid_stream_llm_error_after_delta_propagates_without_retry_or_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    retryable: bool,
+) -> None:
+    llm = _MidStreamFailLLM(retryable=retryable)
+    writer_events: list[dict[str, str]] = []
+    monkeypatch.setattr(reasoner_module, "get_stream_writer", lambda: writer_events.append)
+    state = _make_state(retrieved_context=[])
+    state.turn_tool_calls = [
+        ToolCall(
+            call_id="c1",
+            tool_id="send_invoice",
+            idem_key="idem-c1",
+            arguments={
+                "invoice_number": "INV-2210",
+                "amount": 349.0,
+                "recipient_email": "sara.ali@example.com",
+            },
+            outcome={"status": "succeeded", "data": {"status": "sent"}, "error": None},
+        )
+    ]
+
+    with pytest.raises(LLMError):
+        await make_reasoner_node(llm=llm)(state)
+
+    assert llm.calls == 1
+    assert writer_events == [{"text": "Partial streamed text longer than 24 chars"}]

@@ -46,6 +46,15 @@ class JobRepository(Protocol):
         verify ``job.status is JobStatus.WAITING_APPROVAL``.
         """
 
+    async def find_active_resume_by_approval_id(
+        self, ctx: WorkspaceContext, conversation_id: str, approval_id: str
+    ) -> Job | None:
+        """Return the queued/running ``resume`` job for an approval on a conversation.
+
+        Resume jobs keep the originating ``approval_id`` in their request snapshot
+        because the jobs ``approval_id`` column stays bound to the paused job.
+        """
+
     async def transition(
         self,
         ctx: WorkspaceContext,

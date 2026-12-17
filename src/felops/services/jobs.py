@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
@@ -86,6 +86,23 @@ class InMemoryJobRepository:
             return None
         found = next((job for job in self._in(ctx) if job.approval_id == clean), None)
         return found.model_copy(deep=True) if found is not None else None
+
+    async def find_active_resume_by_approval_id(
+        self, ctx: WorkspaceContext, conversation_id: str, approval_id: str
+    ) -> Job | None:
+        clean = approval_id.strip()
+        if not clean or not conversation_id.strip():
+            return None
+        for job in self._in(ctx):
+            if (
+                job.job_type is JobType.RESUME
+                and job.status in ACTIVE_STATUSES
+                and job.conversation_id == conversation_id
+                and isinstance(job.request, Mapping)
+                and job.request.get("approval_id") == clean
+            ):
+                return job.model_copy(deep=True)
+        return None
 
     async def transition(
         self,

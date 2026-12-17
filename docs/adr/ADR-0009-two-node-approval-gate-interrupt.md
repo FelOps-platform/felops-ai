@@ -70,7 +70,7 @@ Split the `REQUIRE_APPROVAL` graph path into two dedicated nodes:
 ## Follow-ups
 
 - [x] Complete Task `3.2` Slices 1–3 (`approval_request`, `approval_gate`, `MessageService` lock, unit + live Postgres/LLM/HTTP tests).
-- [ ] Wire `POST /workspaces/{workspace_id}/approvals/{approval_id}/decision` in Task `3.4` to invoke `Command(resume={"decision": ..., "approver_id": ..., "agent_config": ...})`.
+- [x] Wire `POST /workspaces/{workspace_id}/approvals/{approval_id}/decision` in Task `3.4` to invoke `Command(resume={"approval_id": ..., "decision": ..., "approver_id": ..., "agent_config": ..., "note"?: ...})`.
 - [x] Update the Design §6.2–§6.5, §7.2, and §8.2 architecture docs to show `approval_request → approval_gate`.
 
 ## References

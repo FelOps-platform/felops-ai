@@ -31,6 +31,7 @@ from felops.adapters.postgres import (
     redact_dsn,
     run_migrations,
 )
+from felops.api.routes.approvals import router as approvals_router
 from felops.api.routes.events import router as events_router
 from felops.api.routes.jobs import router as jobs_router
 from felops.api.routes.messages import router as messages_router
@@ -50,6 +51,7 @@ from tests.fakes.job_contract import (
     assert_cross_workspace_transition_returns_false_and_leaves_job_unchanged,
     assert_duplicate_approval_id_raises_within_workspace_allowed_across_workspaces,
     assert_duplicate_idempotency_key_returns_stored_job_unchanged,
+    assert_find_active_resume_by_approval_id_is_active_and_workspace_scoped,
     assert_find_by_approval_id_is_workspace_scoped_strips_and_finds_any_status,
     assert_get_is_workspace_scoped_and_unknown_or_non_uuid_returns_none,
     assert_ingest_job_round_trip_and_non_interference,
@@ -314,6 +316,7 @@ async def _run_mock_backend_server(
 def _build_test_app(container: Container) -> FastAPI:
     test_app = FastAPI(title="Felops AI Live Jobs Test")
     test_app.include_router(messages_router)
+    test_app.include_router(approvals_router)
     test_app.include_router(jobs_router)
     test_app.include_router(events_router)
     test_app.state.container = container
@@ -472,6 +475,7 @@ async def test_postgres_job_repository_full_contract_and_restart_live() -> None:
             assert_valid_transitions_illegal_moves_and_finished_at_parity,
             assert_cross_workspace_transition_returns_false_and_leaves_job_unchanged,
             assert_find_by_approval_id_is_workspace_scoped_strips_and_finds_any_status,
+            assert_find_active_resume_by_approval_id_is_active_and_workspace_scoped,
             assert_duplicate_approval_id_raises_within_workspace_allowed_across_workspaces,
             assert_concurrent_same_idempotency_key_creates_single_job,
             assert_concurrent_same_conversation_creates_one_job_and_one_active_error,

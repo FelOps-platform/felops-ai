@@ -23,6 +23,7 @@ from felops.ports.connector import Connector
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.ingestion import ImageStore, VisionClient
 from felops.ports.jobs import JobRepository
+from felops.ports.ledger import IdempotencyLedger
 from felops.ports.llm import LLMProvider
 from felops.ports.planner import PlannerPort
 from felops.ports.policy import PolicyEvaluator
@@ -31,10 +32,11 @@ from felops.ports.retrieval import RetrievalStrategy
 from felops.ports.tools import CatalogSource, ToolExecutor, ToolRegistryPort
 from felops.ports.vector import VectorStore
 from felops.services.event_bus import EventBus
-from felops.services.executor import Executor
+from felops.services.executor import Executor, ExecutorOptions
 from felops.services.ingestion.pipeline import IngestionPipeline
 from felops.services.jobs import InMemoryJobRepository
 from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
+from felops.services.ledger import InMemoryLedger
 from felops.services.message_service import MessageService
 from felops.services.planner import Planner
 from felops.services.policy import PolicyEngine
@@ -67,6 +69,7 @@ class Container:
     executor: ToolExecutor | None = None
     postgres: PostgresPool | None = None
     jobs: JobRepository | None = None
+    ledger: IdempotencyLedger | None = None
 
 
 def _resolve_tool_registry(
@@ -138,6 +141,7 @@ def init_container(
     planner: PlannerPort | None = None,
     tool_executor: ToolExecutor | None = None,
     jobs: JobRepository | None = None,
+    ledger: IdempotencyLedger | None = None,
 ) -> Container:
     """Build the process-level container once.
 
@@ -292,13 +296,26 @@ def init_container(
     resolved_policy = policy_evaluator
     if resolved_policy is None and resolved_tool_registry is not None:
         resolved_policy = PolicyEngine(resolved_tool_registry)
+    resolved_ledger: IdempotencyLedger
+    if ledger is not None:
+        resolved_ledger = ledger
+    elif resolved_postgres is not None:
+        from felops.adapters.postgres.ledger import PostgresLedger
+
+        resolved_ledger = PostgresLedger(resolved_postgres)
+    else:
+        resolved_ledger = InMemoryLedger()
     resolved_executor = tool_executor
     if (
         resolved_executor is None
         and resolved_tool_registry is not None
         and resolved_connector is not None
     ):
-        resolved_executor = Executor(resolved_tool_registry, resolved_connector)
+        resolved_executor = Executor(
+            resolved_tool_registry,
+            resolved_connector,
+            options=ExecutorOptions(ledger=resolved_ledger),
+        )
     # Offer tools to the model only when something can actually run them, so a
     # RAG-only deployment (no BACKEND__URL) never proposes unexecutable calls.
     tools_wired = resolved_executor is not None and resolved_policy is not None
@@ -451,6 +468,7 @@ def init_container(
         executor=resolved_executor,
         postgres=resolved_postgres,
         jobs=resolved_jobs,
+        ledger=resolved_ledger,
     )
 
 

@@ -1765,3 +1765,75 @@ def test_get_postgres_uninitialized_raises() -> None:
     req = Request({"type": "http", "app": empty_app})
     with pytest.raises(RuntimeError, match="PostgresPool has not been initialized"):
         get_postgres(req)
+
+
+def test_init_container_wires_in_memory_ledger_into_executor_when_postgres_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from felops.services.ledger import InMemoryLedger
+
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(root / "fixtures/catalog/catalog.json"))
+    monkeypatch.setenv("TOOLS__SUBAGENTS_DIR", str(root / "config/subagents"))
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+
+    assert container.postgres is None
+    assert isinstance(container.ledger, InMemoryLedger)
+    assert isinstance(container.executor, Executor)
+    assert container.executor._ledger is container.ledger
+    assert captured["tool_executor"] is container.executor
+
+
+def test_init_container_wires_postgres_ledger_sharing_injected_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from felops.adapters.postgres import PostgresLedger
+
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(root / "fixtures/catalog/catalog.json"))
+    monkeypatch.setenv("TOOLS__SUBAGENTS_DIR", str(root / "config/subagents"))
+    fake_pool = SimpleNamespace()
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(
+        settings=_unconfigured_settings(monkeypatch),
+        checkpointer=InMemorySaver(),
+        postgres=fake_pool,  # type: ignore[arg-type]
+    )
+
+    assert container.postgres is fake_pool
+    assert isinstance(container.ledger, PostgresLedger)
+    assert container.ledger._pool is fake_pool
+    assert isinstance(container.executor, Executor)
+    assert container.executor._ledger is container.ledger
+    assert captured["tool_executor"] is container.executor
+
+
+def test_init_container_uses_explicit_ledger_and_wires_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from felops.services.ledger import InMemoryLedger
+
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(root / "fixtures/catalog/catalog.json"))
+    monkeypatch.setenv("TOOLS__SUBAGENTS_DIR", str(root / "config/subagents"))
+    custom_ledger = InMemoryLedger()
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(
+        settings=_unconfigured_settings(monkeypatch),
+        ledger=custom_ledger,
+    )
+
+    assert container.ledger is custom_ledger
+    assert isinstance(container.executor, Executor)
+    assert container.executor._ledger is custom_ledger
+    assert captured["tool_executor"] is container.executor

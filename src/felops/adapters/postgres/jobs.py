@@ -46,6 +46,11 @@ _BY_KEY = f"SELECT {_COLS} FROM jobs WHERE workspace_id = %(ws)s AND idempotency
 _BY_APPROVAL = (
     f"SELECT {_COLS} FROM jobs WHERE workspace_id = %(ws)s AND approval_id = %(approval_id)s"
 )
+_ACTIVE_RESUME_BY_APPROVAL = (
+    f"SELECT {_COLS} FROM jobs WHERE workspace_id = %(ws)s AND conversation_id = %(conv)s "
+    "AND job_type = 'resume' AND status IN ('queued', 'running') "
+    "AND request->>'approval_id' = %(approval_id)s ORDER BY created_at LIMIT 1"
+)
 _ACTIVE = (
     f"SELECT {_COLS} FROM jobs WHERE workspace_id = %(ws)s AND conversation_id = %(conv)s "
     "AND status IN ('queued', 'running') AND job_type IN ('interactive', 'resume') LIMIT 1"
@@ -250,6 +255,17 @@ class PostgresJobRepository:
         if not clean:
             return None
         return await self._one(_BY_APPROVAL, {"ws": ctx.workspace_id, "approval_id": clean})
+
+    async def find_active_resume_by_approval_id(
+        self, ctx: WorkspaceContext, conversation_id: str, approval_id: str
+    ) -> Job | None:
+        clean = approval_id.strip()
+        if not clean or not conversation_id.strip():
+            return None
+        return await self._one(
+            _ACTIVE_RESUME_BY_APPROVAL,
+            {"ws": ctx.workspace_id, "conv": conversation_id, "approval_id": clean},
+        )
 
     async def transition(
         self,
