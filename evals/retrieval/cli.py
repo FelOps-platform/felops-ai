@@ -39,6 +39,8 @@ from evals.retrieval.metrics import ATOMIC_SLICES, ROLLUP_SLICES
 from evals.retrieval.runner import load_report, run_retrieval_eval, save_report
 from evals.retrieval.schema import EvalReport, RetrievalEvalConfig
 from felops.adapters.embedding.tei import TeiEmbeddingModel
+from felops.adapters.ingestion.chunker import FixedSizeChunker
+from felops.adapters.ingestion.heading_chunker import HeadingAwareChunker
 from felops.adapters.vector.qdrant import QdrantConfig, QdrantVectorStore
 from felops.app.settings import Settings
 from felops.ports.embedding import EmbeddingError, EmbeddingModel
@@ -112,11 +114,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use an in-memory Qdrant instance instead of VECTOR__URL.",
     )
     parser.add_argument(
+        "--chunker",
+        choices=("heading", "fixed"),
+        default="heading",
+        help="Chunker strategy to evaluate (default: heading).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print the report as JSON instead of a table.",
     )
     return parser
+
+
+def _resolve_eval_chunker(name: str) -> Chunker:
+    """Build the chunker adapter named by the ``--chunker`` flag."""
+    if name == "heading":
+        return HeadingAwareChunker()
+    if name == "fixed":
+        return FixedSizeChunker()
+    raise ValueError(f"Unknown eval chunker: {name!r}")
 
 
 async def _probe_tei(url: str, *, timeout: float = 5.0) -> None:
@@ -329,7 +346,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         report = asyncio.run(
-            run_live_eval(config, in_memory_qdrant=args.in_memory_qdrant)
+            run_live_eval(
+                config,
+                in_memory_qdrant=args.in_memory_qdrant,
+                chunker=_resolve_eval_chunker(args.chunker),
+            )
         )
 
         if args.output is not None:

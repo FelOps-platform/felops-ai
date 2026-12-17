@@ -70,18 +70,32 @@ async def test_run_retrieval_eval_end_to_end_offline(tmp_path) -> None:
     assert provenance.embedding_model_id == "fake-unicode-bge"
     assert provenance.embedding_dim == 64
     assert provenance.retriever == "DenseRetriever"
-    assert provenance.chunker == "fixed-v0"
+    assert provenance.chunker == "heading-v1"
     assert provenance.chunk_size == 1000
     assert provenance.chunk_overlap == 100
     assert provenance.vector_store_mode == "qdrant-memory"
 
     stats = provenance.corpus_stats
     assert stats["en"].doc_count == 5
-    assert stats["en"].total_chunks == 12
+    assert stats["en"].total_chunks == 27
     assert stats["ar"].doc_count == 5
-    assert stats["ar"].total_chunks == 9
-    assert sum(stats["en"].chunks_per_doc.values()) == 12
-    assert sum(stats["ar"].chunks_per_doc.values()) == 9
+    assert stats["ar"].total_chunks == 27
+    assert stats["en"].chunks_per_doc == {
+        "shipping-delivery": 6,
+        "returns-refunds": 7,
+        "payments-invoices": 6,
+        "warranty-repairs": 3,
+        "orders-support": 5,
+    }
+    assert stats["ar"].chunks_per_doc == {
+        "shipping-delivery": 6,
+        "returns-refunds": 7,
+        "payments-invoices": 6,
+        "warranty-repairs": 3,
+        "orders-support": 5,
+    }
+    assert sum(stats["en"].chunks_per_doc.values()) == 27
+    assert sum(stats["ar"].chunks_per_doc.values()) == 27
 
     assert len(report.queries) == 104
     assert Counter(query.slice_name for query in report.queries) == {
@@ -101,6 +115,11 @@ async def test_run_retrieval_eval_end_to_end_offline(tmp_path) -> None:
                 assert 0.0 <= value <= 1.0
 
     assert all(query.hits for query in report.queries)
+    assert all(
+        hit.heading is not None and hit.heading.strip()
+        for query in report.queries
+        for hit in query.hits
+    )
     assert report.slices["same_language"].doc.recall_at_k[5] > 0.5
 
     path = tmp_path / "report.json"
@@ -111,6 +130,26 @@ async def test_run_retrieval_eval_end_to_end_offline(tmp_path) -> None:
     assert "كيف" in raw
 
     assert load_report(path) == report
+
+
+@pytest.mark.asyncio
+async def test_run_retrieval_eval_with_fixed_chunker_stays_backward_compatible() -> None:
+    store = _store()
+    try:
+        report = await run_retrieval_eval(
+            UnicodeHashEmbeddingModel(), store, chunker=FixedSizeChunker()
+        )
+    finally:
+        await store.close()
+
+    provenance = report.provenance
+    assert provenance.chunker == "fixed-v0"
+    assert provenance.chunk_size == 1000
+    assert provenance.chunk_overlap == 100
+    assert provenance.corpus_stats["en"].total_chunks == 12
+    assert provenance.corpus_stats["ar"].total_chunks == 9
+    assert sum(provenance.corpus_stats["en"].chunks_per_doc.values()) == 12
+    assert sum(provenance.corpus_stats["ar"].chunks_per_doc.values()) == 9
 
 
 @pytest.mark.asyncio

@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Tasks 3.2 [#164], 3.4 [#166], 3.5 [#163], 3.6 [#135], 3.8 [#165], and Task 3.11 offline + live verification [PR #167], 17 December 2026)
+## Verified technical state (updated for Tasks 3.2 [#164], 3.4 [#166], 3.5 [#163], 3.6 [#135], 3.8 [#165], Task 3.11 offline + live verification [PR #167], and Task 3.12 Slice 1–3 offline verification, 17 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -77,7 +77,9 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   source row. Same-source dedupe checks content hash and an index fingerprint containing the
   ingestion version, resolved chunker identity (including `chunk_size` and `chunk_overlap` when
   available), and embedding `model_id`; on a match it preserves the stored chunk count and skips
-  embedding, vector deletion, and upsert. A bounded raw-bytes parsed cache also compares fetched
+  embedding, vector deletion, and upsert. Task 3.12 sets `INGESTION_INDEX_VERSION = "heading-v1"`
+  and default chunker identity `heading-v1:size=1000:overlap=100:ctx=1`, so switching between
+  `heading` and `fixed` or changing chunking settings changes the fingerprint and re-indexes. A bounded raw-bytes parsed cache also compares fetched
   binary bytes by SHA-256; a matching fingerprint and byte hash skips parser/Vision work and image
   rewrites. A failed re-submit removes old images best-effort and requires vector cleanup before
   starting; if a `ready` re-submit or `UPSERT_FAILED` attempt ends in failure, a 2-attempt vector
@@ -152,8 +154,9 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `BACKEND__URL` and `AUTH__AI_IDENTITY_TOKEN` are set, a dense retriever over embeddings/vector
   store, an ingestion pipeline (`HttpSourceFetcher`, `LightweightPdfParser` over `pdfplumber` +
   `pypdfium2` and `LightweightDocxParser` over `python-docx` + `lxml`, with `LocalFileImageStore`
-  and optional `LiteLLMVisionClient`, `TrafilaturaUrlParser` over `trafilatura`, plus fixed-size
-  chunker), `ToolRegistry` into `MessageService` and `config:validate` when `tools.catalog_path`
+  and optional `LiteLLMVisionClient`, `TrafilaturaUrlParser` over `trafilatura`, plus
+  `_resolve_chunker` selecting `HeadingAwareChunker` (`heading`) or `FixedSizeChunker` (`fixed`)
+  from `Settings.ingestion.chunking`), `ToolRegistry` into `MessageService` and `config:validate` when `tools.catalog_path`
   and `tools.subagents_dir` exist, and `ToolRegistry` + `PolicyEngine` + `Executor` into
   `build_graph()` when `BACKEND__URL` (which requires a valid `AUTH__AI_IDENTITY_TOKEN` at startup)
   and the seed catalog (`tools.catalog_path` copied in [`Dockerfile`](../docker/Dockerfile)) are
@@ -171,7 +174,9 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **Settings** ([`settings.py`](../src/felops/app/settings.py)): priority is constructor arguments,
   environment (nested with `__`), root `.env`, [`config/default.yaml`](../config/default.yaml),
   then file secrets ([#145](https://github.com/FelOps-platform/felops-ai/pull/145)). Groups:
-  `embedding`, `vector`, `ingestion` (`fetch`, `pdf`, `docx`, `url`, `vision`, `image_store`),
+  `embedding`, `vector`, `ingestion` (`chunking` with `strategy: heading|fixed`, `chunk_size`,
+  `chunk_overlap`, `include_heading_context`; `fetch`, `pdf`, `docx`, `url`, `vision`,
+  `image_store`),
   `llm`, `prompts`, `planner` (`max_steps` capped at `2`, `plan_timeout_seconds`,
   `max_duration_seconds`), `tools` (`max_steps` default `2`), `auth`, `backend`, `database`.
   `docker/.env` is read only by Compose and the [`Makefile`](../Makefile), never by the app.
@@ -238,14 +243,18 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   PDF, DOCX, and HTML fixtures, 20 bilingual Q&A items, and six catalog tools in [`catalog.json`](../fixtures/catalog/catalog.json).
 - **Evaluation harness** ([`evals/`](../evals/)): `evals/retrieval/` loads the five EN + five AR
   manifest docs and the 20-row Q&A seed into isolated English-only and Arabic-only Qdrant namespaces,
-  runs the production `IngestionPipeline` → `FixedSizeChunker(1000, 100)` → `DenseRetriever` path,
-  and scores document- and section-level `Recall@{1,3,5}` and `MRR` across six atomic slices plus
-  six roll-ups through `run_suite`, while `compare` diffs a candidate against a saved report. The
-  committed live `BAAI/bge-m3` + Qdrant baseline
+  runs the production `IngestionPipeline` → `HeadingAwareChunker(1000, 100)` (`heading-v1`,
+  `--chunker fixed` for `FixedSizeChunker`) → `DenseRetriever` path, and scores document- and
+  section-level `Recall@{1,3,5}` and `MRR` across six atomic slices plus six roll-ups through
+  `run_suite`, while `compare` diffs a candidate against a saved report. The committed live
+  `BAAI/bge-m3` + Qdrant P2 `fixed-v0` baseline
   ([`retrieval_dense_v0.json`](../evals/baselines/retrieval_dense_v0.json)) shows doc
   `Recall@1`/`MRR` of `0.938`/`0.969` overall, `0.925`/`0.963` same-language, `0.950`/`0.975`
   cross-lingual and `0.917`/`0.948` on noisy Arabic variants (section `Recall@1` `0.812`, `0.800`,
-  `0.825`, `0.708` respectively), with `Recall@5` at `1.000` in every slice.
+  `0.825`, `0.708` respectively), with `Recall@5` at `1.000` in every slice. Task 3.12 Slices 1–3
+  are implemented and offline-verified (heading chunker produces 27 EN and 27 AR chunks with
+  populated `heading`/`heading_path` metadata); capturing the live TEI + Qdrant
+  `retrieval_heading_v1.json` baseline is pending commit + `make up`.
 - **Local stack** ([`docker/docker-compose.yml`](../docker/docker-compose.yml)): `api`, `postgres`,
   `qdrant`, `mock-backend`, and `tei-cpu` or `tei-gpu` by profile; `make up` defaults to `cpu`.
   Named volume `ingested_assets` mounts at `/data/ingested_images` on `api` for interim V1 image storage.
@@ -325,7 +334,7 @@ was not read.
 | 3.9 | Tool failure path (post-approval end-to-end verified in 3.4 [#166]) | Not started | [#40](https://github.com/FelOps-platform/felops-ai/issues/40) | – |
 | 3.10 | Webhook sender | Not started | [#41](https://github.com/FelOps-platform/felops-ai/issues/41) | – |
 | 3.11 | Ingestion status machine | In review (offline, live, and fresh-eye review verified) | [#42](https://github.com/FelOps-platform/felops-ai/issues/42) | [#167](https://github.com/FelOps-platform/felops-ai/pull/167) |
-| 3.12 | Heading-aware chunking | Not started | [#43](https://github.com/FelOps-platform/felops-ai/issues/43) | – |
+| 3.12 | Heading-aware chunking | In progress (Slices 1–3 offline-verified; Slice 4 live baseline pending) | [#43](https://github.com/FelOps-platform/felops-ai/issues/43) | – |
 
 **P4 and later:** not started; every issue from [#44](https://github.com/FelOps-platform/felops-ai/issues/44)
 to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with no PR

@@ -6,6 +6,10 @@ from typing import TYPE_CHECKING, Any
 
 from felops.adapters.ingestion.chunker import FixedSizeChunker
 from felops.adapters.ingestion.fetcher import HttpSourceFetcher, HttpTextFetcher
+from felops.adapters.ingestion.heading_chunker import (
+    HEADING_CHUNKER_VERSION,
+    HeadingAwareChunker,
+)
 from felops.adapters.ingestion.image_store import LocalFileImageStore
 
 if TYPE_CHECKING:
@@ -23,6 +27,8 @@ _LAZY_URL_EXPORTS = frozenset({"TrafilaturaUrlParser", "UrlParserConfig"})
 __all__ = [
     "DocxParserConfig",
     "FixedSizeChunker",
+    "HEADING_CHUNKER_VERSION",
+    "HeadingAwareChunker",
     "HttpSourceFetcher",
     "HttpTextFetcher",
     "LightweightDocxParser",

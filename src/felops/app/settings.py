@@ -33,6 +33,7 @@ from pydantic_settings import (
 )
 
 from felops.adapters.postgres.config import PostgresConfig, redact_dsn, validate_postgres_dsn
+from felops.domain.ingestion import ChunkingConfig
 from felops.ports.llm import ProviderCaps
 
 if TYPE_CHECKING:
@@ -143,6 +144,39 @@ class VectorSettings(BaseModel):
             api_key=self.api_key,
             collection_name=self.collection_name,
             timeout=self.timeout,
+        )
+
+
+class IngestionChunkingSettings(BaseModel):
+    """Chunking strategy and size bounds for normalized Markdown ingestion."""
+
+    strategy: Literal["heading", "fixed"] = "heading"
+    chunk_size: int = Field(default=1000, gt=0)
+    chunk_overlap: int = Field(default=100, ge=0)
+    include_heading_context: bool = True
+
+    @field_validator("chunk_size", "chunk_overlap", mode="before")
+    @classmethod
+    def _reject_bool_sizes(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(
+                "ingestion.chunking.chunk_size and chunk_overlap must be integers, not bool"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_overlap(self) -> IngestionChunkingSettings:
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError(
+                "ingestion.chunking.chunk_overlap must be less than ingestion.chunking.chunk_size"
+            )
+        return self
+
+    def to_chunking_config(self) -> ChunkingConfig:
+        """Build ``ChunkingConfig`` from merged YAML + env settings."""
+        return ChunkingConfig(
+            chunk_size=self.chunk_size,
+            chunk_overlap=self.chunk_overlap,
         )
 
 
@@ -395,6 +429,7 @@ class IngestionImageStoreSettings(BaseModel):
 class IngestionSettings(BaseModel):
     """Ingestion pipeline configuration."""
 
+    chunking: IngestionChunkingSettings = Field(default_factory=IngestionChunkingSettings)
     fetch: IngestionFetchSettings = Field(default_factory=IngestionFetchSettings)
     pdf: IngestionPdfSettings = Field(default_factory=IngestionPdfSettings)
     docx: IngestionDocxSettings = Field(default_factory=IngestionDocxSettings)

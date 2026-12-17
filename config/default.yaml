@@ -37,6 +37,11 @@ backend:
   running_poll_interval: 0.5
 
 ingestion:
+  chunking:
+    strategy: heading
+    chunk_size: 1000
+    chunk_overlap: 100
+    include_heading_context: true
   fetch:
     timeout_seconds: 15.0
     max_bytes: 1048576

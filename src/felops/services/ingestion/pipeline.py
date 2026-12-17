@@ -95,6 +95,8 @@ def _chunk_payload(
     }
     if chunk.heading is not None and chunk.heading.strip():
         payload["heading"] = chunk.heading
+    if chunk.heading_path:
+        payload["heading_path"] = list(chunk.heading_path)
     return payload
 
 

@@ -16,6 +16,7 @@ from mocks.mock_backend.app import MockBackendConfig, create_app
 
 from felops.adapters.ingestion import (
     FixedSizeChunker,
+    HeadingAwareChunker,
     HttpSourceFetcher,
     LightweightDocxParser,
     LocalFileImageStore,
@@ -28,7 +29,7 @@ from felops.domain.ingestion import (
     IngestionSource,
     SourceType,
 )
-from felops.ports.ingestion import VisionClient
+from felops.ports.ingestion import Chunker, VisionClient
 from felops.services.ingestion import IngestionPipeline
 from felops.services.jobs import InMemoryJobRepository
 from felops.services.knowledge_sources import (
@@ -94,6 +95,7 @@ def _build_test_client(
     vision_client: VisionClient | None,
     kb_dir: Path | None = None,
     max_docx_bytes: int = 20 * 1024 * 1024,
+    chunker: Chunker | None = None,
 ) -> tuple[TestClient, FakeVectorStore]:
     mock_app = create_app(MockBackendConfig(kb_dir=kb_dir))
     fetcher = HttpSourceFetcher(
@@ -113,7 +115,8 @@ def _build_test_client(
     pipeline = IngestionPipeline(
         FakeEmbeddingModel(),
         vector_store,
-        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=1000, chunk_overlap=0)),
+        chunker=chunker
+        or FixedSizeChunker(ChunkingConfig(chunk_size=1000, chunk_overlap=0)),
         text_fetcher=fetcher,
         source_fetcher=fetcher,
         parsers={SourceType.DOCX: docx_parser},
@@ -194,6 +197,43 @@ def test_api_ingests_en_docx_fixture_with_images_and_workspace_isolation(
     assert "> Image description: Refund workflow diagram" in combined_text
     assert (tmp_path / "images" / "ws-1" / "201" / "img1.png").is_file()
     assert ("ws-2", "12", str(source_id)) not in vector_store._data
+
+
+def test_api_docx_ingests_with_heading_metadata(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", _TOKEN)
+    chunker = HeadingAwareChunker(ChunkingConfig(chunk_size=1000, chunk_overlap=100))
+    client, vector_store = _build_test_client(
+        tmp_path, vision_client=_FakeVision(), chunker=chunker
+    )
+
+    with client:
+        post_resp = client.post(
+            "/workspaces/ws-1/knowledge-sources",
+            json={
+                "source_id": 210,
+                "agent_id": 12,
+                "type": "docx",
+                "ref": "http://mock-backend/files/en/sample-policy.docx",
+                "name": "sample-policy.docx",
+            },
+            headers=_HEADERS,
+        )
+        assert post_resp.status_code == 202
+        final = _wait_final(client, "ws-1", "210")
+        assert final["status"] == "ready"
+        assert final["chunks"] >= 1
+
+    bucket = vector_store._data[("ws-1", "12", "210")]
+    payloads = [item.payload for item in bucket.values()]
+    return_steps = next(
+        payload for payload in payloads if payload.get("heading") == "Return Steps"
+    )
+    assert return_steps["heading_path"] == ["Eligibility Rules", "Return Steps"]
+    assert return_steps["text"].startswith(
+        "# Eligibility Rules\n## Return Steps\n\n"
+    )
 
 
 def test_api_ingests_arabic_docx_fixture_directly_without_vision(

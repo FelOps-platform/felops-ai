@@ -12,6 +12,8 @@ import pytest
 
 from evals.retrieval import cli
 from evals.retrieval.runner import load_report, save_report
+from felops.adapters.ingestion.chunker import FixedSizeChunker
+from felops.adapters.ingestion.heading_chunker import HeadingAwareChunker
 from felops.app.settings import Settings
 from tests.unit.evals.helpers import make_report, make_slice
 
@@ -301,11 +303,28 @@ async def test_in_memory_qdrant_never_deletes_a_collection(monkeypatch) -> None:
     assert client.closed is True
 
 
-def _patch_live(monkeypatch, report) -> None:
-    async def _fake_run(config=None, *, in_memory_qdrant=False, settings=None):
+def _patch_live(monkeypatch, report) -> dict[str, object]:
+    captured: dict[str, object] = {}
+
+    async def _fake_run(
+        config=None,
+        *,
+        in_memory_qdrant=False,
+        settings=None,
+        chunker=None,
+    ):
+        captured.update(
+            {
+                "config": config,
+                "in_memory_qdrant": in_memory_qdrant,
+                "settings": settings,
+                "chunker": chunker,
+            }
+        )
         return report
 
     monkeypatch.setattr(cli, "run_live_eval", _fake_run)
+    return captured
 
 
 def test_output_flag_writes_report(monkeypatch, tmp_path: Path) -> None:
@@ -318,6 +337,27 @@ def test_output_flag_writes_report(monkeypatch, tmp_path: Path) -> None:
     assert code == 0
     assert output.exists()
     assert load_report(output) == report
+
+
+def test_default_cli_uses_heading_chunker(monkeypatch) -> None:
+    captured = _patch_live(monkeypatch, make_report())
+
+    assert cli.main([]) == 0
+    assert isinstance(captured["chunker"], HeadingAwareChunker)
+
+
+def test_fixed_chunker_flag_selects_fixed_size_chunker(monkeypatch) -> None:
+    captured = _patch_live(monkeypatch, make_report())
+
+    assert cli.main(["--chunker", "fixed"]) == 0
+    assert isinstance(captured["chunker"], FixedSizeChunker)
+
+
+def test_invalid_chunker_choice_exits_2() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--chunker", "nope"])
+
+    assert excinfo.value.code == 2
 
 
 def test_compare_and_fail_on_regression_exit_codes(

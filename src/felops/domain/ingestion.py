@@ -124,6 +124,7 @@ class TextChunk(BaseModel, frozen=True):
     char_start: int = Field(ge=0)
     char_end: int = Field(gt=0)
     heading: str | None = None
+    heading_path: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def validate_bounds(self) -> TextChunk:
@@ -135,6 +136,8 @@ class TextChunk(BaseModel, frozen=True):
             raise ValueError("char_end must be greater than char_start")
         if self.chunk_index >= self.total_chunks:
             raise ValueError("chunk_index must be less than total_chunks")
+        if any(not entry.strip() for entry in self.heading_path):
+            raise ValueError("heading_path entries must not be blank")
         return self
 
 

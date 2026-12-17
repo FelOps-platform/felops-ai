@@ -13,12 +13,14 @@ from qdrant_client import AsyncQdrantClient, models
 
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.ingestion.chunker import FixedSizeChunker
+from felops.adapters.ingestion.heading_chunker import HeadingAwareChunker
 from felops.adapters.vector import QdrantConfig, QdrantVectorStore
 from felops.app.settings import Settings
 from felops.domain.ingestion import ChunkingConfig, IngestionSource, IngestionStatus, SourceType
-from felops.domain.retrieval_types import Filter, HybridQuery
-from felops.domain.workspace import NameSpace
+from felops.domain.retrieval_types import Filter, HybridQuery, Query
+from felops.domain.workspace import NameSpace, WorkspaceContext
 from felops.services.ingestion import IngestionPipeline
+from felops.services.retrieval.dense import DenseRetriever
 from tests.fakes.retrieval import FakeEmbeddingModel
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -223,6 +225,56 @@ async def test_ingestion_delete_is_scoped_to_workspace_agent_and_source() -> Non
                 vector=await pipeline.embedding_model.embed_query(query_text),
             )
             assert await store.search(other_ns, query, k=1)
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_heading_metadata_round_trips_from_qdrant_into_dense_citations() -> None:
+    client = AsyncQdrantClient(location=":memory:")
+    collection = f"ingestion_{uuid.uuid4().hex}"
+    store = QdrantVectorStore(QdrantConfig(collection_name=collection), client=client)
+    pipeline = IngestionPipeline(
+        FakeEmbeddingModel(dim=16),
+        store,
+        text_fetcher=_FixtureTextFetcher(),
+        chunker=HeadingAwareChunker(ChunkingConfig(chunk_size=240, chunk_overlap=30)),
+    )
+    source = _source("en", source_id="heading-roundtrip")
+    try:
+        result = await pipeline.ingest(source)
+        assert result.status is IngestionStatus.READY
+        assert result.chunks > 1
+
+        points, _ = await client.scroll(
+            collection_name=collection,
+            limit=100,
+            with_payload=True,
+            with_vectors=False,
+        )
+        payloads = [point.payload or {} for point in points]
+        heading_payloads = [payload for payload in payloads if "heading_path" in payload]
+        assert heading_payloads
+        heading_paths = [tuple(payload["heading_path"]) for payload in heading_payloads]
+        assert ("Shipping & Delivery Policy", "Shipping fees") in heading_paths
+
+        sample = heading_payloads[0]
+        retriever = DenseRetriever(pipeline.embedding_model, store)
+        chunks = await retriever.retrieve(
+            Query(
+                text=str(sample["text"]),
+                agent_id=source.agent_id,
+                source_id=source.source_id,
+                k=50,
+            ),
+            WorkspaceContext(workspace_id=source.workspace_id),
+        )
+        matched = next(chunk for chunk in chunks if chunk.content == sample["text"])
+        assert matched.metadata["heading"] == sample["heading"]
+        assert matched.metadata["heading_path"] == sample["heading_path"]
+        assert matched.metadata["source_name"] == source.name
+        assert "text" not in matched.metadata
+        assert "source_id" not in matched.metadata
     finally:
         await store.close()
 

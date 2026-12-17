@@ -33,6 +33,10 @@ from evals.retrieval.schema import (
     RetrievalEvalConfig,
 )
 from felops.adapters.ingestion.chunker import CHUNKER_VERSION, FixedSizeChunker
+from felops.adapters.ingestion.heading_chunker import (
+    HEADING_CHUNKER_VERSION,
+    HeadingAwareChunker,
+)
 from felops.domain.ingestion import (
     IngestionSource,
     IngestionStatus,
@@ -156,8 +160,13 @@ def _source(
 
 
 def _chunker_name(chunker: Chunker) -> str:
+    if isinstance(chunker, HeadingAwareChunker):
+        return HEADING_CHUNKER_VERSION
     if isinstance(chunker, FixedSizeChunker):
         return CHUNKER_VERSION
+    version = getattr(chunker, "version", None)
+    if isinstance(version, str) and version.strip():
+        return version.strip()
     return type(chunker).__name__
 
 
@@ -213,7 +222,7 @@ async def run_retrieval_eval(
 ) -> EvalReport:
     """Run the full dual-namespace retrieval eval and return its report."""
     cfg = config if config is not None else RetrievalEvalConfig()
-    active_chunker: Chunker = chunker if chunker is not None else FixedSizeChunker()
+    active_chunker: Chunker = chunker if chunker is not None else HeadingAwareChunker()
     active_retriever_factory = (
         retriever_factory if retriever_factory is not None else DenseRetriever
     )

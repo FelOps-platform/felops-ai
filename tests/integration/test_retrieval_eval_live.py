@@ -80,8 +80,13 @@ async def test_live_retrieval_eval_end_to_end() -> None:
 
     assert report.provenance.vector_store_mode == "qdrant"
     assert report.provenance.embedding_dim == 1024
-    assert report.provenance.chunker == "fixed-v0"
+    assert report.provenance.chunker == "heading-v1"
     assert len(report.queries) == 104
+    assert all(
+        hit.heading is not None and hit.heading.strip()
+        for query in report.queries
+        for hit in query.hits
+    )
 
     for name, expected_count in EXPECTED_SLICE_COUNTS.items():
         assert report.slices[name].query_count == expected_count

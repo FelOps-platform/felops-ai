@@ -165,6 +165,35 @@ async def test_citation_metadata_omits_heading_when_absent() -> None:
 
 
 @pytest.mark.asyncio
+async def test_citation_metadata_includes_heading_path_when_present() -> None:
+    retriever, _, _ = _retriever(
+        hits=[
+            _hit(
+                heading="Delivery Tiers",
+                heading_path=["Dar Nour Shipping Policy", "Delivery Tiers"],
+            )
+        ]
+    )
+
+    chunks = await retriever.retrieve(Query(text="delivery", agent_id="ag-1"), _CTX)
+
+    assert chunks[0].metadata["heading"] == "Delivery Tiers"
+    assert chunks[0].metadata["heading_path"] == [
+        "Dar Nour Shipping Policy",
+        "Delivery Tiers",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_citation_metadata_omits_heading_path_when_absent() -> None:
+    retriever, _, _ = _retriever(hits=[_hit()])
+
+    chunks = await retriever.retrieve(Query(text="delivery", agent_id="ag-1"), _CTX)
+
+    assert "heading_path" not in chunks[0].metadata
+
+
+@pytest.mark.asyncio
 async def test_citation_metadata_excludes_internal_and_content_fields() -> None:
     hit = Hit(
         id="chunk-1",

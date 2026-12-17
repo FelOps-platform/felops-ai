@@ -14,6 +14,7 @@ from felops.adapters.connector import BackendCatalogClient, BackendConnector
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.ingestion.chunker import FixedSizeChunker
 from felops.adapters.ingestion.fetcher import HttpSourceFetcher
+from felops.adapters.ingestion.heading_chunker import HeadingAwareChunker
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.adapters.vector import QdrantVectorStore
 from felops.app.settings import Settings, VisionConfig
@@ -22,7 +23,7 @@ from felops.orchestrator.graph import build_graph
 from felops.ports.connector import Connector
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.events import EventSender
-from felops.ports.ingestion import ImageStore, VisionClient
+from felops.ports.ingestion import Chunker, ImageStore, VisionClient
 from felops.ports.jobs import JobRepository
 from felops.ports.knowledge_sources import KnowledgeSourceRepository
 from felops.ports.ledger import IdempotencyLedger
@@ -75,6 +76,23 @@ class Container:
     postgres: PostgresPool | None = None
     jobs: JobRepository | None = None
     ledger: IdempotencyLedger | None = None
+
+
+def _resolve_chunker(
+    settings: Settings,
+    chunker: Chunker | None = None,
+) -> Chunker:
+    """Select the configured chunker adapter unless one was injected."""
+    if chunker is not None:
+        return chunker
+    chunking = settings.ingestion.chunking
+    config = chunking.to_chunking_config()
+    if chunking.strategy == "fixed":
+        return FixedSizeChunker(config)
+    return HeadingAwareChunker(
+        config,
+        include_heading_context=chunking.include_heading_context,
+    )
 
 
 def _resolve_tool_registry(
@@ -145,6 +163,7 @@ def init_container(
     policy_evaluator: PolicyEvaluator | None = None,
     planner: PlannerPort | None = None,
     tool_executor: ToolExecutor | None = None,
+    chunker: Chunker | None = None,
     jobs: JobRepository | None = None,
     event_sender: EventSender | None = None,
     ledger: IdempotencyLedger | None = None,
@@ -380,6 +399,7 @@ def init_container(
         assert docx_parser_config is not None
         assert url_parser_config is not None
         assert resolved_image_store is not None
+        resolved_chunker = _resolve_chunker(resolved_settings, chunker)
         # Defer importing pdfplumber/pypdfium2/python-docx/trafilatura until ingestion is enabled.
         from felops.adapters.ingestion.docx_parser import LightweightDocxParser
         from felops.adapters.ingestion.pdf_parser import LightweightPdfParser
@@ -413,7 +433,7 @@ def init_container(
                 SourceType.URL: url_parser,
             },
             image_store=resolved_image_store,
-            chunker=FixedSizeChunker(),
+            chunker=resolved_chunker,
             max_bytes=fetch_settings.max_bytes,
             max_binary_bytes=max(
                 fetch_settings.max_pdf_bytes,
