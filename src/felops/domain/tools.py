@@ -260,11 +260,15 @@ class CatalogSnapshot(BaseModel, frozen=True):
 
 
 class ToolOutcome(BaseModel, frozen=True):
-    """Result of one executor run, including retry metadata (§4 Executor).
+    """Result of one executor run, including retry and deduplication metadata (§4 Executor).
 
     ``side_effect_class`` makes the read/write split explicit for callers and
     events; ``attempts`` records how many connector calls were made with the
-    same ``idem_key`` (0 for a pre-flight rejection or preview write mock).
+    same ``idem_key`` (0 for a pre-flight rejection, preview write mock, or
+    idempotency ledger hit).  ``deduplicated`` is ``True`` when the returned
+    result came from a prior stored ledger entry (with ``attempts=0`` on a
+    direct ledger hit, or ``attempts>=1`` when reconciled with a concurrent
+    first writer).
     """
 
     call_id: str
@@ -272,6 +276,7 @@ class ToolOutcome(BaseModel, frozen=True):
     side_effect_class: SideEffectClass
     attempts: int = Field(ge=0)
     result: ToolResult
+    deduplicated: bool = False
 
 
 class ExecutionScope(BaseModel, frozen=True):

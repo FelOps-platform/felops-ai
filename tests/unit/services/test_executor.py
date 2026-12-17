@@ -25,7 +25,9 @@ from felops.domain.tools import (
     ToolResult,
 )
 from felops.domain.workspace import WorkspaceContext
+from felops.ports.ledger import CorruptLedgerEntryError
 from felops.services.executor import Executor, ExecutorOptions, RetryPolicy, _render
+from felops.services.ledger import InMemoryLedger
 from felops.services.tool_registry import ToolRegistry, load_subagent_specs
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -111,8 +113,14 @@ def _options(
     retry: dict[SideEffectClass, RetryPolicy] | None = None,
     emit: Any = None,
     sleep: Any = None,
+    ledger: Any = None,
 ) -> ExecutorOptions:
-    return ExecutorOptions(retry=retry, emit=emit, sleep=sleep or _noop_sleep)
+    return ExecutorOptions(
+        retry=retry,
+        emit=emit,
+        sleep=sleep or _noop_sleep,
+        ledger=ledger,
+    )
 
 
 def _executor(
@@ -766,3 +774,535 @@ async def test_concurrent_execute_calls_isolate_per_call_event_sinks() -> None:
         (EventType.TOOL_STARTED, "c2"),
         (EventType.TOOL_COMPLETED, "c2"),
     ]
+
+
+# ---------------------------------------------------------------------------
+# Idempotency ledger integration (Task 3.6, ADR-0008)
+# ---------------------------------------------------------------------------
+
+
+def _refund_call(
+    *, idem_key: str = "idem-refund-1", call_id: str = "call-refund-1"
+) -> ToolCall:
+    return ToolCall(
+        call_id=call_id,
+        tool_id="refund_order",
+        arguments={
+            "order_number": "#1042",
+            "amount": 120.0,
+            "reason": "damaged_on_arrival",
+        },
+        idem_key=idem_key,
+    )
+
+
+def _lookup_call(
+    *, idem_key: str = "idem-lookup-1", call_id: str = "call-lookup-1"
+) -> ToolCall:
+    return ToolCall(
+        call_id=call_id,
+        tool_id="lookup_order",
+        arguments={"order_number": "#1042"},
+        idem_key=idem_key,
+    )
+
+
+def _refund_success(refund_id: str = "RFD-3081") -> ToolResult:
+    return _success(
+        {
+            "refund_id": refund_id,
+            "order_number": "#1042",
+            "amount": 120.0,
+            "status": "completed",
+            "currency": "AED",
+        }
+    )
+
+
+class _RecordingLedger:
+    """Spy wrapper around InMemoryLedger that records get/put calls."""
+
+    def __init__(self) -> None:
+        self.inner = InMemoryLedger()
+        self.get_calls: list[tuple[str, str]] = []
+        self.put_calls: list[tuple[str, str]] = []
+
+    async def get(self, workspace_id: str, idem_key: str) -> ToolResult | None:
+        self.get_calls.append((workspace_id, idem_key))
+        return await self.inner.get(workspace_id, idem_key)
+
+    async def put(self, workspace_id: str, idem_key: str, result: ToolResult) -> bool:
+        self.put_calls.append((workspace_id, idem_key))
+        return await self.inner.put(workspace_id, idem_key, result)
+
+
+class _FailingLedger:
+    def __init__(
+        self,
+        *,
+        fail_get: Exception | None = None,
+        fail_put: Exception | None = None,
+    ) -> None:
+        self.fail_get = fail_get
+        self.fail_put = fail_put
+        self.get_calls = 0
+        self.put_calls = 0
+
+    async def get(self, workspace_id: str, idem_key: str) -> ToolResult | None:
+        self.get_calls += 1
+        if self.fail_get is not None:
+            raise self.fail_get
+        return None
+
+    async def put(self, workspace_id: str, idem_key: str, result: ToolResult) -> bool:
+        self.put_calls += 1
+        if self.fail_put is not None:
+            raise self.fail_put
+        return True
+
+
+@pytest.mark.asyncio
+async def test_side_effecting_duplicate_replays_stored_result_and_emits_events() -> None:
+    ledger = InMemoryLedger()
+    global_events: list[tuple[EventType, dict[str, Any]]] = []
+    call_events: list[tuple[EventType, dict[str, Any]]] = []
+    result = _refund_success()
+    connector = ScriptedConnector([result])
+    scope = ExecutionScope(
+        agent_id="agent-7",
+        conversation_id="conv-9",
+        initiated_by="mem_77",
+    )
+    executor = _executor(
+        connector,
+        options=_options(
+            ledger=ledger,
+            emit=lambda kind, data: global_events.append((kind, data)),
+        ),
+    )
+
+    first = await executor.execute(
+        _refund_call(idem_key="idem-side-1", call_id="call-side-1"), _CTX, scope
+    )
+
+    assert first.result == result
+    assert first.attempts == 1
+    assert first.deduplicated is False
+    assert len(connector.calls) == 1
+    assert [kind for kind, _ in global_events] == [
+        EventType.TOOL_STARTED,
+        EventType.TOOL_COMPLETED,
+    ]
+
+    second_call = _refund_call(idem_key="idem-side-1", call_id="call-side-2")
+    second = await executor.execute(
+        second_call,
+        _CTX,
+        scope,
+        emit=lambda kind, data: call_events.append((kind, data)),
+    )
+
+    assert second.result == result
+    assert second.attempts == 0
+    assert second.deduplicated is True
+    assert second_call.outcome == result.model_dump(mode="json")
+    assert len(connector.calls) == 1
+    assert [kind for kind, _ in call_events] == [
+        EventType.TOOL_STARTED,
+        EventType.TOOL_COMPLETED,
+    ]
+    assert [kind for kind, _ in global_events] == [
+        EventType.TOOL_STARTED,
+        EventType.TOOL_COMPLETED,
+        EventType.TOOL_STARTED,
+        EventType.TOOL_COMPLETED,
+    ]
+    assert global_events[-1][1]["initiated_by"] == "mem_77"
+    assert call_events[-1][1]["initiated_by"] == "mem_77"
+    assert call_events[-1][1]["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_read_only_same_key_replays_but_new_key_runs_live() -> None:
+    ledger = InMemoryLedger()
+    first_result = _success({"order_number": "#1042", "status": "shipped"})
+    second_result = _success({"order_number": "#1042", "status": "delivered"})
+    connector = ScriptedConnector([first_result, second_result])
+    executor = _executor(connector, options=_options(ledger=ledger))
+
+    first = await executor.execute(
+        _lookup_call(idem_key="idem-read-1", call_id="call-read-1"), _CTX, _SCOPE
+    )
+    replay = await executor.execute(
+        _lookup_call(idem_key="idem-read-1", call_id="call-read-2"), _CTX, _SCOPE
+    )
+    fresh = await executor.execute(
+        _lookup_call(idem_key="idem-read-2", call_id="call-read-3"), _CTX, _SCOPE
+    )
+
+    assert first.attempts == 1
+    assert first.deduplicated is False
+    assert first.result == first_result
+    assert replay.attempts == 0
+    assert replay.deduplicated is True
+    assert replay.result == first_result
+    assert fresh.attempts == 1
+    assert fresh.deduplicated is False
+    assert fresh.result == second_result
+    assert len(connector.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_preview_reads_and_writes_never_touch_the_ledger() -> None:
+    ledger = _RecordingLedger()
+    connector = ScriptedConnector(
+        [_success({"order_number": "#1042", "status": "shipped"})]
+    )
+    executor = _executor(connector, options=_options(ledger=ledger))
+    preview_scope = ExecutionScope(
+        agent_id="agent-7",
+        conversation_id=None,
+        preview=True,
+    )
+
+    read_outcome = await executor.execute(
+        _lookup_call(idem_key="idem-preview-read"), _CTX, preview_scope
+    )
+    write_outcome = await executor.execute(
+        _refund_call(idem_key="idem-preview-write"), _CTX, preview_scope
+    )
+
+    assert read_outcome.result.status == "succeeded"
+    assert read_outcome.attempts == 1
+    assert read_outcome.deduplicated is False
+    assert write_outcome.result.status == "succeeded"
+    assert write_outcome.attempts == 0
+    assert write_outcome.result.data is not None
+    assert write_outcome.result.data["mocked"] is True
+    assert len(connector.calls) == 1
+    assert ledger.get_calls == []
+    assert ledger.put_calls == []
+    assert await ledger.inner.get("ws-1", "idem-preview-read") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "retryable"),
+    [
+        ("backend_timeout", True),
+        ("backend_unavailable", True),
+        ("execution_in_progress", True),
+        ("backend_unauthorized", False),
+        ("invalid_backend_response", False),
+        ("provider_error", True),
+    ],
+)
+async def test_non_cacheable_failures_are_not_cached_so_next_call_reaches_connector(
+    code: str, retryable: bool
+) -> None:
+    ledger = InMemoryLedger()
+    failure = _failure(code=code, retryable=retryable, message="temporary outage")
+    success = _refund_success()
+    connector = ScriptedConnector([failure, success])
+    single_attempt = {
+        SideEffectClass.READ_ONLY: RetryPolicy(max_attempts=1),
+        SideEffectClass.SIDE_EFFECTING: RetryPolicy(max_attempts=1),
+    }
+    executor = _executor(
+        connector,
+        options=_options(ledger=ledger, retry=single_attempt),
+    )
+    call = _refund_call(idem_key=f"idem-{code}")
+
+    first = await executor.execute(call, _CTX, _SCOPE)
+
+    assert first.result == failure
+    assert first.attempts == 1
+    assert first.deduplicated is False
+    assert len(connector.calls) == 1
+    assert await ledger.get("ws-1", call.idem_key) is None
+
+    second = await executor.execute(
+        _refund_call(idem_key=call.idem_key, call_id="call-retry"), _CTX, _SCOPE
+    )
+
+    assert second.result == success
+    assert second.attempts == 1
+    assert second.deduplicated is False
+    assert len(connector.calls) == 2
+    assert await ledger.get("ws-1", call.idem_key) == success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code", ["connector_not_connected", "invalid_tool_call", "provider_error"]
+)
+async def test_terminal_backend_failures_are_cached_and_replayed(code: str) -> None:
+    ledger = InMemoryLedger()
+    failure = _failure(code=code, retryable=False, message="terminal provider failure")
+    connector = ScriptedConnector([failure])
+    events: list[tuple[EventType, dict[str, Any]]] = []
+    scope = ExecutionScope(
+        agent_id="agent-7",
+        conversation_id="conv-9",
+        initiated_by="mem_77",
+    )
+    executor = _executor(
+        connector,
+        options=_options(
+            ledger=ledger,
+            emit=lambda kind, data: events.append((kind, data)),
+        ),
+    )
+    call = _refund_call(idem_key=f"idem-terminal-{code}")
+
+    first = await executor.execute(call, _CTX, scope)
+
+    assert first.result == failure
+    assert first.attempts == 1
+    assert first.deduplicated is False
+    assert await ledger.get("ws-1", call.idem_key) == failure
+    assert [kind for kind, _ in events] == [
+        EventType.TOOL_STARTED,
+        EventType.TOOL_COMPLETED,
+    ]
+    assert events[-1][1]["status"] == "failed"
+
+    replay = await executor.execute(
+        _refund_call(idem_key=call.idem_key, call_id="call-replay"), _CTX, scope
+    )
+
+    assert replay.result == failure
+    assert replay.attempts == 0
+    assert replay.deduplicated is True
+    assert len(connector.calls) == 1
+    assert [kind for kind, _ in events] == [
+        EventType.TOOL_STARTED,
+        EventType.TOOL_COMPLETED,
+        EventType.TOOL_STARTED,
+        EventType.TOOL_COMPLETED,
+    ]
+    assert events[-1][1]["status"] == "failed"
+    assert events[-1][1]["initiated_by"] == "mem_77"
+
+
+class _BarrierConnector:
+    def __init__(
+        self,
+        call_id: str,
+        first: ToolResult,
+        second: ToolResult,
+    ) -> None:
+        self._first_call_id = call_id
+        self._results = {"call-winner-1": first, "call-winner-2": second}
+        self.calls: list[str] = []
+        self._second_entered = asyncio.Event()
+
+    async def call(self, request: ToolCallRequest, ctx: WorkspaceContext) -> ToolResult:
+        self.calls.append(request.call_id)
+        if request.call_id == self._first_call_id:
+            await asyncio.wait_for(self._second_entered.wait(), timeout=2.0)
+        else:
+            self._second_entered.set()
+        return self._results[request.call_id]
+
+
+class _OrderedWinnerLedger:
+    """Deterministically lets call-1 store result_1 before call-2 attempts put."""
+
+    def __init__(self) -> None:
+        self.inner = InMemoryLedger()
+        self.get_results: list[ToolResult | None] = []
+        self.put_results: list[tuple[ToolResult, bool]] = []
+        self.first_put_done = asyncio.Event()
+
+    async def get(self, workspace_id: str, idem_key: str) -> ToolResult | None:
+        result = await self.inner.get(workspace_id, idem_key)
+        self.get_results.append(result)
+        return result
+
+    async def put(self, workspace_id: str, idem_key: str, result: ToolResult) -> bool:
+        is_second = result.data is not None and result.data.get("label") == "second"
+        if is_second:
+            await asyncio.wait_for(self.first_put_done.wait(), timeout=2.0)
+        stored = await self.inner.put(workspace_id, idem_key, result)
+        self.put_results.append((result, stored))
+        if stored and not is_second:
+            self.first_put_done.set()
+        return stored
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cold_miss_reconciles_to_first_writer() -> None:
+    first_result = _refund_success("RFD-1")
+    assert first_result.data is not None
+    first_result = ToolResult(
+        status="succeeded",
+        data={**first_result.data, "label": "first"},
+        error=None,
+    )
+    second_result = _refund_success("RFD-2")
+    assert second_result.data is not None
+    second_result = ToolResult(
+        status="succeeded",
+        data={**second_result.data, "label": "second"},
+        error=None,
+    )
+    ledger = _OrderedWinnerLedger()
+    connector = _BarrierConnector("call-winner-1", first_result, second_result)
+    executor = _executor(
+        connector,  # type: ignore[arg-type]
+        options=_options(ledger=ledger),
+    )
+    call_1 = _refund_call(idem_key="idem-race", call_id="call-winner-1")
+    call_2 = _refund_call(idem_key="idem-race", call_id="call-winner-2")
+    events_1: list[tuple[EventType, dict[str, Any]]] = []
+    events_2: list[tuple[EventType, dict[str, Any]]] = []
+
+    outcome_1, outcome_2 = await asyncio.gather(
+        executor.execute(
+            call_1,
+            _CTX,
+            _SCOPE,
+            emit=lambda kind, data: events_1.append((kind, data)),
+        ),
+        executor.execute(
+            call_2,
+            _CTX,
+            _SCOPE,
+            emit=lambda kind, data: events_2.append((kind, data)),
+        ),
+    )
+
+    assert connector.calls == ["call-winner-1", "call-winner-2"]
+    assert ledger.get_results[:2] == [None, None]
+    assert ledger.get_results[-1] == first_result
+    assert ledger.put_results == [(first_result, True), (second_result, False)]
+    assert outcome_1.result == first_result
+    assert outcome_1.attempts == 1
+    assert outcome_1.deduplicated is False
+    assert outcome_2.result == first_result
+    assert outcome_2.attempts == 1
+    assert outcome_2.deduplicated is True
+    assert call_1.outcome == first_result.model_dump(mode="json")
+    assert call_2.outcome == first_result.model_dump(mode="json")
+    assert events_2[-1][0] is EventType.TOOL_COMPLETED
+    assert events_2[-1][1]["result_summary"] == "Refund RFD-1 · AED 120.0 · completed"
+    assert await ledger.inner.get("ws-1", "idem-race") == first_result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("side", "exc_factory", "expected_log"),
+    [
+        ("get", lambda: TimeoutError("super-secret-token-123"), "TimeoutError"),
+        ("get", lambda: RuntimeError("super-secret-token-123"), "RuntimeError"),
+        ("put", lambda: TimeoutError("super-secret-token-123"), "TimeoutError"),
+        ("put", lambda: RuntimeError("super-secret-token-123"), "RuntimeError"),
+    ],
+    ids=["get-timeout", "get-runtime", "put-timeout", "put-runtime"],
+)
+async def test_ledger_outage_fails_open_with_type_only_diagnostics(
+    side: str,
+    exc_factory: Any,
+    expected_log: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    exc = exc_factory()
+    ledger = _FailingLedger(
+        fail_get=exc if side == "get" else None,
+        fail_put=exc if side == "put" else None,
+    )
+    success = _refund_success()
+    connector = ScriptedConnector([success])
+    executor = _executor(connector, options=_options(ledger=ledger))
+    call = _refund_call(idem_key=f"idem-outage-{side}")
+
+    with caplog.at_level("WARNING", logger="felops.services.executor"):
+        outcome = await executor.execute(call, _CTX, _SCOPE)
+
+    assert outcome.result == success
+    assert outcome.attempts == 1
+    assert outcome.deduplicated is False
+    assert len(connector.calls) == 1
+    if side == "get":
+        assert ledger.get_calls == 1
+        assert "idempotency ledger lookup failed" in caplog.text
+    else:
+        assert ledger.get_calls == 1
+        assert ledger.put_calls == 1
+        assert "idempotency ledger store failed" in caplog.text
+    assert expected_log in caplog.text
+    assert "super-secret-token-123" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["get", "put"])
+async def test_corrupt_ledger_entry_fails_open_and_logs_only_code(
+    side: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    exc = CorruptLedgerEntryError("raw-secret-payload-xyz")
+    ledger = _FailingLedger(
+        fail_get=exc if side == "get" else None,
+        fail_put=exc if side == "put" else None,
+    )
+    success = _refund_success()
+    connector = ScriptedConnector([success])
+    executor = _executor(connector, options=_options(ledger=ledger))
+    call = _refund_call(idem_key=f"idem-corrupt-{side}", call_id=f"call-corrupt-{side}")
+
+    with caplog.at_level("ERROR", logger="felops.services.executor"):
+        outcome = await executor.execute(call, _CTX, _SCOPE)
+
+    assert outcome.result == success
+    assert outcome.attempts == 1
+    assert outcome.deduplicated is False
+    assert len(connector.calls) == 1
+    assert "corrupt_ledger_entry" in caplog.text
+    assert "raw-secret-payload-xyz" not in caplog.text
+    assert any(record.levelname == "ERROR" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_ledger_store_happens_before_completed_event_sink(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    order: list[tuple[str, Any]] = []
+
+    class _OrderRecordingLedger:
+        def __init__(self) -> None:
+            self.inner = InMemoryLedger()
+
+        async def get(self, workspace_id: str, idem_key: str) -> ToolResult | None:
+            return await self.inner.get(workspace_id, idem_key)
+
+        async def put(self, workspace_id: str, idem_key: str, result: ToolResult) -> bool:
+            inserted = await self.inner.put(workspace_id, idem_key, result)
+            order.append(("put", inserted))
+            return inserted
+
+    def sink(kind: EventType, data: dict[str, Any]) -> None:
+        order.append(("emit", kind))
+        if kind is EventType.TOOL_COMPLETED:
+            raise RuntimeError("sink boom")
+
+    ledger = _OrderRecordingLedger()
+    success = _refund_success()
+    connector = ScriptedConnector([success])
+    executor = _executor(
+        connector,
+        options=_options(ledger=ledger, emit=sink),
+    )
+    call = _refund_call(idem_key="idem-order")
+
+    with caplog.at_level("ERROR", logger="felops.services.executor"):
+        outcome = await executor.execute(call, _CTX, _SCOPE)
+
+    assert outcome.result == success
+    assert order == [
+        ("emit", EventType.TOOL_STARTED),
+        ("put", True),
+        ("emit", EventType.TOOL_COMPLETED),
+    ]
+    assert await ledger.inner.get("ws-1", "idem-order") == success
+    assert "tool event sink failed" in caplog.text
