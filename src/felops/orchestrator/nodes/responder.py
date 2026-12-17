@@ -9,8 +9,8 @@ guardrails, handoff state, route fallbacks, and the reasoner's grounded draft.
 
 Event emission (§7.2):
   - ``handoff.requested`` with ``{reason}`` is emitted **before** ``message.final``
-    whenever ``state.handoff`` is set.  Guardrails-blocked and task-fallback
-    branches carry no ``handoff`` in state and therefore do not emit this event.
+    whenever a handoff reason is set. Guardrails-blocked and task-fallback
+    branches carry no handoff reason and therefore do not emit this event.
   - ``message.final`` with ``{message_id, text, citations}`` is always emitted.
 
 Import rule: only ``felops.domain`` and ``felops.ports`` (plus ``langchain_core``,
@@ -19,7 +19,7 @@ Import rule: only ``felops.domain`` and ``felops.ports`` (plus ``langchain_core`
 
 from __future__ import annotations
 
-import re
+import json
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -28,13 +28,15 @@ from langchain_core.messages import AIMessage
 
 from felops.domain.agent import HandoffReason
 from felops.domain.events import EventType
+from felops.domain.policy import PolicyDecision
 from felops.domain.state import AgentState, TraceEvent
-from felops.orchestrator.nodes._message_utils import latest_human_text
+from felops.orchestrator.nodes._message_utils import (
+    is_arabic_conversation,
+    latest_human_text,
+)
 
 # P0 canned reply — preserved when LLM is not configured and no draft/fallback applies.
 CANNED_REPLY = "I received your message. (stub reply — LLM not wired yet)"
-
-_ARABIC_SCRIPT_RE = re.compile(r"[\u0600-\u06FF]")
 
 _MESSAGES: dict[str, dict[str, str]] = {
     "blocked": {
@@ -75,6 +77,87 @@ _MESSAGES: dict[str, dict[str, str]] = {
             "يُرجى التواصل مع الدعم إذا كنت بحاجة إلى مساعدة."
         ),
     },
+    "tool_failed": {
+        "en": (
+            "I couldn't complete that action due to a system issue. "
+            "I'm handing this conversation over to a human specialist to assist you."
+        ),
+        "ar": (
+            "تعذر إتمام هذا الإجراء بسبب مشكلة فنية. "
+            "سأقوم بتحويل هذه المحادثة إلى أحد المختصين لمساعدتك."
+        ),
+    },
+    "connector_not_connected": {
+        "en": (
+            "That service is currently unavailable. "
+            "I'm handing this conversation over to a human specialist to assist you."
+        ),
+        "ar": (
+            "هذه الخدمة غير متصلة حاليًا. "
+            "سأقوم بتحويل هذه المحادثة إلى أحد المختصين لمساعدتك."
+        ),
+    },
+    "approval_required": {
+        "en": (
+            "This action requires human approval before it can be carried out. "
+            "I cannot complete it automatically right now."
+        ),
+        "ar": (
+            "يتطلب هذا الإجراء موافقة بشرية قبل تنفيذه، "
+            "ولا يمكنني إكماله تلقائيًا في الوقت الحالي."
+        ),
+    },
+    "tool_denied": {
+        "en": "I'm not authorized to perform that action for this agent.",
+        "ar": "لست مخولًا بتنفيذ هذا الإجراء لهذا المساعد.",
+    },
+    "duplicate_tool_result": {
+        "en": "Here is the result from the completed tool call: ",
+        "ar": "إليك نتيجة الإجراء المكتمل: ",
+    },
+    "tool_invalid_args": {
+        "en": (
+            "I couldn't run that action because some required details were missing "
+            "or invalid. Could you please double-check and share the exact details?"
+        ),
+        "ar": (
+            "تعذر تنفيذ هذا الإجراء لوجود تفاصيل ناقصة أو غير صالحة. "
+            "هل يمكنك التحقق ومشاركة التفاصيل الصحيحة؟"
+        ),
+    },
+    "approval_rejected": {
+        "en": "The requested action was rejected and will not be executed.",
+        "ar": "تم رفض الإجراء المطلوب ولن يتم تنفيذه.",
+    },
+    "approval_expired": {
+        "en": (
+            "The approval request has expired, so this action was not executed. "
+            "Please submit a new request if you still need it."
+        ),
+        "ar": (
+            "انتهت صلاحية طلب الموافقة، لذا لم يتم تنفيذ هذا الإجراء. "
+            "يُرجى إرسال طلب جديد إذا كنت لا تزال بحاجة إليه."
+        ),
+    },
+    "approval_tool_revoked": {
+        "en": (
+            "This action is no longer authorized for this agent and could not be executed."
+        ),
+        "ar": "لم يعد هذا الإجراء مخولًا لهذا المساعد ولا يمكن تنفيذه.",
+    },
+    "approval_params_mismatch": {
+        "en": (
+            "The action parameters could not be verified, so it was stopped for safety."
+        ),
+        "ar": "تعذر التحقق من معاملات الإجراء، لذا تم إيقافه حفاظًا على السلامة.",
+    },
+    "approval_invalid_resume_config": {
+        "en": (
+            "The updated agent configuration could not be verified, "
+            "so this action was not executed."
+        ),
+        "ar": "تعذر التحقق من إعدادات المساعد المحدّثة، لذا لم يتم تنفيذ هذا الإجراء.",
+    },
     "clarification": {
         "en": "Could you please share what you need help with today?",
         "ar": "هل يمكنك توضيح كيف يمكنني مساعدتك اليوم؟",
@@ -86,9 +169,36 @@ _MESSAGES: dict[str, dict[str, str]] = {
 }
 
 
+def _tool_succeeded(state: AgentState) -> bool:
+    return any((call.outcome or {}).get("status") == "succeeded" for call in state.turn_tool_calls)
+
+
+def _duplicate_tool_result(state: AgentState) -> str:
+    results: list[str] = []
+    for call in state.turn_tool_calls:
+        outcome = call.outcome or {}
+        if outcome.get("status") != "succeeded":
+            continue
+        data = json.dumps(outcome.get("data"), ensure_ascii=False, sort_keys=True, default=str)
+        results.append(f"{call.tool_id}: {data[:8000]}")
+    return "\n".join(results)
+
+
 def _localized(key: str, *, is_arabic: bool) -> str:
     lang = "ar" if is_arabic else "en"
     return _MESSAGES[key][lang]
+
+
+# Map DENY reasons to reply keys; unlisted reasons fall back to "tool_denied".
+_DENY_REASON_TO_KEY: dict[str, str] = {
+    "approval_rejected": "approval_rejected",
+    "approval_expired": "approval_expired",
+    "approval_tool_revoked": "approval_tool_revoked",
+    "approval_params_mismatch": "approval_params_mismatch",
+    "approval_invalid_resume": "approval_rejected",
+    "approval_invalid_resume_config": "approval_invalid_resume_config",
+    "invalid_arguments": "tool_invalid_args",
+}
 
 
 def _select_reply(
@@ -97,9 +207,7 @@ def _select_reply(
     llm_configured: bool,
 ) -> tuple[str, list[dict[str, Any]]]:
     human_text = latest_human_text(state, separator="\n")
-    # TODO(P2): fall back to draft_answer or prior human turns when the latest
-    # message is short/script-neutral (for example an order number or name).
-    is_arabic = bool(_ARABIC_SCRIPT_RE.search(human_text))
+    is_arabic = is_arabic_conversation(state)
 
     if state.guardrails_blocked:
         return _localized("blocked", is_arabic=is_arabic), []
@@ -110,10 +218,29 @@ def _select_reply(
     if state.handoff == HandoffReason.LOW_CONFIDENCE:
         return _localized("low_confidence", is_arabic=is_arabic), []
 
+    if state.handoff == HandoffReason.TOOL_FAILED:
+        return _localized("tool_failed", is_arabic=is_arabic), []
+
+    if state.handoff == HandoffReason.CONNECTOR_NOT_CONNECTED:
+        return _localized("connector_not_connected", is_arabic=is_arabic), []
+
     if state.handoff is not None:
         return _localized("handoff_generic", is_arabic=is_arabic), []
 
-    if state.route == "task":
+    decision = state.policy_decision
+    if decision is not None:
+        if decision.decision is PolicyDecision.REQUIRE_APPROVAL:
+            return _localized("approval_required", is_arabic=is_arabic), []
+        if decision.decision is PolicyDecision.DENY:
+            if decision.reason == "duplicate_tool_call":
+                result = _duplicate_tool_result(state)
+                if result:
+                    return _localized("duplicate_tool_result", is_arabic=is_arabic) + result, []
+                return _localized("low_confidence", is_arabic=is_arabic), []
+            key = _DENY_REASON_TO_KEY.get(decision.reason or "", "tool_denied")
+            return _localized(key, is_arabic=is_arabic), []
+
+    if state.route == "task" and not _tool_succeeded(state) and not state.needs_clarification:
         return _localized("task_fallback", is_arabic=is_arabic), []
 
     if state.route == "greeting":
@@ -148,17 +275,31 @@ def make_responder_node(
         state and therefore emit only ``message.final``.
         """
         text, citations = _select_reply(state, llm_configured=llm_configured)
+        low_confidence_fallback = (
+            state.handoff is None
+            and llm_configured
+            and not (isinstance(state.draft_answer, str) and state.draft_answer.strip())
+            and text
+            == _localized(
+                "low_confidence",
+                is_arabic=is_arabic_conversation(state),
+            )
+        )
+        handoff = (
+            state.handoff
+            or (HandoffReason.LOW_CONFIDENCE if low_confidence_fallback else None)
+        )
         message_id = str(uuid.uuid4())
         reply = AIMessage(content=text, id=message_id)
 
         trace_events: list[TraceEvent] = []
 
         # §7.2: emit handoff.requested before message.final on any human handoff.
-        if state.handoff is not None:
+        if handoff is not None:
             trace_events.append(
                 TraceEvent(
                     event_type=EventType.HANDOFF_REQUESTED.value,
-                    data={"reason": state.handoff.value},
+                    data={"reason": handoff.value},
                 )
             )
 
@@ -176,6 +317,7 @@ def make_responder_node(
         return {
             "messages": [reply],
             "execution_trace": trace_events,
+            "handoff": handoff,
         }
 
     return responder_node

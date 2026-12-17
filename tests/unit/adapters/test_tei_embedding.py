@@ -225,6 +225,32 @@ async def test_malformed_payload_raises_embedding_error(payload: Any) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("component", ["NaN", "Infinity", "-Infinity"])
+async def test_non_finite_component_rejected_for_query(component: str) -> None:
+    async with _mock_tei_client(
+        lambda _req: httpx.Response(200, content=f"[[{component}, 0.1, 0.2]]".encode())
+    ) as client:
+        adapter = TeiEmbeddingModel(_tei_config(dim=3), client=client)
+        with pytest.raises(EmbeddingError, match="non-finite") as exc_info:
+            await adapter.embed_query("hi")
+
+    assert exc_info.value.retryable is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("component", ["NaN", "Infinity", "-Infinity"])
+async def test_non_finite_component_rejected_for_documents(component: str) -> None:
+    async with _mock_tei_client(
+        lambda _req: httpx.Response(200, content=f"[[{component}, 0.1, 0.2]]".encode())
+    ) as client:
+        adapter = TeiEmbeddingModel(_tei_config(dim=3), client=client)
+        with pytest.raises(EmbeddingError, match="non-finite") as exc_info:
+            await adapter.embed_documents(["hi"])
+
+    assert exc_info.value.retryable is False
+
+
+@pytest.mark.asyncio
 async def test_invalid_json_raises_embedding_error() -> None:
     def _handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"not-json")

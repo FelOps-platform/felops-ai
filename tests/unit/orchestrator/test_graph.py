@@ -87,7 +87,7 @@ class TestGraphCompiles:
         assert "Second turn" in all_content
 
     async def test_graph_topology_contains_expected_nodes(self):
-        """The compiled graph topology must expose exactly the Graph v1 nodes."""
+        """The compiled graph topology must expose exactly the Graph v2 nodes."""
         g = build_graph()
         assert set(g.get_graph().nodes) == {
             "__start__",
@@ -95,6 +95,11 @@ class TestGraphCompiles:
             "router",
             "retriever",
             "reasoner",
+            "tool_selector",
+            "policy_check",
+            "approval_request",
+            "approval_gate",
+            "executor",
             "responder",
             "__end__",
         }

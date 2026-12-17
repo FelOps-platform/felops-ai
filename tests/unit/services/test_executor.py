@@ -7,14 +7,13 @@ paths.
 
 from __future__ import annotations
 
+import asyncio
 import json
-import logging
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from felops.adapters.ledger.memory import InMemoryLedger
 from felops.domain.events import EventType
 from felops.domain.state import ToolCall
 from felops.domain.tools import (
@@ -33,6 +32,7 @@ _ROOT = Path(__file__).resolve().parents[3]
 _CATALOG_PATH = _ROOT / "fixtures" / "catalog" / "catalog.json"
 _MANIFEST_DIR = _ROOT / "config" / "subagents"
 _CTX = WorkspaceContext(workspace_id="ws-1")
+_SCOPE = ExecutionScope(agent_id="agent-7", conversation_id="conv-9")
 
 
 class ScriptedConnector:
@@ -75,12 +75,21 @@ def _success(data: dict[str, Any]) -> ToolResult:
     return ToolResult(status="succeeded", data=data, error=None)
 
 
-def _failure(*, retryable: bool = True, message: str = "provider error") -> ToolResult:
+def _failure(
+    *, retryable: bool = True, message: str = "provider error", code: str = "provider_error"
+) -> ToolResult:
     return ToolResult(
         status="failed",
         data=None,
-        error=ToolError(code="provider_error", message=message, retryable=retryable),
+        error=ToolError(code=code, message=message, retryable=retryable),
     )
+
+
+def _transport_failure(
+    *, message: str = "backend unavailable", code: str = "backend_unavailable"
+) -> ToolResult:
+    """A non-terminal failure the executor may retry with the same idem_key."""
+    return _failure(code=code, message=message)
 
 
 async def _noop_sleep(delay: float) -> None:
@@ -102,11 +111,8 @@ def _options(
     retry: dict[SideEffectClass, RetryPolicy] | None = None,
     emit: Any = None,
     sleep: Any = None,
-    ledger: Any = None,
 ) -> ExecutorOptions:
-    return ExecutorOptions(
-        retry=retry, emit=emit, sleep=sleep or _noop_sleep, ledger=ledger
-    )
+    return ExecutorOptions(retry=retry, emit=emit, sleep=sleep or _noop_sleep)
 
 
 def _executor(
@@ -138,7 +144,7 @@ async def test_lookup_runs_through_the_connector() -> None:
     )
     call = _call("lookup_order", order_number="#1042")
 
-    outcome = await _executor(connector).execute(call, _CTX)
+    outcome = await _executor(connector).execute(call, _CTX, _SCOPE)
 
     assert outcome.result.status == "succeeded"
     assert outcome.result.data is not None
@@ -176,7 +182,7 @@ async def test_emits_tool_started_and_completed() -> None:
     await _executor(
         connector, options=_options(emit=lambda kind, data: events.append((kind, data)))
     ).execute(
-        call, _CTX
+        call, _CTX, _SCOPE
     )
 
     assert [kind for kind, _ in events] == [
@@ -213,7 +219,7 @@ async def test_emits_read_only_events_with_arguments() -> None:
 
     await _executor(
         connector, options=_options(emit=lambda kind, data: events.append((kind, data)))
-    ).execute(call, _CTX)
+    ).execute(call, _CTX, _SCOPE)
 
     assert events[0][1]["params_summary"] == "order_number=#1042"
     assert events[1][1]["result_summary"] == "Order #1042 · shipped"
@@ -222,11 +228,11 @@ async def test_emits_read_only_events_with_arguments() -> None:
 @pytest.mark.asyncio
 async def test_emits_once_per_execution_across_retries() -> None:
     events: list[tuple[EventType, dict[str, Any]]] = []
-    connector = ScriptedConnector([_failure(), _success({"order_number": "#1042"})])
+    connector = ScriptedConnector([_transport_failure(), _success({"order_number": "#1042"})])
 
     await _executor(
         connector, options=_options(emit=lambda kind, data: events.append((kind, data)))
-    ).execute(_call("lookup_order", order_number="#1042"), _CTX)
+    ).execute(_call("lookup_order", order_number="#1042"), _CTX, _SCOPE)
 
     assert [kind for kind, _ in events] == [
         EventType.TOOL_STARTED,
@@ -243,11 +249,34 @@ async def test_failed_execution_emits_failed_completion() -> None:
 
     await _executor(
         connector, options=_options(emit=lambda kind, data: events.append((kind, data)))
-    ).execute(_call("lookup_order"), _CTX)
+    ).execute(_call("lookup_order", order_number="#1042"), _CTX, _SCOPE)
 
     assert events[-1][0] is EventType.TOOL_COMPLETED
     assert events[-1][1]["status"] == "failed"
     assert events[-1][1]["result_summary"] == "provider down"
+
+
+@pytest.mark.asyncio
+async def test_raising_event_sink_does_not_lose_a_completed_outcome(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def raising_emit(_kind: EventType, _data: dict[str, Any]) -> None:
+        raise RuntimeError("trace sink down")
+
+    connector = ScriptedConnector(
+        [_success({"order_number": "#1042", "status": "shipped"})]
+    )
+    call = _call("lookup_order", order_number="#1042")
+
+    with caplog.at_level("ERROR"):
+        outcome = await _executor(connector, options=_options(emit=raising_emit)).execute(
+            call, _CTX, _SCOPE
+        )
+
+    assert outcome.result.status == "succeeded"
+    assert call.outcome == outcome.result.model_dump(mode="json")
+    assert len(connector.calls) == 1
+    assert "tool event sink failed" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -262,11 +291,11 @@ async def test_retries_retryable_failures_with_the_same_idem_key() -> None:
     async def record_sleep(delay: float) -> None:
         delays.append(delay)
 
-    connector = ScriptedConnector([_failure(), _success({"ok": True})])
+    connector = ScriptedConnector([_transport_failure(), _success({"ok": True})])
     call = _call("lookup_order", order_number="#1042")
 
     outcome = await _executor(connector, options=_options(sleep=record_sleep)).execute(
-        call, _CTX
+        call, _CTX, _SCOPE
     )
 
     assert outcome.result.status == "succeeded"
@@ -276,14 +305,51 @@ async def test_retries_retryable_failures_with_the_same_idem_key() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code", ["backend_timeout", "backend_unavailable", "execution_in_progress"]
+)
+async def test_retries_every_non_terminal_transport_code(code: str) -> None:
+    connector = ScriptedConnector(
+        [_transport_failure(code=code), _success({"order_number": "#1042"})]
+    )
+
+    outcome = await _executor(connector).execute(
+        _call("lookup_order", order_number="#1042"), _CTX, _SCOPE
+    )
+
+    assert outcome.result.status == "succeeded"
+    assert outcome.attempts == 2
+    assert len(connector.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_non_retryable_failure_is_not_retried() -> None:
     connector = ScriptedConnector([_failure(retryable=False)])
 
-    outcome = await _executor(connector).execute(_call("lookup_order"), _CTX)
+    outcome = await _executor(connector).execute(
+        _call("lookup_order", order_number="#1042"), _CTX, _SCOPE
+    )
 
     assert outcome.attempts == 1
     assert len(connector.calls) == 1
     assert outcome.result.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_terminal_provider_failure_is_not_retried() -> None:
+    """A terminal duplicate replays the stored failure, so retrying is useless."""
+    connector = ScriptedConnector([_failure()])
+
+    outcome = await _executor(connector).execute(
+        _call("lookup_order", order_number="#1042"), _CTX, _SCOPE
+    )
+
+    assert outcome.attempts == 1
+    assert len(connector.calls) == 1
+    assert outcome.result.status == "failed"
+    assert outcome.result.error is not None
+    assert outcome.result.error.code == "provider_error"
+    assert outcome.result.error.retryable is True
 
 
 @pytest.mark.asyncio
@@ -293,10 +359,16 @@ async def test_exhausted_retries_return_the_last_failure() -> None:
     async def record_sleep(delay: float) -> None:
         delays.append(delay)
 
-    connector = ScriptedConnector([_failure(), _failure(), _failure(message="final")])
+    connector = ScriptedConnector(
+        [
+            _transport_failure(),
+            _transport_failure(),
+            _transport_failure(message="final"),
+        ]
+    )
 
     outcome = await _executor(connector, options=_options(sleep=record_sleep)).execute(
-        _call("lookup_order"), _CTX
+        _call("lookup_order", order_number="#1042"), _CTX, _SCOPE
     )
 
     assert outcome.attempts == 3
@@ -314,7 +386,7 @@ async def test_backoff_is_capped() -> None:
         delays.append(delay)
 
     policy = RetryPolicy(max_attempts=4, base_delay=0.4, max_delay=0.5)
-    connector = ScriptedConnector([_failure(), _failure(), _failure(), _failure()])
+    connector = ScriptedConnector([_transport_failure() for _ in range(4)])
 
     await _executor(
         connector,
@@ -322,7 +394,7 @@ async def test_backoff_is_capped() -> None:
             retry={side_effect: policy for side_effect in SideEffectClass},
             sleep=record_sleep,
         ),
-    ).execute(_call("lookup_order"), _CTX)
+    ).execute(_call("lookup_order", order_number="#1042"), _CTX, _SCOPE)
 
     assert delays == [0.4, 0.5, 0.5]
 
@@ -334,13 +406,24 @@ async def test_retry_policy_is_selected_by_side_effect_class() -> None:
         SideEffectClass.SIDE_EFFECTING: RetryPolicy(max_attempts=1),
     }
 
-    read_connector = ScriptedConnector([_failure(), _failure(), _failure()])
-    write_connector = ScriptedConnector([_failure(), _failure()])
+    read_connector = ScriptedConnector([_transport_failure() for _ in range(3)])
+    write_connector = ScriptedConnector([_transport_failure() for _ in range(2)])
     executor = _executor(read_connector, options=_options(retry=retry))
     write_executor = _executor(write_connector, options=_options(retry=retry))
 
-    read_outcome = await executor.execute(_call("lookup_order"), _CTX)
-    write_outcome = await write_executor.execute(_call("refund_order"), _CTX)
+    read_outcome = await executor.execute(
+        _call("lookup_order", order_number="#1042"), _CTX, _SCOPE
+    )
+    write_outcome = await write_executor.execute(
+        _call(
+            "refund_order",
+            order_number="#1042",
+            amount=120.0,
+            reason="damaged_on_arrival",
+        ),
+        _CTX,
+        _SCOPE,
+    )
 
     assert read_outcome.side_effect_class is SideEffectClass.READ_ONLY
     assert read_outcome.attempts == 3
@@ -363,7 +446,7 @@ async def test_blank_idem_key_fails_closed() -> None:
 
     outcome = await _executor(
         connector, options=_options(emit=lambda kind, data: events.append((kind, data)))
-    ).execute(call, _CTX)
+    ).execute(call, _CTX, _SCOPE)
 
     assert outcome.result.status == "failed"
     assert outcome.result.error is not None
@@ -382,7 +465,7 @@ async def test_unknown_tool_fails_closed() -> None:
 
     outcome = await _executor(
         connector, options=_options(emit=lambda kind, data: events.append((kind, data)))
-    ).execute(call, _CTX)
+    ).execute(call, _CTX, _SCOPE)
 
     assert outcome.result.status == "failed"
     assert outcome.result.error is not None
@@ -400,7 +483,7 @@ async def test_empty_tool_id_fails_closed_without_a_schema_error() -> None:
         call_id="call-empty-tool", tool_id="", arguments={}, idem_key="idem-1"
     )
 
-    outcome = await _executor(connector).execute(call, _CTX)
+    outcome = await _executor(connector).execute(call, _CTX, _SCOPE)
 
     assert outcome.result.status == "failed"
     assert outcome.result.error is not None
@@ -419,7 +502,7 @@ async def test_deprecated_tool_is_rejected_before_the_connector() -> None:
         connector,
         registry=_registry_with("lookup_order", deprecated=True),
         options=_options(emit=lambda kind, data: events.append((kind, data))),
-    ).execute(call, _CTX)
+    ).execute(call, _CTX, _SCOPE)
 
     assert outcome.result.status == "failed"
     assert outcome.result.error is not None
@@ -430,10 +513,45 @@ async def test_deprecated_tool_is_rejected_before_the_connector() -> None:
 
 
 @pytest.mark.asyncio
+async def test_invalid_arguments_fail_closed_before_the_connector() -> None:
+    events: list[tuple[EventType, dict[str, Any]]] = []
+    connector = ScriptedConnector([_success({})])
+    call = _call("lookup_order")
+
+    outcome = await _executor(
+        connector, options=_options(emit=lambda kind, data: events.append((kind, data)))
+    ).execute(call, _CTX, _SCOPE)
+
+    assert outcome.result.status == "failed"
+    assert outcome.result.error is not None
+    assert outcome.result.error.code == "invalid_arguments"
+    assert "order_number" in outcome.result.error.message
+    assert outcome.attempts == 0
+    assert call.outcome is not None
+    assert connector.calls == []
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_preview_write_with_invalid_arguments_is_not_mocked_as_success() -> None:
+    connector = ScriptedConnector([_success({})])
+    call = _call("refund_order", order_number="#1042")
+    scope = ExecutionScope(agent_id="agent-7", conversation_id=None, preview=True)
+
+    outcome = await _executor(connector).execute(call, _CTX, scope)
+
+    assert outcome.result.status == "failed"
+    assert outcome.result.error is not None
+    assert outcome.result.error.code == "invalid_arguments"
+    assert outcome.attempts == 0
+    assert connector.calls == []
+
+
+@pytest.mark.asyncio
 async def test_side_effecting_retries_reuse_the_idem_key() -> None:
     connector = ScriptedConnector(
         [
-            _failure(),
+            _transport_failure(),
             _success({"refund_id": "RFD-3081", "amount": 120.0, "status": "completed"}),
         ]
     )
@@ -441,6 +559,7 @@ async def test_side_effecting_retries_reuse_the_idem_key() -> None:
     outcome = await _executor(connector).execute(
         _call("refund_order", order_number="#1042", amount=120.0, reason="defective"),
         _CTX,
+        _SCOPE,
     )
 
     assert outcome.attempts == 2
@@ -451,14 +570,21 @@ async def test_side_effecting_retries_reuse_the_idem_key() -> None:
 async def test_partial_retry_override_keeps_defaults_for_other_classes() -> None:
     retry = {SideEffectClass.SIDE_EFFECTING: RetryPolicy(max_attempts=1)}
 
-    read_connector = ScriptedConnector([_failure(), _failure(), _failure()])
-    write_connector = ScriptedConnector([_failure(), _failure()])
+    read_connector = ScriptedConnector([_transport_failure() for _ in range(3)])
+    write_connector = ScriptedConnector([_transport_failure() for _ in range(2)])
 
     read_outcome = await _executor(read_connector, options=_options(retry=retry)).execute(
-        _call("lookup_order"), _CTX
+        _call("lookup_order", order_number="#1042"), _CTX, _SCOPE
     )
     write_outcome = await _executor(write_connector, options=_options(retry=retry)).execute(
-        _call("refund_order"), _CTX
+        _call(
+            "refund_order",
+            order_number="#1042",
+            amount=120.0,
+            reason="damaged_on_arrival",
+        ),
+        _CTX,
+        _SCOPE,
     )
 
     assert read_outcome.attempts == 3
@@ -570,221 +696,73 @@ async def test_preview_write_mocks_result_without_calling_connector() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# Idempotency ledger
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
-async def test_side_effecting_call_is_ledgered_and_replayed() -> None:
-    events: list[tuple[EventType, dict[str, Any]]] = []
-    ledger = InMemoryLedger()
-    connector = ScriptedConnector([_success({"refund_id": "RFD-3081"})])
-    executor = _executor(
-        connector,
-        options=_options(
-            ledger=ledger, emit=lambda kind, data: events.append((kind, data))
-        ),
+async def test_per_call_emit_sink_receives_events_independently_and_tolerates_sink_errors() -> None:
+    global_events: list[EventType] = []
+    call_events: list[tuple[EventType, dict[str, Any]]] = []
+    connector = ScriptedConnector([_success({"order_number": "#1042", "status": "shipped"})])
+
+    def failing_global(_kind: EventType, _data: dict[str, Any]) -> None:
+        global_events.append(_kind)
+        raise RuntimeError("global sink failure")
+
+    executor = _executor(connector, options=_options(emit=failing_global))
+    outcome = await executor.execute(
+        _call("lookup_order", order_number="#1042"),
+        _CTX,
+        _SCOPE,
+        emit=lambda kind, data: call_events.append((kind, data)),
     )
-    args = {"order_number": "#1042", "amount": 120.0, "reason": "defective"}
 
-    first = await executor.execute(_call("refund_order", **args), _CTX)
-    second = await executor.execute(_call("refund_order", **args), _CTX)
-
-    assert first.attempts == 1
-    assert first.deduplicated is False
-    assert second.attempts == 0
-    assert second.deduplicated is True
-    assert second.result == first.result
-    assert len(connector.calls) == 1
-    assert [kind for kind, _ in events] == [
+    assert outcome.result.status == "succeeded"
+    assert global_events == [EventType.TOOL_STARTED, EventType.TOOL_COMPLETED]
+    assert [kind for kind, _ in call_events] == [
         EventType.TOOL_STARTED,
         EventType.TOOL_COMPLETED,
     ]
 
 
 @pytest.mark.asyncio
-async def test_reads_are_never_served_from_the_ledger() -> None:
-    ledger = InMemoryLedger()
-    connector = ScriptedConnector(
-        [_success({"order_number": "#1042"}), _success({"order_number": "#1042"})]
-    )
-    executor = _executor(connector, options=_options(ledger=ledger))
+async def test_concurrent_execute_calls_isolate_per_call_event_sinks() -> None:
+    class SlowConnector:
+        async def call(self, request: ToolCallRequest, ctx: WorkspaceContext) -> ToolResult:
+            await asyncio.sleep(0.01 if request.call_id == "c1" else 0.001)
+            return _success({"order_number": request.arguments["order_number"], "status": "ok"})
 
-    first = await executor.execute(_call("lookup_order", order_number="#1042"), _CTX)
-    second = await executor.execute(_call("lookup_order", order_number="#1042"), _CTX)
+    executor = _executor(SlowConnector())  # type: ignore[arg-type]
+    events_one: list[tuple[EventType, str]] = []
+    events_two: list[tuple[EventType, str]] = []
 
-    assert first.attempts == 1
-    assert second.attempts == 1
-    assert second.deduplicated is False
-    assert len(connector.calls) == 2
-    assert await ledger.get("ws-1", "idem-1") is None
-
-
-@pytest.mark.asyncio
-async def test_failed_write_is_ledgered_and_replayed() -> None:
-    ledger = InMemoryLedger()
-    connector = ScriptedConnector([_failure(retryable=False, message="provider down")])
-    executor = _executor(connector, options=_options(ledger=ledger))
-
-    first = await executor.execute(_call("refund_order"), _CTX)
-    second = await executor.execute(_call("refund_order"), _CTX)
-
-    assert first.result.status == "failed"
-    assert second.deduplicated is True
-    assert second.result == first.result
-    assert len(connector.calls) == 1
-
-
-@pytest.mark.asyncio
-async def test_ledger_entries_are_scoped_by_workspace() -> None:
-    ledger = InMemoryLedger()
-    connector = ScriptedConnector([_success({"ok": True}), _success({"ok": True})])
-    executor = _executor(connector, options=_options(ledger=ledger))
-    other = WorkspaceContext(workspace_id="ws-2")
-
-    await executor.execute(_call("refund_order"), _CTX)
-    await executor.execute(_call("refund_order"), other)
-
-    assert len(connector.calls) == 2
-
-
-@pytest.mark.asyncio
-async def test_preflight_failures_are_not_ledgered() -> None:
-    ledger = InMemoryLedger()
-    connector = ScriptedConnector([_success({})])
-    executor = _executor(connector, options=_options(ledger=ledger))
-
-    await executor.execute(_call("delete_everything"), _CTX)
-
-    assert await ledger.get("ws-1", "idem-1") is None
-
-
-@pytest.mark.asyncio
-async def test_exhausted_retryable_failure_is_not_cached() -> None:
-    """A transient failure must not poison the key for a later redelivery."""
-    ledger = InMemoryLedger()
-    connector = ScriptedConnector(
-        [_failure(), _failure(), _failure(), _success({"ok": True})]
-    )
-    executor = _executor(connector, options=_options(ledger=ledger))
-
-    first = await executor.execute(_call("refund_order"), _CTX)
-    assert first.result.status == "failed"
-    assert await ledger.get("ws-1", "idem-1") is None
-
-    second = await executor.execute(_call("refund_order"), _CTX)
-
-    assert second.result.status == "succeeded"
-    assert second.attempts == 1
-    assert second.deduplicated is False
-    assert await ledger.get("ws-1", "idem-1") is not None
-
-
-@pytest.mark.asyncio
-async def test_retry_then_success_is_cached() -> None:
-    ledger = InMemoryLedger()
-    connector = ScriptedConnector([_failure(), _success({"ok": True})])
-    executor = _executor(connector, options=_options(ledger=ledger))
-
-    first = await executor.execute(_call("refund_order"), _CTX)
-    second = await executor.execute(_call("refund_order"), _CTX)
-
-    assert first.attempts == 2
-    assert second.deduplicated is True
-    assert second.result.status == "succeeded"
-    assert len(connector.calls) == 2
-
-
-@pytest.mark.asyncio
-async def test_deprecated_write_is_not_ledgered() -> None:
-    ledger = InMemoryLedger()
-    connector = ScriptedConnector([_success({})])
-    executor = _executor(
-        connector,
-        registry=_registry_with("refund_order", deprecated=True),
-        options=_options(ledger=ledger),
-    )
-
-    outcome = await executor.execute(_call("refund_order"), _CTX)
-
-    assert outcome.result.status == "failed"
-    assert await ledger.get("ws-1", "idem-1") is None
-
-
-@pytest.mark.asyncio
-async def test_ledger_errors_fail_open(caplog: pytest.LogCaptureFixture) -> None:
-    class BrokenLedger:
-        async def get(self, workspace_id: str, idem_key: str) -> None:
-            raise RuntimeError("ledger down")
-
-        async def put(
-            self, workspace_id: str, idem_key: str, result: Any
-        ) -> bool:
-            raise RuntimeError("ledger down")
-
-    caplog.set_level(logging.WARNING)
-    connector = ScriptedConnector([_success({"refund_id": "RFD-3081"})])
-    executor = _executor(connector, options=_options(ledger=BrokenLedger()))
-
-    outcome = await executor.execute(_call("refund_order"), _CTX)
-
-    assert outcome.result.status == "succeeded"
-    assert len(connector.calls) == 1
-    assert "idempotency ledger" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_preview_write_does_not_read_or_write_idempotency_ledger() -> None:
-    ledger = InMemoryLedger()
-    connector = ScriptedConnector([_success({"refund_id": "RFD-live"})])
-    executor = _executor(connector, options=_options(ledger=ledger))
-    args = {"order_number": "#1042", "amount": 120.0, "reason": "damaged_on_arrival"}
-    preview_scope = ExecutionScope(agent_id="agent-7", conversation_id=None, preview=True)
-
-    preview_outcome = await executor.execute(
-        _call("refund_order", **args), _CTX, scope=preview_scope
-    )
-
-    assert preview_outcome.result.data is not None
-    assert preview_outcome.result.data["mocked"] is True
-    assert await ledger.get("ws-1", "idem-1") is None
-    assert connector.calls == []
-
-    live_outcome = await executor.execute(_call("refund_order", **args), _CTX)
-
-    assert live_outcome.deduplicated is False
-    assert live_outcome.attempts == 1
-    assert live_outcome.result.data == {"refund_id": "RFD-live"}
-    assert await ledger.get("ws-1", "idem-1") == live_outcome.result
-
-
-@pytest.mark.asyncio
-async def test_execution_in_progress_is_not_stored_in_idempotency_ledger() -> None:
-    ledger = InMemoryLedger()
-    in_progress = ToolResult(
-        status="failed",
-        data=None,
-        error=ToolError(
-            code="execution_in_progress",
-            message="still running",
-            retryable=True,
+    await asyncio.gather(
+        executor.execute(
+            ToolCall(
+                call_id="c1",
+                tool_id="lookup_order",
+                arguments={"order_number": "#1001"},
+                idem_key="idem-c1",
+            ),
+            _CTX,
+            _SCOPE,
+            emit=lambda kind, data: events_one.append((kind, str(data["call_id"]))),
+        ),
+        executor.execute(
+            ToolCall(
+                call_id="c2",
+                tool_id="lookup_order",
+                arguments={"order_number": "#1002"},
+                idem_key="idem-c2",
+            ),
+            _CTX,
+            _SCOPE,
+            emit=lambda kind, data: events_two.append((kind, str(data["call_id"]))),
         ),
     )
-    connector = ScriptedConnector(
-        [in_progress, _success({"refund_id": "RFD-completed"})]
-    )
-    retry = {SideEffectClass.SIDE_EFFECTING: RetryPolicy(max_attempts=1)}
-    executor = _executor(connector, options=_options(retry=retry, ledger=ledger))
 
-    first = await executor.execute(_call("refund_order"), _CTX)
-    assert first.result.status == "failed"
-    assert first.result.error is not None
-    assert first.result.error.code == "execution_in_progress"
-    assert await ledger.get("ws-1", "idem-1") is None
-
-    second = await executor.execute(_call("refund_order"), _CTX)
-    assert second.result.status == "succeeded"
-    assert second.deduplicated is False
-    assert second.attempts == 1
-    assert await ledger.get("ws-1", "idem-1") == second.result
+    assert events_one == [
+        (EventType.TOOL_STARTED, "c1"),
+        (EventType.TOOL_COMPLETED, "c1"),
+    ]
+    assert events_two == [
+        (EventType.TOOL_STARTED, "c2"),
+        (EventType.TOOL_COMPLETED, "c2"),
+    ]

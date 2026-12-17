@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from felops.domain.agent import AgentRef, SubAgentSpec
 from felops.domain.state import AgentConfig, AgentToolConfig, ToolCall
 from felops.domain.tools import CatalogSnapshot
+from felops.ports.tools import ToolRegistryPort
 from felops.services.tool_registry import ToolRegistry, load_subagent_specs
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -164,9 +165,7 @@ def test_deprecated_tool_is_dropped_from_the_effective_set() -> None:
 
 def test_tool_missing_from_the_catalog_is_dropped() -> None:
     payload = _catalog_payload()
-    payload["tools"] = [
-        tool for tool in payload["tools"] if tool["tool_id"] != "send_invoice"
-    ]
+    payload["tools"] = [tool for tool in payload["tools"] if tool["tool_id"] != "send_invoice"]
     registry = ToolRegistry(CatalogSnapshot.model_validate(payload), _manifest())
 
     effective = registry.effective_for(AgentRef(agent_id="agent-1"), _config(*_TOOL_IDS))
@@ -178,21 +177,20 @@ def test_tool_missing_from_the_catalog_is_dropped() -> None:
 def test_apply_catalog_replaces_the_snapshot_atomically() -> None:
     registry = _registry()
     payload = _catalog_payload()
-    payload["tools"] = [
-        tool for tool in payload["tools"] if tool["tool_id"] != "refund_order"
-    ]
+    payload["tools"] = [tool for tool in payload["tools"] if tool["tool_id"] != "refund_order"]
 
     registry.apply_catalog(payload)
 
     assert registry.get("refund_order") is None
     agent_ref = AgentRef(agent_id="agent-1")
-    assert registry.effective_for(agent_ref, _config(*_TOOL_IDS)) == _TOOL_IDS - {
-        "refund_order"
-    }
+    assert registry.effective_for(agent_ref, _config(*_TOOL_IDS)) == _TOOL_IDS - {"refund_order"}
 
-    with pytest.raises(ValidationError):
-        registry.apply_catalog({})
+    invalid = _catalog_payload()
+    invalid["tools"][0]["parameters"] = {"type": "not-a-json-schema-type"}
+    with pytest.raises(ValueError, match="invalid JSON Schema"):
+        registry.apply_catalog(invalid)
     assert registry.get("lookup_order") is not None
+    assert registry.get("refund_order") is None
 
 
 def test_invalid_json_schema_is_rejected_at_load() -> None:
@@ -200,6 +198,18 @@ def test_invalid_json_schema_is_rejected_at_load() -> None:
     payload["tools"][0]["parameters"] = {"type": "not-a-json-schema-type"}
 
     with pytest.raises(ValueError, match="invalid JSON Schema"):
+        ToolRegistry(CatalogSnapshot.model_validate(payload), _manifest())
+
+
+@pytest.mark.parametrize(
+    ("ref", "reason"),
+    [("#/$defs/missing", "unresolvable"), ("https://example.invalid/s.json", "non-local")],
+)
+def test_broken_schema_ref_is_rejected_at_load(ref: str, reason: str) -> None:
+    payload = _catalog_payload()
+    payload["tools"][0]["parameters"] = {"$ref": ref}
+
+    with pytest.raises(ValueError, match=f"{reason} \\$ref"):
         ToolRegistry(CatalogSnapshot.model_validate(payload), _manifest())
 
 
@@ -224,9 +234,7 @@ def test_validate_args_reports_missing_required_field() -> None:
 
 
 def test_validate_args_rejects_additional_properties() -> None:
-    errors = _registry().validate_args(
-        _call("lookup_order", order_number="#1042", surprise="nope")
-    )
+    errors = _registry().validate_args(_call("lookup_order", order_number="#1042", surprise="nope"))
 
     assert any("surprise" in error for error in errors)
 
@@ -352,3 +360,222 @@ def test_agent_and_manifest_ids_reject_blank_whitespace() -> None:
             sub_agent_id="customer_support",
             predefined_tool_ids=("lookup_order", " lookup_order "),
         )
+
+
+def test_recompute_derives_effective_tools_per_subagent() -> None:
+    registry = _registry()
+    config = _config("lookup_order", "refund_order")
+
+    result = registry.recompute(config)
+
+    assert result == {"customer_support": frozenset({"lookup_order", "refund_order"})}
+
+
+def test_recompute_same_message_two_configs_gives_two_effective_sets() -> None:
+    registry = _registry()
+
+    first = registry.recompute(_config("lookup_order"))
+    second = registry.recompute(_config("lookup_order", "create_case"))
+
+    assert first["customer_support"] == frozenset({"lookup_order"})
+    assert second["customer_support"] == frozenset({"lookup_order", "create_case"})
+
+
+def test_recompute_excludes_unknown_and_deprecated_tools() -> None:
+    payload = _catalog_payload()
+    for tool in payload["tools"]:
+        if tool["tool_id"] == "refund_order":
+            tool["deprecated"] = True
+    registry = ToolRegistry(CatalogSnapshot.model_validate(payload), _manifest())
+
+    result = registry.recompute(
+        _config("lookup_order", "refund_order", "unknown_tool"),
+        agent_id="12",
+    )
+
+    assert result == {"customer_support": frozenset({"lookup_order"})}
+
+
+def test_recompute_handles_blank_or_padded_subagent_ids_safely() -> None:
+    registry = _registry()
+    config = AgentConfig(
+        tools=[AgentToolConfig(tool_id="lookup_order")],
+        sub_agents=[" customer_support ", "   "],
+    )
+
+    result = registry.recompute(config, agent_id="agent-9")
+
+    assert result == {
+        "customer_support": frozenset({"lookup_order"}),
+        "   ": frozenset(),
+    }
+
+
+def test_registry_implements_tool_registry_port() -> None:
+    registry = _registry()
+
+    assert isinstance(registry, ToolRegistryPort)
+
+
+def test_subagent_ids_and_predefined_tool_ids_return_immutable_views() -> None:
+    registry = _registry()
+
+    ids = registry.subagent_ids
+    assert isinstance(ids, frozenset)
+    assert ids == frozenset({_SUB_AGENT})
+
+    predefined = registry.predefined_tool_ids(_SUB_AGENT)
+    assert isinstance(predefined, frozenset)
+    assert predefined == frozenset(_TOOL_IDS)
+    assert registry.predefined_tool_ids("unknown_subagent") is None
+
+
+def test_apply_catalog_accepts_catalog_snapshot_and_validates_schemas() -> None:
+    registry = _registry()
+    payload = _catalog_payload()
+    payload["tools"] = [tool for tool in payload["tools"] if tool["tool_id"] != "create_case"]
+    snapshot = CatalogSnapshot.model_validate(payload)
+
+    registry.apply_catalog(snapshot)
+
+    applied_catalog = registry.catalog
+    assert applied_catalog == snapshot
+    assert applied_catalog is not snapshot
+    assert registry.get("create_case") is None
+    assert registry.get("lookup_order") is not None
+
+    invalid_payload = _catalog_payload()
+    invalid_payload["tools"][0]["parameters"] = {"type": "not-a-json-schema-type"}
+    invalid_snapshot = CatalogSnapshot.model_validate(invalid_payload)
+    with pytest.raises(ValueError, match="invalid JSON Schema"):
+        registry.apply_catalog(invalid_snapshot)
+
+    assert registry.catalog is applied_catalog
+    assert registry.get("create_case") is None
+
+
+@pytest.mark.parametrize(
+    ("ref", "reason"),
+    [("#missing_anchor", "unresolvable"), ("https://example.invalid/s.json", "non-local")],
+)
+def test_apply_catalog_rejects_broken_dynamic_ref(ref: str, reason: str) -> None:
+    registry = _registry()
+    original_catalog = registry.catalog
+    payload = _catalog_payload()
+    payload["tools"][0]["parameters"] = {"$dynamicRef": ref}
+
+    with pytest.raises(ValueError, match=f"{reason} \\$ref"):
+        registry.apply_catalog(payload)
+
+    assert registry.catalog is original_catalog
+
+
+def test_validate_args_uses_offline_registry_and_blocks_remote_retrieval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import felops.services.tool_registry as tool_registry_module
+
+    registry = _registry()
+    payload = _catalog_payload()
+    payload["tools"][0]["parameters"] = {"$ref": "https://example.invalid/remote.json"}
+    bypassed = CatalogSnapshot.model_validate(payload)
+    registry._catalog = bypassed  # Simulate a remote ref slipping past load-time checks.
+
+    retrieved_uris: list[str] = []
+    real_deny = tool_registry_module._deny_remote_retrieval
+
+    def spy_deny(uri: str) -> Any:
+        retrieved_uris.append(uri)
+        return real_deny(uri)
+
+    monkeypatch.setattr(tool_registry_module, "_deny_remote_retrieval", spy_deny)
+
+    errors = registry.validate_args(_call("lookup_order", order_number="#1042"))
+
+    assert errors == ["schema error for lookup_order: unresolvable $ref"]
+    assert retrieved_uris == ["https://example.invalid/remote.json"]
+
+
+def test_apply_catalog_rejects_unchecked_snapshot_with_duplicate_ids() -> None:
+    registry = _registry()
+    original_catalog = registry.catalog
+    first_tool = _catalog().tools[0]
+    unchecked = CatalogSnapshot.model_construct(tools=(first_tool, first_tool))
+
+    with pytest.raises(ValidationError, match="duplicate tool_id"):
+        registry.apply_catalog(unchecked)
+
+    assert registry.catalog is original_catalog
+
+
+def test_apply_catalog_detaches_nested_schema_dicts_from_caller_mutations() -> None:
+    registry = _registry()
+    payload = _catalog_payload()
+    registry.apply_catalog(payload)
+
+    payload["tools"][0]["parameters"]["required"].append("injected_from_mapping")
+    payload["tools"][0]["parameters"]["properties"]["order_number"]["type"] = "integer"
+
+    stored = registry.get("lookup_order")
+    assert stored is not None
+    assert "injected_from_mapping" not in stored.parameters["required"]
+    assert stored.parameters["properties"]["order_number"]["type"] == "string"
+
+    snapshot = _catalog()
+    registry.apply_catalog(snapshot)
+    snapshot.tools[0].parameters["required"].append("injected_from_snapshot")
+    snapshot.tools[0].parameters["properties"]["order_number"]["type"] = "integer"
+
+    stored_after_snapshot = registry.get("lookup_order")
+    assert stored_after_snapshot is not None
+    assert "injected_from_snapshot" not in stored_after_snapshot.parameters["required"]
+    assert stored_after_snapshot.parameters["properties"]["order_number"]["type"] == "string"
+
+
+def test_apply_catalog_checks_refs_in_nested_id_subresource_and_default_property() -> None:
+    registry = _registry()
+    original_catalog = registry.catalog
+
+    # Valid local ref scoped inside a nested $id subresource is accepted and validates.
+    valid_nested = _catalog_payload()
+    valid_nested["tools"][0]["parameters"] = {
+        "type": "object",
+        "properties": {
+            "x": {
+                "$id": "https://example.invalid/sub",
+                "$defs": {"b": {"type": "string"}},
+                "$ref": "#/$defs/b",
+            }
+        },
+    }
+    registry.apply_catalog(valid_nested)
+    assert registry.validate_args(_call("lookup_order", x="ok")) == []
+
+    # A ref inside a nested $id that points to a root-only $defs entry is rejected at load time.
+    broken_nested = _catalog_payload()
+    broken_nested["tools"][0]["parameters"] = {
+        "$defs": {"a": {"type": "string"}},
+        "properties": {
+            "x": {
+                "$id": "https://example.invalid/sub",
+                "$ref": "#/$defs/a",
+            }
+        },
+    }
+    with pytest.raises(ValueError, match="unresolvable \\$ref"):
+        registry.apply_catalog(broken_nested)
+
+    # A property literally named "default" is still a subschema, not the data keyword `default`.
+    prop_named_default = _catalog_payload()
+    prop_named_default["tools"][0]["parameters"] = {
+        "type": "object",
+        "properties": {
+            "default": {"$ref": "https://example.invalid/remote.json"},
+        },
+    }
+    with pytest.raises(ValueError, match="non-local \\$ref"):
+        registry.apply_catalog(prop_named_default)
+
+    # Restore original check: failed pushes did not overwrite the last good snapshot.
+    assert registry.catalog is not original_catalog
+    assert registry.validate_args(_call("lookup_order", x="still-valid")) == []

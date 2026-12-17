@@ -6,7 +6,9 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 from felops.domain.agent import HandoffReason
 from felops.domain.events import EventType
+from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.state import AgentState
+from felops.domain.tools import ToolCall
 from felops.orchestrator.nodes.responder import CANNED_REPLY, make_responder_node, responder
 
 
@@ -18,17 +20,23 @@ def _state(
     route: str | None = None,
     draft_answer: str | None = None,
     citations: list[dict[str, str]] | None = None,
+    policy_decision: Decision | None = None,
+    turn_tool_calls: list[ToolCall] | None = None,
+    locale: str = "en",
 ) -> AgentState:
     return AgentState(
         workspace_id="ws-1",
         agent_id="agent-1",
         sub_agent_id="customer_support",
+        locale=locale,
         messages=[HumanMessage(content="Hello")] if messages is None else messages,
         guardrails_blocked=guardrails_blocked,
         handoff=handoff,
         route=route,  # type: ignore[arg-type]
         draft_answer=draft_answer,
         citations=citations or [],
+        policy_decision=policy_decision,
+        turn_tool_calls=turn_tool_calls or [],
     )
 
 
@@ -155,6 +163,17 @@ def test_priority_3_low_confidence_never_exposes_uncertain_draft_en_and_ar() -> 
     assert "تخمين غير مؤكد" not in ar_text
     assert "لا تتوفر" in ar_text
     assert ar_citations == []
+
+
+def test_script_neutral_fallback_uses_locale_and_keeps_english_default() -> None:
+    node = make_responder_node(llm_configured=True)
+    ar_text, _ = _assert_contract(
+        node(_state(messages=[HumanMessage(content="#1042")], locale="ar-EG"))
+    )
+    assert "لا تتوفر" in ar_text
+
+    en_text, _ = _assert_contract(node(_state(messages=[HumanMessage(content="#1042")])))
+    assert "verified information" in en_text
 
 
 def test_priority_4_other_handoff_reason_en_and_ar() -> None:
@@ -292,6 +311,14 @@ def test_handoff_requested_emitted_for_low_confidence() -> None:
     _assert_handoff_event(result, reason=HandoffReason.LOW_CONFIDENCE)
 
 
+def test_low_confidence_fallback_emits_handoff_requested_without_existing_handoff() -> None:
+    node = make_responder_node(llm_configured=True)
+    result = node(_state(messages=[HumanMessage(content="Unanswerable question?")]))
+    _assert_contract(result)
+    _assert_handoff_event(result, reason=HandoffReason.LOW_CONFIDENCE)
+    assert result["handoff"] == HandoffReason.LOW_CONFIDENCE
+
+
 def test_handoff_requested_emitted_for_tool_failed() -> None:
     node = make_responder_node(llm_configured=True)
     result = node(_state(handoff=HandoffReason.TOOL_FAILED))
@@ -367,3 +394,196 @@ def test_handoff_requested_precedes_message_final_in_trace() -> None:
         EventType.HANDOFF_REQUESTED.value,
         EventType.MESSAGE_FINAL.value,
     ]
+
+
+def test_graph_v2_policy_outcomes_and_tool_draft_en_and_ar() -> None:
+    node = make_responder_node(llm_configured=True)
+
+    apr_en, _ = _assert_contract(
+        node(
+            _state(
+                messages=[HumanMessage(content="Send my invoice")],
+                policy_decision=Decision(
+                    decision=PolicyDecision.REQUIRE_APPROVAL, reason="requires_approval"
+                ),
+            )
+        )
+    )
+    assert "approval" in apr_en.lower()
+
+    apr_ar, _ = _assert_contract(
+        node(
+            _state(
+                messages=[HumanMessage(content="أرسل لي الفاتورة")],
+                policy_decision=Decision(
+                    decision=PolicyDecision.REQUIRE_APPROVAL, reason="requires_approval"
+                ),
+            )
+        )
+    )
+    assert "موافقة" in apr_ar
+
+    denied_en, _ = _assert_contract(
+        node(
+            _state(
+                messages=[HumanMessage(content="Refund my order")],
+                policy_decision=Decision(
+                    decision=PolicyDecision.DENY, reason="out_of_effective_set"
+                ),
+            )
+        )
+    )
+    assert "not authorized" in denied_en.lower()
+
+    bad_args_ar, _ = _assert_contract(
+        node(
+            _state(
+                messages=[HumanMessage(content="تحقق من طلبي")],
+                policy_decision=Decision(
+                    decision=PolicyDecision.DENY, reason="invalid_arguments"
+                ),
+            )
+        )
+    )
+    assert "تفاصيل" in bad_args_ar
+
+    # A task route whose tool succeeded must release draft_answer instead of task_fallback.
+    succeeded_call = ToolCall(
+        tool_id="lookup_order",
+        idem_key="idem-1",
+        outcome={"status": "succeeded", "data": {"status": "shipped"}},
+    )
+    tool_text, _ = _assert_contract(
+        node(
+            _state(
+                messages=[HumanMessage(content="Look up order #1042")],
+                route="task",
+                draft_answer="Order #1042 is shipped.",
+                turn_tool_calls=[succeeded_call],
+            )
+        )
+    )
+    assert tool_text == "Order #1042 is shipped."
+
+    # Script-neutral follow-up (e.g. "#1042") keeps Arabic from the previous human turn.
+    neutral_ar, _ = _assert_contract(
+        node(
+            _state(
+                messages=[
+                    HumanMessage(content="تحقق من حالة طلبي"),
+                    AIMessage(content="ما هو رقم الطلب؟"),
+                    HumanMessage(content="#1042"),
+                ],
+                handoff=HandoffReason.TOOL_FAILED,
+            )
+        )
+    )
+    assert "تحويل" in neutral_ar
+
+    # Bare Latin reference IDs (e.g., TRK8812, INV-2210, CASE-5512) also keep Arabic context,
+    # whereas an actual English sentence switches back to English.
+    for ref_id in ("TRK8812", "INV-2210", "CASE-5512"):
+        ref_ar, _ = _assert_contract(
+            node(
+                _state(
+                    messages=[
+                        HumanMessage(content="أرسل لي الفاتورة"),
+                        AIMessage(content="ما رقم الفاتورة؟"),
+                        HumanMessage(content=ref_id),
+                    ],
+                    policy_decision=Decision(
+                        decision=PolicyDecision.REQUIRE_APPROVAL, reason="requires_approval"
+                    ),
+                )
+            )
+        )
+        assert "موافقة" in ref_ar
+
+    switched_en, _ = _assert_contract(
+        node(
+            _state(
+                messages=[
+                    HumanMessage(content="أرسل لي الفاتورة"),
+                    AIMessage(content="ما رقم الفاتورة؟"),
+                    HumanMessage(content="Actually send INV-2210 in English please"),
+                ],
+                policy_decision=Decision(
+                    decision=PolicyDecision.REQUIRE_APPROVAL, reason="requires_approval"
+                ),
+            )
+        )
+    )
+    assert "approval" in switched_en.lower()
+
+
+def test_duplicate_tool_call_reply_uses_the_prior_successful_result() -> None:
+    node = make_responder_node(llm_configured=True)
+    prior = ToolCall(
+        call_id="call-1",
+        tool_id="lookup_order",
+        arguments={"order_number": "#1042"},
+        params_hash="sha256:prior",
+        idem_key="idem-prior",
+        outcome={
+            "status": "succeeded",
+            "data": {"status": "shipped", "tracking_number": "TRK8812"},
+        },
+    )
+    text, _ = _assert_contract(
+        node(
+            _state(
+                route="task",
+                policy_decision=Decision(
+                    decision=PolicyDecision.DENY,
+                    reason="duplicate_tool_call",
+                ),
+                turn_tool_calls=[prior],
+            )
+        )
+    )
+    assert "authorized" not in text.lower()
+    assert "shipped" in text
+    assert "TRK8812" in text
+
+
+def test_deny_approval_reasons_en_and_ar() -> None:
+    """DENY reasons for approval outcomes reply EN and AR without a handoff."""
+    node = make_responder_node(llm_configured=True)
+    cases = [
+        ("approval_rejected", "rejected", "رفض"),
+        ("approval_expired", "expired", "صلاحية"),
+        ("approval_tool_revoked", "no longer authorized", "لم يعد"),
+        ("approval_params_mismatch", "could not be verified", "معاملات"),
+        ("approval_invalid_resume", "rejected", "رفض"),
+        (
+            "approval_invalid_resume_config",
+            "configuration could not be verified",
+            "إعدادات المساعد",
+        ),
+    ]
+    for reason, en_fragment, ar_fragment in cases:
+        en_result = node(
+            _state(
+                messages=[HumanMessage(content="Please do the action")],
+                policy_decision=Decision(
+                    decision=PolicyDecision.DENY, reason=reason
+                ),
+            )
+        )
+        en_text, en_citations = _assert_contract(en_result)
+        assert en_fragment in en_text.lower()
+        assert en_citations == []
+        _assert_no_handoff_event(en_result)
+
+        ar_result = node(
+            _state(
+                messages=[HumanMessage(content="نفذ الإجراء المطلوب")],
+                policy_decision=Decision(
+                    decision=PolicyDecision.DENY, reason=reason
+                ),
+            )
+        )
+        ar_text, ar_citations = _assert_contract(ar_result)
+        assert ar_fragment in ar_text
+        assert ar_citations == []
+        _assert_no_handoff_event(ar_result)

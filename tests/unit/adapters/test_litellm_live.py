@@ -6,7 +6,7 @@ Skipped unless LLM__API_KEY is set (shell or repo-root `.env`).
 
 Optional overrides:
     LLM__PROVIDER                 LiteLLM provider prefix (default: groq; e.g. openrouter)
-    FELOPS_LIVE_LLM_MODEL         model to use (default: openai/gpt-oss-20b,
+    LLM__MODEL                    model to use (default: openai/gpt-oss-20b,
                                   which supports tools and JSON mode on Groq)
     FELOPS_LIVE_LLM_OVERRIDE_MODEL
                                   model for test_request_model_overrides_default
@@ -112,7 +112,7 @@ pytestmark = [
 ]
 
 PROVIDER = os.getenv("LLM__PROVIDER", "groq").strip() or "groq"
-MODEL = os.getenv("FELOPS_LIVE_LLM_MODEL", "openai/gpt-oss-20b")
+MODEL = os.getenv("LLM__MODEL", "openai/gpt-oss-20b").strip() or "openai/gpt-oss-20b"
 OVERRIDE_MODEL = os.getenv(
     "FELOPS_LIVE_LLM_OVERRIDE_MODEL",
     "openai/gpt-oss-20b" if PROVIDER == "groq" else MODEL,

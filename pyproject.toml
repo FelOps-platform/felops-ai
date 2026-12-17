@@ -15,10 +15,18 @@ dependencies = [
     "pyyaml==6.0.3",
     "langchain-core==1.6.12",
     "langgraph==1.2.16",
+    "langgraph-checkpoint-postgres==3.3.0",
+    "psycopg[binary]==3.3.10",
+    "psycopg-pool==3.3.4",
     "jsonschema==4.26.0",
-    "asyncpg==0.30.0",
     "litellm==1.106.4",
     "qdrant-client==1.18.0",
+    "pdfplumber==0.11.11",
+    "pypdfium2==5.15.2",
+    "pillow==13.0.0",
+    "python-docx==1.2.0",
+    "lxml==6.2.1",
+    "trafilatura==2.4.0",
 ]
 
 [project.optional-dependencies]
@@ -36,15 +44,20 @@ packages = ["src/felops"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["src", "tests", "mocks"]
+src = ["src", "tests", "mocks", "evals"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["evals"]
+
 [tool.pytest.ini_options]
 pythonpath = [".", "src"]
 testpaths = ["tests"]
-markers = ["live: live LLM API round-trip tests (requires LLM__API_KEY)"]
+markers = [
+    "live: live external service integration tests (requires LLM__API_KEY, Postgres, TEI, or Qdrant)",
+]
 
 [tool.importlinter]
 root_package = "felops"
@@ -68,7 +81,22 @@ layers = [
 name = "Services do not import adapters"
 type = "forbidden"
 source_modules = ["felops.services"]
-forbidden_modules = ["felops.adapters", "httpx"]
+forbidden_modules = [
+    "felops.adapters",
+    "httpx",
+    "pdfplumber",
+    "pypdfium2",
+    "pdfminer",
+    "PIL",
+    "docx",
+    "lxml",
+    "trafilatura",
+    "courlan",
+    "htmldate",
+    "psycopg",
+    "psycopg_pool",
+    "langgraph_checkpoint_postgres",
+]
 
 [[tool.importlinter.contracts]]
 name = "Orchestrator depends only on ports and domain"
@@ -84,6 +112,18 @@ forbidden_modules = [
     "uvicorn",
     "httpx",
     "litellm",
+    "pdfplumber",
+    "pypdfium2",
+    "pdfminer",
+    "PIL",
+    "docx",
+    "lxml",
+    "trafilatura",
+    "courlan",
+    "htmldate",
+    "psycopg",
+    "psycopg_pool",
+    "langgraph_checkpoint_postgres",
 ]
 
 [[tool.importlinter.contracts]]
@@ -95,6 +135,18 @@ forbidden_modules = [
     "fastapi",
     "uvicorn",
     "litellm",
+    "pdfplumber",
+    "pypdfium2",
+    "pdfminer",
+    "PIL",
+    "docx",
+    "lxml",
+    "trafilatura",
+    "courlan",
+    "htmldate",
+    "psycopg",
+    "psycopg_pool",
+    "langgraph_checkpoint_postgres",
 ]
 
 [[tool.importlinter.contracts]]
@@ -108,4 +160,38 @@ forbidden_modules = [
     "litellm",
     "langchain_core",
     "langgraph",
+    "pdfplumber",
+    "pypdfium2",
+    "pdfminer",
+    "PIL",
+    "docx",
+    "lxml",
+    "trafilatura",
+    "courlan",
+    "htmldate",
+    "psycopg",
+    "psycopg_pool",
+    "langgraph_checkpoint_postgres",
 ]
+
+[[tool.importlinter.contracts]]
+name = "API does not import web URL parser vendors"
+type = "forbidden"
+source_modules = ["felops.api"]
+forbidden_modules = [
+    "trafilatura",
+    "courlan",
+    "htmldate",
+]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "API does not import Postgres vendors"
+type = "forbidden"
+source_modules = ["felops.api"]
+forbidden_modules = [
+    "psycopg",
+    "psycopg_pool",
+    "langgraph_checkpoint_postgres",
+]
+allow_indirect_imports = true

@@ -17,7 +17,7 @@ from felops.domain.workspace import NameSpace, WorkspaceContext
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
 
-_CITATION_METADATA_FIELDS = ("source_name", "chunk_index", "total_chunks")
+_CITATION_METADATA_FIELDS = ("source_name", "chunk_index", "total_chunks", "heading")
 
 
 def _to_chunk(hit: Hit, ns: NameSpace) -> RetrievedChunk | None:
@@ -27,8 +27,9 @@ def _to_chunk(hit: Hit, ns: NameSpace) -> RetrievedChunk | None:
     ``message.final`` citation need.  Ingestion writes both into the payload;
     the namespace source id is the fallback for stores that omit it.  A hit
     without either is dropped instead of producing an unciteable chunk.
-    Citation metadata is restricted to the allowlisted source name and chunk
-    position fields, with total chunk count included when available.
+    Citation metadata is restricted to the allowlisted source name, chunk
+    position and heading fields, with total chunk count included when
+    available.
     """
     payload = hit.payload
     text = payload.get("text")

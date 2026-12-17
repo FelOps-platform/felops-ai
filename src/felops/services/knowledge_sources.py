@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from uuid import uuid4
 
 from felops.domain.ingestion import IngestionSource, IngestionStatus, SourceType
 from felops.domain.knowledge_source import KnowledgeSource
@@ -13,6 +12,17 @@ UNEXPECTED_ERROR = "internal_error"
 DEFAULT_MAX_CONCURRENCY = 4
 
 
+class DuplicateSourceError(Exception):
+    """Raised when a workspace already has a knowledge source with the given ID."""
+
+    def __init__(self, workspace_id: str, source_id: str) -> None:
+        self.workspace_id = workspace_id
+        self.source_id = source_id
+        super().__init__(
+            f"Knowledge source {source_id!r} already exists in workspace {workspace_id!r}"
+        )
+
+
 class InMemorySourceStore:
     """v0 store. Task 3.11 replaces it with Postgres. Keep these async method names."""
 
@@ -20,7 +30,10 @@ class InMemorySourceStore:
         self._items: dict[tuple[str, str], KnowledgeSource] = {}
 
     async def add(self, source: KnowledgeSource) -> None:
-        self._items[(source.workspace_id, source.source_id)] = source
+        key = (source.workspace_id, source.source_id)
+        if key in self._items:
+            raise DuplicateSourceError(source.workspace_id, source.source_id)
+        self._items[key] = source
 
     async def get(self, workspace_id: str, source_id: str) -> KnowledgeSource | None:
         return self._items.get((workspace_id, source_id))
@@ -49,10 +62,17 @@ class KnowledgeSourceService:
         self._tasks: set[asyncio.Task[None]] = set()
 
     async def submit(
-        self, *, workspace_id: str, agent_id: str, source_type: SourceType, name: str, ref: str
+        self,
+        *,
+        workspace_id: str,
+        agent_id: str,
+        source_id: str,
+        source_type: SourceType,
+        name: str,
+        ref: str,
     ) -> KnowledgeSource:
-        source_id = f"src_{uuid4().hex}"
-        # Raises pydantic.ValidationError for a blank name or a blank ref on a non-text source.
+        source_id = source_id.strip()
+        # Raises pydantic.ValidationError for a blank source_id, name, or non-text ref.
         # It runs before anything is stored, so a bad request leaves no record behind.
         source = IngestionSource(
             workspace_id=workspace_id,

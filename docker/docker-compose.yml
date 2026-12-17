@@ -85,8 +85,8 @@ services:
       - path: ../.env
         required: false
     environment:
-      - DATABASE_URL=${DATABASE_URL:-postgresql://${POSTGRES_USER:-felops}:${POSTGRES_PASSWORD:-felops_dev}@postgres:5432/${POSTGRES_DB:-felops}}
       # Container-internal URLs override any localhost URLs from ../.env.
+      - DATABASE__URL=postgresql://${POSTGRES_USER:-felops}:${POSTGRES_PASSWORD:-felops_dev}@postgres:5432/${POSTGRES_DB:-felops}
       - VECTOR__URL=http://qdrant:6333
       - EMBEDDING__URL=http://tei:80
       - EMBEDDING__MODEL_ID=${TEI_MODEL_ID:-BAAI/bge-m3}
@@ -99,8 +99,13 @@ services:
       - INGESTION__FETCH__REQUIRE_HTTPS=false
       - 'INGESTION__FETCH__ALLOWED_HOSTS=["mock-backend"]'
       - 'INGESTION__FETCH__ALLOW_PRIVATE_HOSTS=["mock-backend"]'
+      - 'INGESTION__FETCH__URL_ALLOW_PRIVATE_HOSTS=["mock-backend"]'
+      - INGESTION__IMAGE_STORE__ROOT=/data/ingested_images
+    volumes:
+      - ingested_assets:/data/ingested_images
     ports:
       - "8000:8000"
+    stop_grace_period: 20s
     depends_on:
       postgres:
         condition: service_healthy
@@ -154,3 +159,4 @@ volumes:
   pgdata:
   qdrantdata:
   teidata:
+  ingested_assets:

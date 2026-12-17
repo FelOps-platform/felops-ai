@@ -20,6 +20,14 @@ _EXPECTED_RESET = {
     "citations": [],
     "confidence": 0.0,
     "handoff": None,
+    "proposed_tool_call": None,
+    "selected_tool_call": None,
+    "policy_decision": None,
+    "tool_selection_error": None,
+    "turn_tool_calls": [],
+    "needs_clarification": False,
+    "active_approval_id": None,
+    "approved_by": None,
 }
 
 
@@ -51,6 +59,7 @@ class TestStaleStateReset:
         stale = AgentState(
             workspace_id="ws-test",
             agent_id="agent-test",
+            locale="ar",
             messages=[HumanMessage(content="next turn")],
             route="question",
             retrieved_context=[
@@ -61,8 +70,13 @@ class TestStaleStateReset:
             confidence=0.9,
             handoff=HandoffReason.LOW_CONFIDENCE,
             guardrails_blocked=False,
+            needs_clarification=True,
+            active_approval_id="apr_stale",
+            approved_by="usr_stale",
         )
         update = guardrails_in(stale)
+        assert stale.locale == "ar"
+        assert "locale" not in update
         assert update["route"] is None
         assert update["retrieved_context"] == []
         assert update["draft_answer"] is None
@@ -70,12 +84,16 @@ class TestStaleStateReset:
         assert update["confidence"] == 0.0
         assert update["handoff"] is None
         assert update["guardrails_blocked"] is False
+        assert update["needs_clarification"] is False
+        assert update["active_approval_id"] is None
+        assert update["approved_by"] is None
 
     def test_reset_lists_are_fresh_per_call(self):
         first = guardrails_in(_state())
         second = guardrails_in(_state())
         assert first["retrieved_context"] is not second["retrieved_context"]
         assert first["citations"] is not second["citations"]
+        assert first["turn_tool_calls"] is not second["turn_tool_calls"]
 
 
 class TestBlockPredicate:

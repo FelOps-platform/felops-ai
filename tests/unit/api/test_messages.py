@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -31,6 +33,14 @@ def _valid_payload(**overrides) -> dict:
     }
     payload.update(overrides)
     return payload
+
+
+@pytest.fixture(autouse=True)
+def _isolate_database_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in list(os.environ):
+        if key.startswith("DATABASE__"):
+            monkeypatch.delenv(key, raising=False)
 
 
 @pytest.fixture
@@ -146,9 +156,10 @@ class _BlockingGraph:
     def __init__(self, gate: threading.Event) -> None:
         self._gate = gate
 
-    async def ainvoke(self, *args, **kwargs):
+    async def astream(self, *args, **kwargs):
         await asyncio.to_thread(self._gate.wait, 5.0)
-        return {}
+        if False:
+            yield {}
 
 
 def test_submit_message_whitespace_idempotency_key_returns_400(client: TestClient) -> None:
@@ -275,14 +286,34 @@ def test_second_turn_keeps_checkpointed_history(client: TestClient) -> None:
     import time
 
     url = "/workspaces/ws-turns/conversations/conv-turns/messages"
-    service = app.state.container.message_service
+    auth_headers = {"Authorization": "Bearer test-backend-token"}
     for key in ("turn-1", "turn-2"):
         job_id = client.post(url, headers=_headers(key), json=_valid_payload()).json()["job_id"]
+        job_url = f"/workspaces/ws-turns/jobs/{job_id}"
         for _ in range(200):  # wait up to ~2s for the stub graph to finish
-            if service.get_job("ws-turns", job_id).status == "done":
+            if client.get(job_url, headers=auth_headers).json()["status"] == "done":
                 break
             time.sleep(0.01)
-        assert service.get_job("ws-turns", job_id).status == "done"
+        assert client.get(job_url, headers=auth_headers).json()["status"] == "done"
     config = {"configurable": {"thread_id": "ws-turns:conv-turns"}}
     messages = app.state.graph.get_state(config).values["messages"]
     assert len(messages) == 4  # human, ai, human, ai
+
+
+def test_checkpoint_paused_conversation_busy_returns_409(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from felops.services.message_service import ConversationBusy
+
+    async def _raise_paused(_command):
+        raise ConversationBusy(conversation_id="conv-paused", approval_id="apr_restart_1")
+
+    monkeypatch.setattr(app.state.container.message_service, "submit_message", _raise_paused)
+    resp = client.post(
+        "/workspaces/ws-1/conversations/conv-paused/messages",
+        headers=_headers("key-paused-409"),
+        json=_valid_payload(),
+    )
+    assert resp.status_code == 409
+    assert "apr_restart_1" in resp.json()["detail"]

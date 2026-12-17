@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from langchain_core.messages import HumanMessage
 
 from felops.domain.state import AgentState
+
+_ARABIC_SCRIPT_RE = re.compile(r"[\u0600-\u06FF]")
+_LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+# Match bare alphanumeric reference IDs (e.g., TRK8812, INV-2210, CASE-5512) so a
+# script-neutral ID follow-up does not flip an Arabic thread into English replies.
+_REFERENCE_ID_RE = re.compile(r"(?<!\w)#?[A-Za-z]{1,6}[-_#]?\d[\w-]*\b")
 
 
 def content_to_text(content: Any, *, separator: str = " ") -> str:
@@ -42,3 +49,22 @@ def latest_human_text(state: AgentState, *, separator: str = " ") -> str:
         if isinstance(message, HumanMessage):
             return content_to_text(message.content, separator=separator)
     return ""
+
+
+def is_arabic_conversation(state: AgentState) -> bool:
+    """Detect Arabic from the latest human turn, falling back to earlier turns.
+
+    A short script-neutral reply such as an order number (``#1042``) carries no
+    language signal, so earlier human turns decide before defaulting to English.
+    """
+    for message in reversed(state.messages):
+        if not isinstance(message, HumanMessage):
+            continue
+        text = content_to_text(message.content, separator="\n")
+        if _ARABIC_SCRIPT_RE.search(text):
+            return True
+        stripped_ids = _REFERENCE_ID_RE.sub("", text)
+        if _LATIN_LETTER_RE.search(stripped_ids):
+            return False
+    locale = state.locale.lower()
+    return locale == "ar" or locale.startswith("ar-")

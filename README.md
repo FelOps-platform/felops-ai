@@ -1,76 +1,217 @@
-# Felops AI
+# FelOps AI Service
 
-AI service for Felops customer-support agents. The backend owns auth, workspace config and channels. This repo handles the agent runtime: orchestration, retrieval, tool calls and approvals.
+Runtime service for **FelOps** customer-support agents — built with Python 3.12, FastAPI, LangGraph, LiteLLM, Qdrant, and BGE-M3 embeddings (TEI).
 
-The service is being built in phases. Everything below is what runs today, not the full design.
+The Backend owns authentication, workspaces, agent configs, credentials, and tool execution; this service handles **knowledge ingestion, bilingual retrieval, agent orchestration, policy enforcement, and real-time SSE streaming**.
 
-## What works now
+---
 
-Phase 0 foundations, tasks 0.1 to 0.10:
+## Features
 
-- **0.1 Repo skeleton and quality gates:** `domain/`, `ports/`, `services/`, `orchestrator/`, `adapters/`, `app/`, `api/` and `observability/`. CI runs `ruff check`, the import-linter architecture contracts (Design §5 layers and orchestrator boundaries) and `pytest` on `dev` and `main`.
-- **0.2 Docker Compose stack:** `api`, `postgres`, `qdrant`, `mock-backend`, and `tei-cpu`/`tei-gpu` with healthchecks, plus `make up`, `down`, `logs` and `reset`.
-- **0.3 Domain types:** `WorkspaceContext`, `NameSpace`, `AgentRef`, `AgentConfig`, `AgentState`, `EventEnvelope`, `MemoryItem`/`MemoryScope`, and the retrieval and tool value objects.
-- **0.4–0.6 All six port protocols and contract tests:** `LLMProvider`, `PromptStore`, `VectorStore`, `EmbeddingModel`, `Connector` and `MemoryStore`, verified against in-memory fakes in `tests/fakes/`.
-- **0.7 Real LLM and prompt adapters:** `LiteLLMProvider` (`src/felops/adapters/llm/litellm.py`) and `FilePromptStore` (`src/felops/adapters/prompts/file_store.py`) with templates in `prompts/platform/` (`default.md`, `router.md`, `responder.md`). `services/model_gateway.py` and `config/default.yaml` remain placeholders.
-- **0.8 & #148 Mock backend (`mocks/mock_backend/`) and `BackendConnector` (`src/felops/adapters/connector/backend.py`):** catalog endpoints (`GET /catalog`, `POST /catalog/push`), `POST /internal/workspaces/{workspace_id}/tools/call`, `agent_config` fixtures, KB file serving and a webhook sink. The AI service routes all tool execution through the Backend REST endpoint rather than talking directly to an MCP server.
-- **0.9 Walking skeleton graph and FastAPI shell:** `START -> router -> responder -> END` with `InMemorySaver` checkpointing and `make_thread_config`, initialized in the FastAPI lifespan via `app/container.py`. It exposes `GET /health` and emits a Phase 0 canned stub reply (`router` and `responder` do not call `LLMProvider` yet).
-- **0.10 Fixtures (`fixtures/`):** bilingual AR+EN KB documents (`fixtures/kb/`), 20 labelled Q&A pairs (`fixtures/qa/qa_seed.jsonl`) and 6 catalog tool entries (`fixtures/catalog/catalog.json`).
+- **Bilingual RAG (English & Arabic):** Dense semantic retrieval over **Qdrant** using **BAAI/bge-m3** embeddings via TEI, with citation metadata and strict workspace + agent namespace isolation.
+- **Multi-Format Knowledge Ingestion:** Asynchronous ingestion pipeline supporting **plain text / `.txt`**, **PDF** (CPU layout + optional Vision OCR), **DOCX**, and **Web URLs** (`trafilatura`), with SSRF guards and duplicate-source protection.
+- **Agent Orchestration & Guardrails:** LangGraph workflow (`guardrails_in → router → retriever / reasoner → tool_selector → policy_check → executor → responder`) supporting grounded Q&A, bounded multi-step tool loops, and human handoff triggers.
+- **Backend-Proxied Tool Execution & Policy:** Computes effective tools per sub-agent (`E_s = P_s ∩ S`), validates arguments against JSON Schema, executes tools through the Backend (`POST /internal/workspaces/{workspace_id}/tools/call`) with idempotency keys and bounded `202` polling, and enforces `requires_approval` fail-closed.
+- **Real-Time SSE Streaming:** Per-conversation event stream (`GET .../events`) with 10-field envelopes (`retrieval.completed`, `tool.started`, `tool.completed`, `message.delta`, `message.final`, `handoff.requested`, `job.completed`), `Last-Event-ID` replay, and `Idempotency-Key` deduplication.
+- **Dynamic Config & Catalog Sync:** Accepts per-request `agent_config`, validates configurations (`config:validate`), pulls the tool catalog on startup, and applies live updates via `PUT /catalog`.
+- **Retrieval Evaluation Harness:** Bilingual evaluation suite (`evals/retrieval`) measuring document and section `Recall@{1,3,5}` and `MRR` against committed baselines.
+- **Local Mock Stack:** Built-in `mock-backend` serving sample KB files, catalog tools, and simulated tool execution for offline and live local testing.
 
-Phase 1 RAG slice (`POST /messages`, `/knowledge-sources`, TEI embeddings, Qdrant vector store, ingestion, retriever, Graph v1, and `BackendConnector` against `mock-backend`) is implemented. Not built yet: SSE `/events` streaming, Tool Registry / Policy Engine / Executor graph integration, approval gates, and `MemoryStore` adapters.
+---
 
-## Run it
+## Quick Start
+
+### Prerequisites
+- Docker & Docker Compose
+- Python 3.12 + [`uv`](https://docs.astral.sh/uv/) (for local tests and evals)
+- An LLM API key (e.g. Groq, OpenAI, DeepSeek, Gemini via LiteLLM)
+
+### 1. Configure environment
 
 ```bash
-cp .env.example .env                # optional: app secrets (LLM__API_KEY) and host live-test URLs
-cp docker/.env.example docker/.env  # optional: customize Docker Compose ports/profiles/tags/tokens
-make up
-curl localhost:8000/health
+cp .env.example .env
+# Edit .env and set at least:
+#   LLM__PROVIDER=<provider>   (e.g. groq, deepseek, openai)
+#   LLM__MODEL=<model>
+#   LLM__API_KEY=<your-api-key>
 ```
 
-`make up` builds the images and waits for every container to report healthy. `make logs` follows the output, `make down` stops everything and `make reset` also drops the volumes.
+> Optional: copy `docker/.env.example` to `docker/.env` if you need to change ports, tokens, or the `gpu` TEI profile.
 
-The health check returns `{"status":"ok"}`.
-
-## Develop
-
-Python 3.12. Tests run offline and need no containers.
+### 2. Start the stack
 
 ```bash
-python -m venv .venv
-.venv/bin/pip install -e ".[dev]"   # or: uv sync --frozen --extra dev
-.venv/bin/pytest -m "not live"      # offline unit and contract tests (no API key needed)
-.venv/bin/ruff check .
-.venv/bin/lint-imports
+make up        # builds and starts api, postgres, qdrant, mock-backend, and tei-cpu
+# or: make up-gpu   (requires nvidia-container-toolkit)
+```
+
+Wait for healthy status (first run downloads `BAAI/bge-m3` into the `teidata` volume). Check health:
+
+```bash
+curl http://localhost:8000/health
+# {"status":"ok"}
+```
+
+Useful stack commands: `make logs` (tail logs), `make down` (stop containers), `make reset` (stop and **delete** volumes).
+
+---
+
+## How to Use
+
+All workspace routes and `PUT /catalog` require `Authorization: Bearer <AUTH__BACKEND_IDENTITY_TOKEN>` (default in Compose: `dev_backend_token`).
+
+### 1. Ingest a knowledge source
+
+```bash
+curl -X POST http://localhost:8000/workspaces/ws_demo/knowledge-sources \
+  -H "Authorization: Bearer dev_backend_token" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "source_id": 1,
+    "agent_id": "agent_1",
+    "type": "txt",
+    "ref": "http://mock-backend:8080/files/en/shipping-delivery.txt",
+    "name": "shipping-delivery.txt"
+  }'
+```
+
+Poll ingestion status until `status` is `"ready"`:
+
+```bash
+curl http://localhost:8000/workspaces/ws_demo/knowledge-sources/1 \
+  -H "Authorization: Bearer dev_backend_token"
+```
+
+### 2. Stream events and send a customer message
+
+In terminal 1, open the SSE stream:
+
+```bash
+curl -N http://localhost:8000/workspaces/ws_demo/conversations/conv_1/events \
+  -H "Authorization: Bearer dev_backend_token"
+```
+
+In terminal 2, send a message with an `Idempotency-Key` and per-request `agent_config`:
+
+```bash
+curl -X POST http://localhost:8000/workspaces/ws_demo/conversations/conv_1/messages \
+  -H "Authorization: Bearer dev_backend_token" \
+  -H "Idempotency-Key: msg-001" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "agent_id": "agent_1",
+    "channel": "widget",
+    "sender": {"id": "user_1", "name": "Sara"},
+    "content": "How much is shipping under AED 250, and where is my order #1042?",
+    "locale": "en",
+    "agent_config": {
+      "name": "Support Agent",
+      "description": "Customer support",
+      "instructions": {
+        "role": "Help customers with shipping and orders.",
+        "language_constraints": "Reply in English or Arabic.",
+        "response_format": "Concise and accurate."
+      },
+      "tools": [{"tool_id": "lookup_order", "requires_approval": false}],
+      "sub_agents": ["customer_support"]
+    }
+  }'
+```
+
+### 3. Validate agent config & sync catalog
+
+```bash
+# Validate agent config and inspect derived effective_tools
+curl -X POST http://localhost:8000/workspaces/ws_demo/agents/agent_1/config:validate \
+  -H "Authorization: Bearer dev_backend_token" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "agent_config": {
+      "name": "Support Agent",
+      "instructions": {
+        "role": "Help customers with shipping and orders.",
+        "language_constraints": "Reply in English or Arabic.",
+        "response_format": "Concise and accurate."
+      },
+      "tools": [{"tool_id": "lookup_order", "requires_approval": false}],
+      "sub_agents": ["customer_support"]
+    }
+  }'
+
+# Push a catalog snapshot
+curl -X PUT http://localhost:8000/catalog \
+  -H "Authorization: Bearer dev_backend_token" \
+  -H "Content-Type: application/json" \
+  -d @fixtures/catalog/catalog.json
+```
+
+---
+
+## API Endpoints
+
+| Method & Path | Purpose |
+| --- | --- |
+| `GET /health` | Liveness probe (public) |
+| `POST /workspaces/{workspace_id}/knowledge-sources` | Queue async ingestion for `txt`, `text`, `pdf`, `docx`, or `url` (`202`) |
+| `GET /workspaces/{workspace_id}/knowledge-sources/{source_id}` | Check ingestion `status`, `chunks`, and `error` |
+| `POST /workspaces/{workspace_id}/agents/{agent_id}/config:validate` | Validate `agent_config` and return `effective_tools` per sub-agent |
+| `POST /workspaces/{workspace_id}/conversations/{conversation_id}/messages` | Submit a message asynchronously (`202` + `job_id`, requires `Idempotency-Key`) |
+| `GET /workspaces/{workspace_id}/conversations/{conversation_id}/events` | Stream per-conversation SSE events (supports `Last-Event-ID`) |
+| `PUT /catalog` | Replace the active tool catalog snapshot |
+
+---
+
+## Local Development & Verification
+
+```bash
+# Install dependencies (Python 3.12)
+uv sync --frozen --extra dev
+
+# Static quality gates (style, layer boundaries, agent harness, compose)
+uv run ruff check .
+uv run lint-imports
+bash bin/check-agent-workflow.sh
 docker compose -f docker/docker-compose.yml --env-file /dev/null config --quiet
+
+# Offline tests (no containers or LLM key required)
+uv run pytest -m "not live"
+
+# Live tests & retrieval evals (requires `make up` + LLM__API_KEY in .env)
+EMBEDDING__URL=http://localhost:8081 VECTOR__URL=http://localhost:6333 \
+  uv run pytest -m live
+
+EMBEDDING__URL=http://localhost:8081 VECTOR__URL=http://localhost:6333 \
+  uv run python -m evals.retrieval compare --baseline evals/baselines/retrieval_dense_v0.json
 ```
 
-## Layout
+---
 
-```
+## Project Layout
+
+```text
 src/felops/
-  domain/         pure types, no I/O
-  ports/          protocols, the swap points
-  services/       module logic
-  orchestrator/   LangGraph graph and nodes
-  adapters/       vendor code
-  app/            composition root
-  api/            FastAPI transport
-  observability/  tracing and metrics (Phase 0 placeholder)
-docker/           Dockerfile, docker-compose.yml and Docker env template
-config/           default settings and subagent config
-prompts/          platform and customer-support prompt templates
-fixtures/         KB, Q&A and catalog fixtures
-mocks/            mock backend server (catalog, fixtures, files, tools/call, webhooks)
-tests/
-  unit/           adapters, api, domain, mocks, orchestrator and ports tests
-  fakes/          in-memory stubs for contract tests
+  domain/         Pure types and invariants (no I/O)
+  ports/          Protocol interfaces for swappable adapters
+  services/       Ingestion, retrieval, tool registry, executor, policy, events
+  orchestrator/   LangGraph workflow, routing, and graph nodes
+  adapters/       LiteLLM, TEI, Qdrant, file prompts, parsers, Backend connector
+  app/            Settings and dependency container
+  api/            FastAPI routes, auth dependencies, and schemas
+config/           Default YAML settings and sub-agent manifests
+prompts/          File-backed prompt templates
+fixtures/         Bilingual EN/AR KB docs, Q&A seed, and sample catalog
+mocks/            Local mock backend (catalog, files, tools/call, webhooks)
+evals/            Bilingual retrieval evaluation harness and baselines
+tests/            Unit, contract, and live integration suites
+docs/             Architecture, API contract, ADRs, execution plan, and project context
 ```
 
-## Docs
+---
 
-- [Design and architecture](docs/new_version/ai_system_design_and_architecture.md)
-- [Execution plan](docs/new_version/Felops%20AI%20Repo%20%E2%80%94%20Execution%20Plan.md)
-- [AI service contract](docs/new_version/ai-service-contract.md)
+## Documentation
 
-The design doc has the full architecture. This file only tracks what runs.
+- [Project Context & Verified State](docs/project-context.md)
+- [Architecture & System Design](docs/new_version/ai_system_design_and_architecture.md)
+- [AI Service ↔ Backend Contract](docs/new_version/ai-service-contract.md)
+- [Execution Plan](docs/new_version/Felops%20AI%20Repo%20%E2%80%94%20Execution%20Plan.md)
+- [Architecture Decision Records (ADRs)](docs/adr/README.md)

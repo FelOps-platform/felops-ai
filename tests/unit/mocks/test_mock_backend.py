@@ -242,6 +242,106 @@ def test_get_file_serves_en_and_ar_kb_documents(client: TestClient) -> None:
     assert "250" in ar_resp.text
 
 
+def test_get_file_serves_en_and_ar_pdf_fixtures_as_application_pdf(client: TestClient) -> None:
+    for path in ("/files/en/sample-policy.pdf", "/files/ar/sample-policy.ar.pdf"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == "application/pdf"
+        assert resp.content.startswith(b"%PDF-")
+
+
+def test_get_file_serves_en_and_ar_docx_fixtures_with_docx_media_type(client: TestClient) -> None:
+    expected_ct = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    for path in ("/files/en/sample-policy.docx", "/files/ar/sample-policy.ar.docx"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == expected_ct
+        assert resp.content.startswith(b"PK\x03\x04")
+
+
+def test_get_file_serves_en_and_ar_html_fixtures_as_utf8_html(client: TestClient) -> None:
+    en_resp = client.get("/files/en/sample-page.html")
+    assert en_resp.status_code == 200
+    assert en_resp.headers["content-type"] == "text/html; charset=utf-8"
+    assert "Returns &amp; Refunds Policy" in en_resp.text
+
+    ar_resp = client.get("/files/ar/sample-page.ar.html")
+    assert ar_resp.status_code == 200
+    assert ar_resp.headers["content-type"] == "text/html; charset=utf-8"
+    assert "سياسة الشحن والتوصيل" in ar_resp.text
+
+    null_resp = client.get("/files/en/sample-page.html%00.txt")
+    assert null_resp.status_code == 404
+
+    with TestClient(create_app(MockBackendConfig(kb_dir=None))) as default_client:
+        assert default_client.get("/files/en/sample-page.html").status_code == 200
+
+
+def test_get_file_serves_htm_fixture_as_utf8_html(tmp_path: Path) -> None:
+    kb_dir = tmp_path / "kb"
+    (kb_dir / "en").mkdir(parents=True)
+    (kb_dir / "en" / "help.htm").write_text("<h1>Help</h1>", encoding="utf-8")
+    with TestClient(create_app(MockBackendConfig(kb_dir=kb_dir))) as local_client:
+        resp = local_client.get("/files/en/help.htm")
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == "text/html; charset=utf-8"
+
+
+def test_get_file_serves_docx_and_binary_files_without_utf8_decoding(tmp_path: Path) -> None:
+    kb_dir = tmp_path / "kb"
+    (kb_dir / "en").mkdir(parents=True)
+    docx_bytes = b"PK\x03\x04\xff\xfe\x00\x01binary-docx"
+    raw_bytes = b"\x80\x81\x82\xff\x00"
+    (kb_dir / "en" / "guide.docx").write_bytes(docx_bytes)
+    (kb_dir / "en" / "blob.bin").write_bytes(raw_bytes)
+
+    app = create_app(MockBackendConfig(kb_dir=kb_dir))
+    with TestClient(app) as local_client:
+        docx_resp = local_client.get("/files/en/guide.docx")
+        assert docx_resp.status_code == 200
+        assert (
+            docx_resp.headers["content-type"]
+            == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+        assert docx_resp.content == docx_bytes
+
+        bin_resp = local_client.get("/files/en/blob.bin")
+        assert bin_resp.status_code == 200
+        assert bin_resp.headers["content-type"] == "application/octet-stream"
+        assert bin_resp.content == raw_bytes
+
+
+def test_list_files_derives_type_from_filename_suffix(tmp_path: Path) -> None:
+    kb_dir = tmp_path / "kb"
+    kb_dir.mkdir(parents=True)
+    (kb_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "documents": [
+                    {
+                        "doc_id": "mixed",
+                        "title_en": "Mixed EN",
+                        "title_ar": "Mixed AR",
+                        "en_path": "kb/en/manual.pdf",
+                        "ar_path": "kb/ar/manual.ar.docx",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    app = create_app(MockBackendConfig(kb_dir=kb_dir))
+    with TestClient(app) as local_client:
+        resp = local_client.get("/files")
+        assert resp.status_code == 200
+        files = resp.json()["files"]
+        assert [(entry["locale"], entry["type"]) for entry in files] == [
+            ("en", "pdf"),
+            ("ar", "docx"),
+        ]
+
+
 def test_get_file_rejects_unknown_locale_missing_file_and_traversal(client: TestClient) -> None:
     assert client.get("/files/fr/shipping-delivery.txt").status_code == 404
     assert client.get("/files/en/does-not-exist.txt").status_code == 404
@@ -318,14 +418,14 @@ def test_webhook_sink_accepts_ingestion_status(client: TestClient) -> None:
         agent_id=34,
         conversation_id=None,
         job_id=None,
-        data={"status": "completed", "source_id": "src-1"},
+        data={"status": "completed", "source_id": 101},
     )
     response = client.post("/webhooks/ai", json=event, headers=_AI_AUTH_HEADERS)
 
     assert response.status_code == 202
-    assert (
-        client.get("/webhooks/ai?type=ingestion.status").json()[0]["data"]["status"] == "completed"
-    )
+    saved = client.get("/webhooks/ai?type=ingestion.status").json()[0]
+    assert saved["data"] == {"status": "completed", "source_id": 101}
+    assert type(saved["data"]["source_id"]) is int
 
 
 def test_webhook_sink_accepts_usage_recorded(client: TestClient) -> None:
@@ -670,8 +770,19 @@ def test_tool_call_isolates_workspaces_and_disconnected_connectors() -> None:
     assert disconnected.json()["data"]["execution"]["error"]["code"] == "connector_not_connected"
 
 
-def test_tool_call_replays_side_effecting_key_while_reads_run_live() -> None:
-    app = create_app(MockBackendConfig(ai_identity_token=_TEST_AI_TOKEN))
+def test_tool_call_replays_idempotency_key_for_reads_and_writes_scoped_by_workspace() -> None:
+    app = create_app(
+        MockBackendConfig(
+            ai_identity_token=_TEST_AI_TOKEN,
+            failures={
+                "create_case": {
+                    "code": "PROVIDER_ERROR",
+                    "message": "Salesforce 503",
+                    "retryable": True,
+                }
+            },
+        )
+    )
     with TestClient(app) as test_client:
         write_payload = _tool_call_body(
             connectorId="shopify",
@@ -695,6 +806,7 @@ def test_tool_call_replays_side_effecting_key_while_reads_run_live() -> None:
             headers=_AI_AUTH_HEADERS,
         ).json()
 
+        # Contract §4.3: terminal duplicates replay for read-only calls too.
         read_1 = test_client.post(
             "/internal/workspaces/ws-1/tools/call",
             json=_tool_call_body(
@@ -702,10 +814,46 @@ def test_tool_call_replays_side_effecting_key_while_reads_run_live() -> None:
             ),
             headers=_AI_AUTH_HEADERS,
         ).json()
-        read_2 = test_client.post(
+        read_replay = test_client.post(
             "/internal/workspaces/ws-1/tools/call",
             json=_tool_call_body(
                 arguments={"order_number": "#9999"}, idempotencyKey="idem-read-same"
+            ),
+            headers=_AI_AUTH_HEADERS,
+        ).json()
+        read_fresh = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                arguments={"order_number": "#9999"}, idempotencyKey="idem-read-fresh"
+            ),
+            headers=_AI_AUTH_HEADERS,
+        ).json()
+        read_other_ws = test_client.post(
+            "/internal/workspaces/ws-2/tools/call",
+            json=_tool_call_body(
+                arguments={"order_number": "#9999"}, idempotencyKey="idem-read-same"
+            ),
+            headers=_AI_AUTH_HEADERS,
+        ).json()
+
+        # Terminal failed executions also replay for the same (workspace_id, idempotencyKey).
+        fail_1 = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                connectorId="salesforce",
+                toolId="create_case",
+                arguments={"subject": "hi"},
+                idempotencyKey="idem-fail-replay",
+            ),
+            headers=_AI_AUTH_HEADERS,
+        ).json()
+        fail_2 = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                connectorId="salesforce",
+                toolId="create_case",
+                arguments={"subject": "changed"},
+                idempotencyKey="idem-fail-replay",
             ),
             headers=_AI_AUTH_HEADERS,
         ).json()
@@ -713,8 +861,12 @@ def test_tool_call_replays_side_effecting_key_while_reads_run_live() -> None:
     assert second_write == first_write
     assert other_ws_write["data"]["execution"]["result"]["order_number"] == "#9999"
     assert read_1["data"]["execution"]["result"]["tracking_number"] == "TRK8812"
-    assert read_2["data"]["execution"]["result"]["order_number"] == "#9999"
-    assert read_1["data"]["execution"]["id"] != read_2["data"]["execution"]["id"]
+    assert read_replay == read_1
+    assert read_fresh["data"]["execution"]["result"]["order_number"] == "#9999"
+    assert read_fresh["data"]["execution"]["id"] != read_1["data"]["execution"]["id"]
+    assert read_other_ws["data"]["execution"]["result"]["order_number"] == "#9999"
+    assert fail_1["data"]["execution"]["status"] == "failed"
+    assert fail_2 == fail_1
 
 
 def test_tool_call_handles_running_failures_connector_mismatch_and_preview_rules() -> None:
@@ -796,3 +948,31 @@ def test_tool_call_handles_running_failures_connector_mismatch_and_preview_rules
     assert mismatch.json()["data"]["execution"]["error"]["code"] == "invalid_connector"
     assert preview_read.status_code == 200
     assert preview_write.status_code == 400
+
+
+def test_tool_call_lookup_order_accepts_order_number_without_hash() -> None:
+    app = create_app(MockBackendConfig(ai_identity_token=_TEST_AI_TOKEN))
+    with TestClient(app) as test_client:
+        response = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                arguments={"order_number": "1042"}, idempotencyKey="idem-no-hash"
+            ),
+            headers=_AI_AUTH_HEADERS,
+        )
+        double_hash = test_client.post(
+            "/internal/workspaces/ws-1/tools/call",
+            json=_tool_call_body(
+                arguments={"order_number": "##1042"}, idempotencyKey="idem-double-hash"
+            ),
+            headers=_AI_AUTH_HEADERS,
+        )
+    assert response.status_code == 200
+    execution = response.json()["data"]["execution"]
+    assert execution["status"] == "succeeded"
+    assert execution["result"]["tracking_number"] == "TRK8812"
+    assert double_hash.status_code == 200
+    double_exec = double_hash.json()["data"]["execution"]
+    assert double_exec["status"] == "succeeded"
+    assert "tracking_number" not in double_exec["result"]
+    assert double_exec["result"]["order_number"] == "##1042"

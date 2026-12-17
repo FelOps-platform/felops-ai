@@ -86,8 +86,9 @@ flowchart LR
 | Concern | Mechanism |
 |---|---|
 | `workspace_id` propagation | Set once at ingress by the `get_workspace_context()` dependency (`/workspaces/{workspace_id}/` path parameter) into a `WorkspaceContext` contextvar. Copied into graph state, the background-task context, Backend tool calls, log and trace baggage. Resume runs read it from their own request, and startup recovery rebuilds it from the job row. Repositories require it as a non-optional argument. |
-| Knowledge namespaces | `NameSpace(workspace_id, agent_id, source_id)`. Knowledge is agent-level and shared by all of the agent's sub-agents. A source belongs to exactly one agent. Default: shared collection per embedding model with indexed `workspace_id` payload. Workspace scoping is derived exclusively from `NameSpace.workspace_id`; `workspace_id` is not a filter key and is never duplicated into `Filter`. Enterprise tier: dedicated collection. |
-| Model config | `ModelPolicy` per workspace: allowed providers, tier-to-model map, local-only flag for sensitive data, monthly budget cap. The UI's "Model: Automatic (by plan)" is the default tier map. |
+| Knowledge namespaces | `NameSpace(workspace_id, agent_id, source_id)`. The Backend assigns each source's integer ID; the AI Service normalizes it to a string internally. Knowledge is agent-level and shared by all of the agent's sub-agents. A source belongs to exactly one agent. Default: shared collection per embedding model with indexed `workspace_id` payload. Workspace scoping is derived exclusively from `NameSpace.workspace_id`; `workspace_id` is not a filter key and is never duplicated into `Filter`. Enterprise tier: dedicated collection. |
+| Extracted document images | `ImageStore` scopes persisted document images by `(workspace_id, source_id)` with logical `local:///{workspace_id}/{source_id}/{image_id}.{ext}` keys and non-symlink path containment. V1 ships an interim local-disk adapter (`LocalFileImageStore`) expected to swap to object storage (cloud S3 / self-hosted MinIO) or Postgres behind the same port ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)). |
+| Model config | `ModelPolicy` per workspace: allowed providers, tier-to-model map, local-only flag for sensitive data, monthly budget cap. The UI's "Model: Automatic (by plan)" is the default tier map. Ingestion Vision OCR/caption egress (`ingestion.vision` via `LiteLLMVisionClient`) is separate from chat `ModelGateway` and does not yet enforce workspace `ModelPolicy`; `local-only` workspaces require a self-hosted `api_base` (or a future ingestion `ModelPolicy` check) before enabling Vision ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)). |
 | Prompts | File-backed templates in the repo (`prompts/`), versioned in Git with content-hash versions. Resolution order: sub-agent template (`prompts/<sub_agent_id>/<name>.md`) > platform default (`prompts/platform/<name>.md`). Prompts are never workspace-scoped; per-agent customization comes exclusively from `agent_config.instructions` injected at run time via the wizard block. |
 | Agent scope | `AgentRef(agent_id, sub_agent_id, audience)` is resolved at ingress and pinned in graph state, checkpoint, events and usage records. V1: `sub_agent_id` is always `customer_support`, audience `external`. |
 | State | Checkpoint `thread_id = {workspace_id}:{conversation_id}`. Cache keys are prefixed by workspace. |
@@ -107,7 +108,7 @@ flowchart LR
 | Lexical (BM25) | Qdrant sparse vectors, IDF modifier | Keyword leg of hybrid | Avoids a separate search cluster |
 | Embedding | BGE-M3 served by external Hugging Face Text Embeddings Inference (TEI) over async HTTP; OpenAI-compatible adapter as alternate | Multilingual dense vectors | Strong Arabic and English, 8k context. Inference runs in a separate TEI service; the application calls it asynchronously over HTTP, keeping the API event loop unblocked. |
 | Reranker | bge-reranker-v2-m3; Cohere Rerank adapter | Cross-encoder rerank | Same multilingual coverage, local option. Runs in the same thread pool. |
-| Parsing | Docling or Unstructured (PDF/DOCX/TXT), trafilatura (web) | Ingestion extraction | Layout-aware, Arabic-safe |
+| Parsing | `pdfplumber` + `pypdfium2` + external Vision LLM (`LiteLLMVisionClient`) for PDF (`LightweightPdfParser`, Part 1 `#152`), `python-docx` + `lxml` + `Pillow` + optional `LiteLLMVisionClient` for DOCX (`LightweightDocxParser`, Part 2 `#156`), and `trafilatura` for web URLs (`TrafilaturaUrlParser`, Task 2.8); pluggable behind `DocumentParser` | Ingestion extraction | Permissive CPU-only V1 with direct Arabic/EN DOCX and web URL Markdown extraction plus Arabic/scanned Vision OCR; Docling and heavier parsers remain swappable via config ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)) |
 | Job runner | asyncio background tasks, Postgres `jobs` table | Async plans and ingestion | No broker needed at dev scale. Job state survives restarts. |
 | Events | Postgres `events` table + in-process bus | Ordered per-conversation events, SSE and replay | One less service. `seq` gives ordering and `Last-Event-ID` replay. |
 | State store | PostgreSQL | Checkpoints, traces, events, jobs, idempotency ledger, catalog copy | One transactional store for graph state and ledger |
@@ -131,7 +132,7 @@ Modules marked **(§5)** implement a Protocol shown in §5. Their remaining meth
 | **Tool Registry** | Holds the system catalog copy and computes each sub-agent's effective tool set from the request's `agent_config` (§4.1). Per tool: description, input schema (`parameters`), `result_summary` and `effect_summary` templates, `connector_id`, version, `deprecated`. `requires_approval` is the user's setting, sent in `agent_config`; the AI repo adds no policy floor. **Per-sub-agent seam: effective tool set (§4.2).** | `apply_catalog(snapshot)`, `effective_for(agent_ref, agent_config)`, `get(tool_id)`, `validate_args(call)`, `recompute(agent_config)` | Single definition feeds planner, policy and executor. Sub-agent sets cannot drift from the user's selection. | Sub-Agent Registry, Policy Engine, Executor, backend catalog push |
 | **Backend Tool Connector** | Calls `POST /internal/workspaces/{workspace_id}/tools/call` with `AI_IDENTITY_TOKEN`, omits `conversationId` for preview reads, and polls bounded `202 running` responses. Never handles credentials. A call to a disconnected connector returns `connector_not_connected`. | `call(request: ToolCallRequest, ctx: WorkspaceContext) -> ToolResult` · adapts `Connector` (§5) | Tool transport and backend contract are decoupled from orchestration. | Executor, Backend REST API (`tools/call`) |
 | **Executor** | Runs authorized calls with an idempotency key. Backend handles transient provider errors and retries; emits `tool.*` events. | `execute(call) -> ToolOutcome`, `ledger.get(key)` | No duplicate executions on redelivery. | Tool Registry, Backend Tool Connector, Postgres |
-| **Policy Engine** | Returns `allow`, `require_approval` or `deny` from allowlist (the active sub-agent's effective tool set), the tool's `requires_approval` flag (the user's setting), args (e.g. amount), actor. The AI repo adds no risk classification. | `evaluate(call, ctx) -> Decision` | Governance in one auditable place. Last line of defense against out-of-set calls. | Tool Registry, Executor, approval gate |
+| **Policy Engine** | Returns `allow`, `require_approval` or `deny` from allowlist (the active sub-agent's effective tool set), the tool's `requires_approval` flag (the user's setting), args (e.g. amount), actor. The AI repo adds no risk classification. | `evaluate(call, agent_ref, agent_config) -> Decision` | Governance in one auditable place. Last line of defense against out-of-set calls. | Tool Registry, Executor, approval gate |
 | **Memory** | Short-term window plus rolling summary. Long-term customer facts, workspace-scoped. | `read(scope, q)`, `write(scope, items)`, `summarize(thread)` · `MemoryStore` (§5) | Context continuity across turns and channels at bounded token cost. | Conversation Manager, Retriever, Embedding |
 | **Conversation Manager** | Thread state and mode: Active / Assistance requested / Human control / Closed. Message ordering, job-to-thread mapping. Holds `Thread.active_sub_agent_id` (V1: constant). | `append(msg)`, `set_mode(mode, actor)`, `get_thread(id)` | Agent is silenced under human control and resumes cleanly. Thread ownership is ready for sub-agent pinning. | Orchestrator, Memory, API layer |
 | **Ingestion Pipeline** | Fetch, parse, clean, chunk, embed, upsert. Files come from a presigned S3 URL. Status machine, content-hash dedupe. | `ingest(source)`, `retry(source_id, ref?)`, `delete(source_id)`, `purge(agent_id)`, `status(source_id)` | Idempotent, resumable, per-source failure isolation. | Parsers, Embedding, VectorStore, backend webhook |
@@ -254,6 +255,20 @@ class SubAgentRegistry(Protocol):     # file manifests (V1) | db-backed (later)
 
 class SubAgentResolver(Protocol):     # static (V1) | channel_audience (later)
     def resolve(self, req: ResolveRequest, ctx: WorkspaceContext) -> AgentRef: ...  # agent_id, channel, thread -> AgentRef
+
+class SourceFetcher(Protocol):        # SSRF-safe HTTP/S3 binary & text fetcher (HttpSourceFetcher)
+    async def fetch(self, ref: str, *, source_type: SourceType = SourceType.TXT) -> bytes: ...
+
+class DocumentParser(Protocol):       # LightweightPdfParser, LightweightDocxParser, TrafilaturaUrlParser (V1) | Docling (later)
+    async def parse(self, raw: bytes, *, source: IngestionSource) -> ParsedDocument: ...
+
+class VisionClient(Protocol):         # external or self-hosted multimodal VLM (LiteLLMVisionClient)
+    async def describe_image(self, image_bytes: bytes, *, mime_type: str = "image/png", context_hint: str | None = None) -> str: ...
+    async def ocr_page_to_markdown(self, page_image_bytes: bytes, *, mime_type: str = "image/png", language_hint: str | None = None) -> str: ...
+
+class ImageStore(Protocol):           # local disk (V1 interim) | S3 / MinIO / Postgres (production)
+    async def save(self, *, workspace_id: str, source_id: str, image_id: str, data: bytes, mime_type: str = "image/png") -> str: ...
+    async def delete_source(self, *, workspace_id: str, source_id: str) -> int: ...
 ```
 
 ### 5.2 Selection by config
@@ -278,6 +293,9 @@ sub_agents: {enabled: [customer_support], resolver: static}
 | Tools | Backend REST (`BackendConnector`) | per-tool `connector_id` |
 | Memory | postgres, redis | `memory.backend` |
 | Sub-agents and resolver | file manifests, static (V1); db manifests, channel_audience (later) | `sub_agents.enabled`, `sub_agents.resolver` |
+| Ingestion parser | Lightweight CPU PDF (`LightweightPdfParser`: `pdfplumber` + `pypdfium2`), DOCX (`LightweightDocxParser`: `python-docx` + `lxml` + `Pillow`), and web URL (`TrafilaturaUrlParser`: `trafilatura`) in V1; Docling (later) | `ingestion.pdf`, `ingestion.docx`, `ingestion.url` |
+| Vision OCR | LiteLLM multimodal (`LiteLLMVisionClient`, external or self-hosted `api_base`) | `ingestion.vision` |
+| Image store | Local filesystem (`LocalFileImageStore`, V1 interim); S3 / MinIO / Postgres (later) | `ingestion.image_store` |
 
 ### 5.3 Design patterns
 
@@ -310,6 +328,8 @@ class AgentState(TypedDict):
     retrieved_context: list[RetrievedChunk]
     tool_calls: list[ToolCall]            # proposed + executed, with params_hash; idem_key on every call
     pending_approvals: list[Approval]
+    active_approval_id: str | None
+    approved_by: str | None
     execution_trace: Annotated[list[TraceEvent], operator.add]
     confidence: float
     handoff: HandoffReason | None
@@ -326,7 +346,8 @@ class AgentState(TypedDict):
 | `reasoner` | Model Gateway (persona for `sub_agent_id`) | draft, `confidence`, next action |
 | `tool_selector` | Tool Registry `effective_for(agent_ref)` | `tool_calls` (args validated) |
 | `policy_check` | Policy Engine (allowlist = sub-agent's effective set) | decision per call |
-| `approval_gate` | `interrupt()` | `pending_approvals` |
+| `approval_request` | Tool Registry (`get`, `effective_for` guard), deterministic `effect_summary` template | `pending_approvals` (`PENDING`), `active_approval_id`, holding `messages` + `approval.required` / `message.final` ([ADR-0009](../adr/ADR-0009-two-node-approval-gate-interrupt.md)) |
+| `approval_gate` | `interrupt()`, Tool Registry (`effective_for`, `validate_args` on resume) | `pending_approvals` (resolved), `approved_by`, `approval.resolved`, refreshed `agent_config` / `effective_tools` |
 | `executor` | Executor | `tool_calls[].outcome` |
 | `responder` | Model Gateway, Prompt Registry | final message |
 | `memory_writer` | Memory | long-term facts, thread summary |
@@ -352,10 +373,12 @@ flowchart TD
   RE -->|"answer ready (confidence < τ sets handoff=low_confidence)"| RS
   TS --> PC[policy_check]
   PC -->|allow| EX[executor]
-  PC -->|require_approval| AG[approval_gate]
+  PC -->|require_approval| AR[approval_request]
   PC -->|deny| RS
+  AR -->|"pending approval saved"| AG[approval_gate]
+  AR -->|"precondition guard failed"| RS
   AG -->|approved| EX
-  AG -->|"rejected / expired"| RS
+  AG -->|"rejected / expired / revoked / tampered"| RS
   EX -->|"succeeded, steps remain"| PL
   EX -->|"succeeded, plan done"| RS
   EX -->|"failed (handoff=tool_failed)"| RS
@@ -378,15 +401,16 @@ flowchart TD
 | reasoner → tool_selector / responder | model requests a tool / answer ready |
 | reasoner → responder (`handoff=low_confidence`) | `confidence < τ` (per-agent) |
 | tool_selector → policy_check | always, one pass per call |
-| policy_check → executor / approval_gate / responder | allow / approval required / deny |
-| approval_gate → executor / responder | approved / rejected, expired, revoked authority, or tool removed from the effective set |
+| policy_check → executor / approval_request / responder | allow / approval required / deny |
+| approval_request → approval_gate / responder | pending approval committed / fail-closed precondition guard (e.g., catalog removal/deprecation race or missing state) |
+| approval_gate → executor / responder | approved & verified / rejected, expired, tampered params, revoked authority, or tool removed from the effective set |
 | executor → planner / responder | succeeded with steps left / plan done |
 | executor → responder (`handoff=tool_failed`) | execution failed |
 | responder → guardrails(out) → memory_writer → END | pass. On violation: regenerate once, then fixed safe fallback. |
 
 ### 6.5 Conditional routing
 
-1. **Approval pause and resume.** `policy_check` returns `require_approval`. `approval_gate` persists an immutable params snapshot, emits `approval.required`, and calls `interrupt()`. The job becomes `waiting_approval` and the run's background task ends. `POST /workspaces/{workspace_id}/approvals/{id}/decision` carries the current `agent_config` and starts a new background task that replaces the run's copy with it and resumes the thread with `Command(resume={decision, approver_id})`. On resume the gate checks `params_hash`, TTL and that the tool is still in the sub-agent's effective tool set before routing to `executor`.
+1. **Approval pause and resume ([ADR-0009](../adr/ADR-0009-two-node-approval-gate-interrupt.md)).** `policy_check` returns `require_approval` and routes to `approval_request`, which verifies its fail-closed preconditions, persists an immutable params snapshot, renders `effect_summary` from a deterministic template, emits `approval.required` and the localized holding `message.final`, and commits to the checkpointer once before handing off to `approval_gate`. `approval_gate` then calls `interrupt()` with zero pre-interrupt side effects so replay on `Command(resume=...)` never duplicates `approval.required` or resets TTL. The job becomes `waiting_approval` and locks the conversation. On resume (`POST /workspaces/{workspace_id}/approvals/{id}/decision`, Task 3.4, passing fresh `agent_config` and `Command(resume={decision, approver_id, ...})`), `approval_gate` verifies `decision`, `approver_id`, TTL, `params_hash`, and resume-time `agent_config` / effective tool set `E_s` / catalog / schema before emitting `approval.resolved` and routing to `executor` or `responder`.
 2. **Tool execution failure.** When the Backend returns a failure status (exhausted retries, provider error, or verification failure on the Backend), route to `responder` with `handoff=tool_failed`. Conversation mode becomes Assistance requested. The agent never claims success.
 3. **Low confidence.** `confidence < τ`, or a retrieval miss on a policy-sensitive topic, routes to `responder` with a handoff message. A human takes over with the plan, retrieved context and actions already taken attached.
 
@@ -437,7 +461,7 @@ In every path below, `{workspace_id}` is the workspace id, and `{id}` under `/ag
 | POST | `/workspaces/{workspace_id}/agents/{id}/preview` | `{message, agent_config}`; tools with a non-null `effect_summary` are mocked, tools with `effect_summary: null` run live | SSE stream | stream |
 | PUT | `/catalog` | `{tools[]}`, the full catalog (§4.3) | `{applied}` | no |
 | GET | `/catalog` | n/a (`?full=true` returns the tools) | `{tools[]}` | no |
-| POST | `/workspaces/{workspace_id}/knowledge-sources` | `{agent_id, type: url\|text\|txt\|pdf\|docx, ref, name}`. `ref` is a presigned S3 URL for files. No source id is sent: the AI repo creates it and the backend stores it. | `202 {source_id, status: processing}` | yes |
+| POST | `/workspaces/{workspace_id}/knowledge-sources` | `{source_id, agent_id, type: url\|text\|txt\|pdf\|docx, ref, name}`. `source_id` is a positive integer assigned by the Backend; `ref` is a presigned S3 URL for files. | `202 {source_id, status: processing}` (same integer) | yes |
 | GET | `/workspaces/{workspace_id}/knowledge-sources/{id}` | n/a | `{status, chunks, error?}` | no |
 | POST | `/workspaces/{workspace_id}/knowledge-sources/{id}/retry` | `{ref?}` (a fresh URL if the old one expired) | `202` | yes |
 | DELETE | `/workspaces/{workspace_id}/knowledge-sources/{id}` | n/a | `204` (purges vectors) | no |
@@ -471,11 +495,11 @@ Envelope: `{event_id, seq, ts, type, workspace_id, agent_id, sub_agent_id, conve
 | `config.warning` | tool registry | code (`unknown_tool` \| `tool_removed`), tool_ids[] |
 | `tool.started` | executor | call_id, tool_id, tool_version, action, integration, params_summary |
 | `tool.completed` | executor | call_id, status, result_summary, initiated_by (`auto` \| member id) |
-| `approval.required` | approval_gate | approval_id, action, integration, params, params_hash, effect_summary, expires_at |
+| `approval.required` | approval_request | approval_id, action, integration, params, params_hash, effect_summary, expires_at |
 | `approval.resolved` | approval_gate | approval_id, decision, approver_id |
 | `handoff.requested` | responder | reason |
 | `message.delta` | responder | text |
-| `message.final` | responder | message_id, text, citations[] |
+| `message.final` | responder, approval_request (holding reply) | message_id, text, citations[] |
 | `usage.recorded` | gateway, executor | tokens, cost, executions |
 | `error` | any | code, retryable, message |
 
@@ -488,7 +512,7 @@ Envelope: `{event_id, seq, ts, type, workspace_id, agent_id, sub_agent_id, conve
 | Step | UI | AI repo stores | AI repo validates |
 |---|---|---|---|
 | 1. Name & Instructions | Agent name, Role, Language & constraints, Response format | Nothing. The backend stores name and instructions and sends them in `agent_config`; they fill the template slots at run time, composed with the `customer_support` sub-agent persona | Token budget, supported languages (English, Arabic), injection patterns in free text, contradictions with platform-level rules |
-| 2. Knowledge | Website URL, Text snippet, TXT, PDF, DOCX; per-source status | Source records, chunks and vectors under `NameSpace(workspace, agent, source)`. The backend sends each source to `POST /workspaces/{workspace_id}/knowledge-sources` (S3 URL for files) | Reachability, mime and size limits, content-hash duplicates. Continue allowed while Processing; a Failed source becomes a review warning. |
+| 2. Knowledge | Website URL, Text snippet, TXT, PDF, DOCX; per-source status | Source records, chunks and vectors under `NameSpace(workspace, agent, source)`. The Backend assigns each source's integer ID and sends it with each request to `POST /workspaces/{workspace_id}/knowledge-sources` (S3 URL for files); the AI Service normalizes it internally for ingestion. | Reachability, mime and size limits, content-hash duplicates. Continue allowed while Processing; a Failed source becomes a review warning. |
 | 3. Actions | Six actions with checkbox and Approval toggle | Nothing. The backend stores `S` and the per-tool approval flag and sends them in `agent_config.tools`. Tool Registry derives `E(customer_support) = P(customer_support) ∩ S` at run time (§4.1). | `config:validate`: every `tool_id` exists in the catalog (`unknown_tool`). The AI repo does not change `requires_approval`. |
 | 4. Channels | Chat widget, Hosted page, Custom UI (API), WhatsApp | Nothing. The channel binding is backend-owned, and each message carries `channel` | Channel capabilities: streaming on widget, hosted page and API; none on WhatsApp (final message only) |
 | 5. Preview & Review | Counts: sources and chunks, allowed actions, approvals required, channel status | Nothing | `config:validate` returns readiness report, with action counts computed from `E` (source counts come from `ingestion.status` webhooks). `/workspaces/{workspace_id}/agents/{id}/preview` runs the real graph with tools that have a non-null `effect_summary` mocked and `effect_summary: null` tools live. |
@@ -505,8 +529,8 @@ Draft persistence ("Save draft") is backend-side. AI validation is stateless. Ag
 | 3 | Trace row "Looked up order · Shopify · Done" | `tool_selector` picks `Lookup order` from the sub-agent's effective set (Custom API, Shopify, `GET /orders/1042`). Policy: allow, no approval. Executor calls Backend `POST /internal/workspaces/{workspace_id}/tools/call`. | `tool.started`, `tool.completed` |
 | 4 | Agent: shipped, tracking #TRK8812 | Reasoner grounds the reply in the tool result. Output guardrails pass. | `message.delta`, `message.final` |
 | 5 | Sara: "send me the invoice" | New turn. Plan: `Send invoice` (QuickBooks), params invoice #, amount, recipient email. | `plan.created` |
-| 6 | Card: "Action is waiting for approval" with Approve / Reject. Trace row "Send invoice · QuickBooks · Pending". | `policy_check`: the allowlist rule passes, then the approval rule returns `require_approval`. Gate snapshots params, renders `effect_summary` from a deterministic template (never free LLM text), calls `interrupt()`. | `approval.required` |
-| 7 | Agent tells Sara an authorized member will approve | Responder emits the holding message. Job state `waiting_approval`. | `message.final` |
+| 6 | Card: "Action is waiting for approval" with Approve / Reject. Trace row "Send invoice · QuickBooks · Pending". | `policy_check`: the allowlist rule passes, then the approval rule returns `require_approval`. `approval_request` snapshots frozen params, renders `effect_summary` from a deterministic template (never free LLM text), emits `approval.required` and holding `message.final`; `approval_gate` calls `interrupt()`. | `approval.required` |
+| 7 | Agent tells Sara an authorized member will approve | `approval_request` commits the localized holding `message.final`; `MessageService` sets job state `waiting_approval`. | `message.final` |
 | 8 | Authorized member approves in Approvals | Backend checks the "Approve actions" permission, then calls `/workspaces/{workspace_id}/approvals/{id}/decision` with the current `agent_config`. Graph resumes. Gate verifies `params_hash`, TTL and effective-set membership. | `approval.resolved` |
 | 9 | Execution history shows "Invoice INV-2210 sent", initiated by the approver | Executor runs with the ledger key. `initiated_by` is the approver's id. | `tool.started`, `tool.completed` |
 | 10 | Trace shows Done | Backend verifies invoice creation and returns success with invoice details. Failure triggers §6.5 case 2. | `tool.completed` |
@@ -545,11 +569,14 @@ flowchart LR
   X -->|"POST retry"| B
 ```
 
-- **Fetch:** files come from the presigned S3 URL in `ref`, and the AI repo has no S3 credentials. File hosts are allowlisted, and website fetches block private address ranges.
+- **Fetch:** files (`txt`, `pdf`, `docx`) come from the presigned S3 URL in `ref`, and the AI repo has no S3 credentials. File hosts use `allowed_hosts`, reject redirects, and require `Accept-Encoding: identity`. Website URL fetches (`url`) use a separate host policy (`url_allowed_hosts`, `url_allow_private_hosts`, `url_require_https`) that allows public hosts by default, follows bounded SSRF-validated redirects with `gzip`/`deflate` decompression capped at `max_url_bytes`, and blocks private/internal IP ranges via DNS-pinned requests.
+- **PDF parsing & extracted images:** `LightweightPdfParser` classifies each page into `EMPTY`, `DIGITAL`, `OCR_SCANNED`, or `OCR_ARABIC`. Digital pages extract headings, paragraphs, GFM tables, and significant embedded images persisted via `ImageStore` under `(workspace_id, source_id)` and captioned via `VisionClient` (or marked `[Image omitted: vision model not configured]` when Vision is unconfigured); scanned and Arabic/garbled pages render to PNG via `pypdfium2` for `VisionClient.ocr_page_to_markdown` (failing with `parse_failed` if Vision is unconfigured). Deferred `ImageStore` writes and cancellation/post-parse cleanup prevent orphaned files ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)).
+- **DOCX parsing & extracted images:** `LightweightDocxParser` validates ZIP archives via stream-bounded decompression/entry/ratio guards, rejects OLE binaries and XML DTD/entity declarations, and ignores external linked images. Word XML extraction converts heading styles/`outlineLvl`, numbering lists, and GFM tables (falling back to plain text for non-GFM tables while skipping tracked deletions and hidden text) into Markdown with `ParsedDocument.page_count=None`. English and Arabic digital DOCX files extract logical Unicode directly without OCR; image-only/scanned DOCX files route through `VisionClient.ocr_page_to_markdown` (failing with `parse_failed` if Vision is unconfigured). Significant raster images are SHA-256 deduplicated, persisted via `ImageStore` under `(workspace_id, source_id)` (`page_number=1`), and captioned via `VisionClient.describe_image` (or marked `[Image omitted: vision model not configured]` on digital docs when unconfigured), with pre-save `max_extracted_chars` checks and non-destructive cancellation/failure `ImageStore.delete_source` cleanup ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)).
+- **Web URL parsing:** `TrafilaturaUrlParser` (`trafilatura`, `UrlParserConfig`) executes HTML parsing off the event loop (`asyncio.to_thread`), counts DOM elements up to `max_html_elements` (`200_000`), strips navigation/footer/script boilerplate, extracts EN and AR HTML (including non-UTF-8 `windows-1256`) into clean Markdown with `ParsedDocument.page_count=None`, prepends `# <title>` when no `<h1>` is present, omits images and raw links by default without secondary network or Vision calls, disables global deduplication and daily metadata headers (`deduplicate=False`, `with_metadata=False`) for workspace isolation and deterministic content hashes, and classifies binary payloads as `parse_failed`, empty/SPA shells as `empty_content`, and oversized trees or texts as `validation_error`.
 - **Chunking:** structure-aware, with section headings carried in chunk metadata. Arabic text is normalized (diacritics, alef/yā variants) before the BM25 leg. The source's content hash makes ingestion idempotent.
-- **Status:** `ingestion.status` webhooks carry `source_id`, `agent_id`, `processing`, `ready`, `failed`, `chunks` and an error code (`fetch_failed` for an expired or failed URL).
-- **Retry:** `POST /workspaces/{workspace_id}/knowledge-sources/{id}/retry` is the "Retry available" action on a failed DOCX like `onboarding-guide.docx`. After `fetch_failed` the backend retries with a fresh `ref`.
-- **Delete:** purges vectors by `source_id` (`DELETE /workspaces/{workspace_id}/knowledge-sources/{id}`). `DELETE /workspaces/{workspace_id}/agents/{id}/knowledge-sources` purges all sources of a deleted agent.
+- **Status:** `ingestion.status` webhooks carry the integer `source_id`, `agent_id`, `processing`, `ready`, `failed`, `chunks` and an error code (`fetch_failed` for an expired or failed URL).
+- **Retry:** `POST /workspaces/{workspace_id}/knowledge-sources/{id}/retry` is the "Retry available" action on a failed DOCX like `onboarding-guide.docx`. After `fetch_failed` the backend retries with a fresh `ref`; re-ingestion replaces prior vectors and purges stale extracted images via `ImageStore.delete_source`.
+- **Delete:** purges vectors and extracted images (`ImageStore.delete_source`) by `source_id` (`DELETE /workspaces/{workspace_id}/knowledge-sources/{id}`). `DELETE /workspaces/{workspace_id}/agents/{id}/knowledge-sources` purges all sources and extracted images of a deleted agent (wired in Task `3.11`).
 
 ---
 

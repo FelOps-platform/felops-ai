@@ -22,13 +22,16 @@ is derived from ``effect_summary`` (§4.3).
 
 from __future__ import annotations
 
+import re
+import uuid
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, StringConstraints, model_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 _NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 _CATALOG_FIELDS: tuple[str, ...] = (
     "tool_id",
@@ -101,6 +104,34 @@ class ToolSpec(BaseModel, frozen=True):
     def is_side_effecting(self) -> bool:
         """Return ``True`` when the tool declares a non-null ``effect_summary``."""
         return self.side_effect_class is SideEffectClass.SIDE_EFFECTING
+
+
+def render_template(template: str | None, values: Mapping[str, Any]) -> str:
+    """Substitute flat ``{field}`` placeholders and leave everything else literal.
+
+    Templates are backend-owned strings, so dotted paths, indexing, and format
+    specs are left literal rather than evaluated against Python objects.
+    """
+    if not template:
+        return ""
+    return _PLACEHOLDER.sub(
+        lambda match: (
+            str(values[match.group(1)])
+            if match.group(1) in values
+            else match.group(0)
+        ),
+        template,
+    )
+
+
+def render_effect_summary(spec: ToolSpec, arguments: Mapping[str, Any]) -> str:
+    """Render a tool's declared effect, or describe a read-only call's arguments."""
+    if spec.effect_summary:
+        return render_template(spec.effect_summary, arguments)
+    params_str = ", ".join(f"{key}={arguments[key]}" for key in sorted(arguments))
+    if params_str:
+        return f"Run {spec.tool_id} ({params_str})"
+    return f"Run {spec.tool_id}"
 
 
 def effective_tools(
@@ -186,7 +217,7 @@ class CatalogSnapshot(BaseModel, frozen=True):
     (§4.1 inv. 5, §4.3).  The side-effect class comes from ``effect_summary``.
     """
 
-    tools: tuple[ToolSpec, ...]
+    tools: tuple[ToolSpec, ...] = Field(min_length=1)
 
     @model_validator(mode="before")
     @classmethod
@@ -210,8 +241,7 @@ class CatalogSnapshot(BaseModel, frozen=True):
             missing = [field for field in _CATALOG_FIELDS if field not in tool]
             if missing:
                 raise ValueError(
-                    f"catalog entry {index} is missing required field(s): "
-                    f"{', '.join(missing)}"
+                    f"catalog entry {index} is missing required field(s): {', '.join(missing)}"
                 )
         return data
 
@@ -234,16 +264,13 @@ class ToolOutcome(BaseModel, frozen=True):
 
     ``side_effect_class`` makes the read/write split explicit for callers and
     events; ``attempts`` records how many connector calls were made with the
-    same ``idem_key`` (0 for a pre-flight rejection, preview write mock, or a
-    ledger replay); ``deduplicated`` marks a replay served from the idempotency
-    ledger.
+    same ``idem_key`` (0 for a pre-flight rejection or preview write mock).
     """
 
     call_id: str
     tool_id: str
     side_effect_class: SideEffectClass
     attempts: int = Field(ge=0)
-    deduplicated: bool = False
     result: ToolResult
 
 
@@ -278,7 +305,7 @@ class ToolCallRequest(BaseModel, frozen=True):
     idem_key: _NonEmptyStr
     conversation_id: _NonEmptyStr | None = None
     preview: bool = False
-    side_effect_class: SideEffectClass = SideEffectClass.READ_ONLY
+    side_effect_class: SideEffectClass
 
     @model_validator(mode="after")
     def _check_preview_and_conversation(self) -> ToolCallRequest:
@@ -294,14 +321,15 @@ class ToolCallRequest(BaseModel, frozen=True):
         return self
 
     @classmethod
-    def from_spec(
-        cls, spec: ToolSpec, scope: ExecutionScope, call: Any
-    ) -> ToolCallRequest:
-        """Bind a proposed call to its validated catalog ``ToolSpec``."""
-        call_tool_id = getattr(call, "tool_id", spec.tool_id)
-        if call_tool_id != spec.tool_id:
+    def from_spec(cls, spec: ToolSpec, scope: ExecutionScope, call: ToolCall) -> ToolCallRequest:
+        """Bind a proposed call to its validated catalog ``ToolSpec``.
+
+        Upstream deprecation filtering belongs to ``ToolRegistry`` (task 2.1);
+        the Backend also enforces ``tool_deprecated`` at execution time.
+        """
+        if call.tool_id != spec.tool_id:
             raise ValueError(
-                f"tool_id mismatch: call has {call_tool_id!r}, spec has {spec.tool_id!r}"
+                f"tool_id mismatch: call has {call.tool_id!r}, spec has {spec.tool_id!r}"
             )
         return cls(
             agent_id=scope.agent_id,
@@ -316,16 +344,12 @@ class ToolCallRequest(BaseModel, frozen=True):
         )
 
 
-def mock_preview_write(
-    spec: ToolSpec, arguments: Mapping[str, Any] | None = None
-) -> ToolResult:
+def mock_preview_write(spec: ToolSpec, arguments: Mapping[str, Any] | None = None) -> ToolResult:
     """Return a deterministic mocked ``ToolResult`` for a side-effecting preview call (§8)."""
     if spec.deprecated:
         raise ValueError(f"deprecated tool cannot be preview-mocked: {spec.tool_id}")
     if not spec.is_side_effecting:
-        raise ValueError(
-            f"read-only tool {spec.tool_id!r} must run live in preview, not be mocked"
-        )
+        raise ValueError(f"read-only tool {spec.tool_id!r} must run live in preview, not be mocked")
     return ToolResult(
         status="succeeded",
         data={
@@ -336,3 +360,39 @@ def mock_preview_write(
         },
         error=None,
     )
+
+
+class ProposedToolCall(BaseModel, frozen=True):
+    """Unvalidated tool invocation proposed by the reasoner before ``tool_selector``.
+
+    ``tool_selector`` validates it against the effective set and the catalog schema
+    and only then binds it to a ``ToolCall`` carrying ``params_hash`` and ``idem_key``.
+    """
+
+    call_id: _NonEmptyStr = Field(default_factory=lambda: f"call_{uuid.uuid4().hex[:12]}")
+    tool_id: _NonEmptyStr
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolCall(BaseModel):
+    """A proposed or executed tool call.
+
+    Under the V2 contract, ``idem_key`` is required for every tool call (reads and writes).
+    tool_id is the primary identifier matching the catalog and backend contract.
+    """
+
+    call_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    tool_id: str = Field(min_length=1)
+    connector_id: str | None = None
+    tool_name: str = ""
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    params_hash: str | None = None
+    idem_key: str = Field(min_length=1)
+    outcome: dict[str, Any] | None = None
+
+    @field_validator("idem_key")
+    @classmethod
+    def _reject_blank_idem_key(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("idem_key must not be blank")
+        return value

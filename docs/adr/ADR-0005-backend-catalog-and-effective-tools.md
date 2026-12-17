@@ -31,7 +31,7 @@ The planner, policy and executor all need the same tool definitions. A user pick
 
 ### Trade-offs and risks
 
-- Only the domain pieces exist as of `ffa6fa3`: `effective_tools` and `CatalogSnapshot` in `src/felops/domain/tools.py`, plus the fixture `fixtures/catalog/catalog.json`. The Tool Registry ([PR #131](https://github.com/FelOps-platform/felops-ai/pull/131)) is open. The catalog sync endpoints are plan task 2.10 and not built.
+- The Tool Registry ([PR #131](https://github.com/FelOps-platform/felops-ai/pull/131)) and catalog sync (`PUT /catalog` plus startup `GET /catalog?full=true`, task 2.10, [PR #158](https://github.com/FelOps-platform/felops-ai/pull/158)) are merged. The serving copy is still in memory in `ToolRegistry._catalog` and falls back to the seed file on restart; Postgres persistence is a decision with task 3.1.
 - Unknown or deprecated tools are dropped from `E` with a `config.warning`, so the AI copy depends on the Backend pushing before it changes `agent_config` (design §4.1 invariants 4 and 9).
 
 ## References

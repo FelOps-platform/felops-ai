@@ -139,7 +139,7 @@ class TestToolCall:
     def test_state_types_allowlist(self):
         assert ToolCall in STATE_TYPES
         assert RetrievedChunk in STATE_TYPES
-        assert len(STATE_TYPES) == 11
+        assert len(STATE_TYPES) == 14
         assert all(t.__name__ != "SideEffectClass" for t in STATE_TYPES)
 
 
@@ -338,6 +338,22 @@ class TestAgentState:
         state = AgentState(workspace_id="ws-1", agent_id="ag-1")
         assert state.workspace_id == "ws-1"
         assert state.agent_id == "ag-1"
+
+    def test_locale_defaults_to_english_and_accepts_api_locale_values(self):
+        assert AgentState(workspace_id="ws-1", agent_id="ag-1").locale == "en"
+        assert AgentState(workspace_id="ws-1", agent_id="ag-1", locale="ar").locale == "ar"
+        assert (
+            AgentState(workspace_id="ws-1", agent_id="ag-1", locale="ar-EG").locale
+            == "ar-EG"
+        )
+        assert (
+            AgentState(workspace_id="ws-1", agent_id="ag-1", locale="fr-CA").locale
+            == "fr-CA"
+        )
+
+    def test_locale_rejects_blank_values_like_the_api_schema(self):
+        with pytest.raises(ValidationError):
+            AgentState(workspace_id="ws-1", agent_id="ag-1", locale="  ")
 
     def test_v1_defaults(self):
         state = AgentState(workspace_id="ws-1", agent_id="ag-1")

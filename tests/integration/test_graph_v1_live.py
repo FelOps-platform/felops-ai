@@ -6,6 +6,7 @@ import json
 import os
 import re
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ from felops.domain.retrieval_types import Query, RetrievedChunk
 from felops.domain.state import AgentConfig, AgentInstructions, AgentState
 from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.graph import build_graph, make_thread_config
-from felops.ports.llm import LLMError, LLMRequest, ProviderCaps
+from felops.ports.llm import LLMChunk, LLMError, LLMRequest, ProviderCaps
 from felops.services.ingestion import IngestionPipeline
 from felops.services.retrieval import DenseRetriever
 
@@ -115,6 +116,17 @@ class _ObservedLLM:
         self.requests.append(request)
         try:
             return await self._provider.complete(request)
+        except LLMError as exc:
+            detail = str(exc)
+            if exc.retryable and ("RateLimitError" in detail or "status=429" in detail):
+                self.rate_limit_error = exc
+            raise
+
+    async def stream(self, request: LLMRequest) -> AsyncIterator[LLMChunk]:
+        self.requests.append(request)
+        try:
+            async for chunk in self._provider.stream(request):
+                yield chunk
         except LLMError as exc:
             detail = str(exc)
             if exc.retryable and ("RateLimitError" in detail or "status=429" in detail):
@@ -310,7 +322,7 @@ async def test_graph_v1_answers_bilingual_shipping_questions_with_real_rag() -> 
             assert {chunk.chunk_id for chunk in direct_chunks} <= ingested_ids[locale]
 
         provider_name = os.getenv("LLM__PROVIDER", "groq").strip() or "groq"
-        model = os.getenv("FELOPS_LIVE_LLM_MODEL", "openai/gpt-oss-20b").strip()
+        model = os.getenv("LLM__MODEL", "openai/gpt-oss-20b").strip()
         model = model or "openai/gpt-oss-20b"
         llm = _ObservedLLM(
             LiteLLMProvider(

@@ -9,6 +9,8 @@ and MCP connections never leave the Backend.
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -19,6 +21,7 @@ import httpx
 from felops.domain.tools import SideEffectClass, ToolCallRequest, ToolError, ToolResult
 from felops.domain.workspace import WorkspaceContext
 
+logger = logging.getLogger(__name__)
 Sleeper = Callable[[float], Awaitable[None]]
 
 
@@ -29,8 +32,8 @@ class BackendConnectorConfig:
     url: str
     ai_identity_token: str = field(repr=False)
     timeout: float = 10.0
-    max_running_polls: int = 3
-    running_poll_interval: float = 0.25
+    max_running_polls: int = 5
+    running_poll_interval: float = 0.5
 
     def __post_init__(self) -> None:
         if not isinstance(self.url, str) or not self.url.strip():
@@ -70,7 +73,11 @@ class BackendConnector:
         _validate_call(request, ctx)
         url = _endpoint_url(self._base_url, ctx.workspace_id)
         payload = _build_payload(request)
-        return await self._send_with_running_polls(url, payload)
+        started = time.monotonic()
+        result = await self._send_with_running_polls(url, payload)
+        elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+        _log_tool_call(ctx, request, result, elapsed_ms)
+        return result
 
     async def close(self) -> None:
         """Close the owned HTTP client (no-op if injected)."""
@@ -142,6 +149,49 @@ class BackendConnector:
                 f"Backend tool endpoint is unreachable: {exc}",
                 retryable=True,
             )
+
+
+def _log_tool_call(
+    ctx: WorkspaceContext,
+    request: ToolCallRequest,
+    result: ToolResult,
+    elapsed_ms: float,
+) -> None:
+    """Log sanitized, workspace-scoped tool-call metadata (never tokens or arguments)."""
+    error_code = result.error.code if result.error is not None else None
+    fields = {
+        "workspace_id": ctx.workspace_id,
+        "agent_id": request.agent_id,
+        "call_id": request.call_id,
+        "connector_id": request.connector_id,
+        "tool_id": request.tool_id,
+        "preview": request.preview,
+        "status": result.status,
+        "error_code": error_code,
+        "elapsed_ms": elapsed_ms,
+    }
+    if result.status == "succeeded":
+        logger.info(
+            "backend tool call workspace_id=%s call_id=%s tool_id=%s status=%s elapsed_ms=%.1f",
+            ctx.workspace_id,
+            request.call_id,
+            request.tool_id,
+            result.status,
+            elapsed_ms,
+            extra=fields,
+        )
+    else:
+        logger.warning(
+            "backend tool call workspace_id=%s call_id=%s tool_id=%s "
+            "status=%s error_code=%s elapsed_ms=%.1f",
+            ctx.workspace_id,
+            request.call_id,
+            request.tool_id,
+            result.status,
+            error_code,
+            elapsed_ms,
+            extra=fields,
+        )
 
 
 def _validate_call(request: ToolCallRequest, ctx: WorkspaceContext) -> None:

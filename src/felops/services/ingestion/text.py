@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import re
 
 from felops.domain.ingestion import IngestionError, IngestionErrorCode
 
 MAX_INGESTION_BYTES = 1 * 1024 * 1024
+_DISALLOWED_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
 def decode_utf8_strict(
@@ -33,15 +35,13 @@ def normalize_and_validate_text(
     if text.startswith("\ufeff"):
         text = text[1:]
 
-    for char in text:
-        codepoint = ord(char)
-        if char == "\x00" or (
-            codepoint < 0x20 and char not in "\n\r\t"
-        ) or codepoint == 0x7F or 0x80 <= codepoint <= 0x9F:
-            raise IngestionError(
-                IngestionErrorCode.PARSE_FAILED,
-                f"Input contains a disallowed control character U+{codepoint:04X}",
-            )
+    match = _DISALLOWED_CONTROL_RE.search(text)
+    if match is not None:
+        codepoint = ord(match.group(0))
+        raise IngestionError(
+            IngestionErrorCode.PARSE_FAILED,
+            f"Input contains a disallowed control character U+{codepoint:04X}",
+        )
 
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     if len(text) > max_chars:

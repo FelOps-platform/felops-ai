@@ -1,4 +1,7 @@
-"""Stored state of one knowledge source. The ``ref`` is never stored."""
+"""Stored state of one knowledge source. The ``ref`` is never stored.
+
+The Backend owns the numeric source ID; this record keeps its normalized string form.
+"""
 
 from __future__ import annotations
 

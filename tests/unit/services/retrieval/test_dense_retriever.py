@@ -147,6 +147,24 @@ async def test_maps_hits_to_citations() -> None:
 
 
 @pytest.mark.asyncio
+async def test_citation_metadata_includes_heading_when_present() -> None:
+    retriever, _, _ = _retriever(hits=[_hit(heading="Delivery Rates")])
+
+    chunks = await retriever.retrieve(Query(text="delivery", agent_id="ag-1"), _CTX)
+
+    assert chunks[0].metadata["heading"] == "Delivery Rates"
+
+
+@pytest.mark.asyncio
+async def test_citation_metadata_omits_heading_when_absent() -> None:
+    retriever, _, _ = _retriever(hits=[_hit()])
+
+    chunks = await retriever.retrieve(Query(text="delivery", agent_id="ag-1"), _CTX)
+
+    assert "heading" not in chunks[0].metadata
+
+
+@pytest.mark.asyncio
 async def test_citation_metadata_excludes_internal_and_content_fields() -> None:
     hit = Hit(
         id="chunk-1",
