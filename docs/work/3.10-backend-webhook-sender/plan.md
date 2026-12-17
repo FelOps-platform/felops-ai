@@ -46,7 +46,7 @@ The Contract §9 envelope is unchanged and `docs/new_version/ai-service-contract
 | --- | --- | --- |
 | `job.completed` webhook `data` | `{"status": "done"}` or `{"status": "failed", "error": "internal_error" \| "cancelled"}` | Failure outcome shape is not spelled out in Contract §9; flagged for Backend coordination. |
 | `approval.required` webhook `data` | Existing Contract §5.1 keys: `approval_id`, `action`, `integration`, `params`, `params_hash`, `effect_summary`, `expires_at` | Exactly matches the SSE `approval.required` envelope. |
-| `ingestion.status` webhook `data` | `source_id` (integer), `agent_id` (integer), `status` (`ready` \| `failed`), `chunks`, `error` (string or `null`) | Envelope `conversation_id` and `job_id` are `null`; `seq=0`. |
+| `ingestion.status` webhook `data` | `source_id` (integer), `agent_id` (integer), `status` (`processing` \| `ready` \| `failed`), `chunks`, `error` (string or `null`) | Envelope `conversation_id` is `null`, `job_id` is the ingest `job_id` (or `null` if blank), and `seq=0`. |
 | `usage.recorded` | Accepted by `WEBHOOK_EVENT_TYPES` and serialization | Emission belongs to Task `5.4`. |
 | Wire envelope IDs | Numeric `workspace_id`, `agent_id`, `conversation_id`, `job_id`, `data.source_id`, `data.agent_id` coerced to integers; non-numeric stay strings; blank `conversation_id`/`job_id` become `null` | Matches `BackendConnector` wire behavior and mock sink schema. |
 

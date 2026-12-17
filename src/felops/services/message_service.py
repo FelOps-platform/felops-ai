@@ -10,13 +10,15 @@ Responsibilities:
      a. Sets job status to ``RUNNING``.
      b. Streams graph updates and custom deltas to ``EventBus``.
      c. On approval interrupt, commits ``WAITING_APPROVAL`` + ``approval_id`` before
-        emitting ``approval.required`` / holding reply, leaving the job paused.
-     d. On clean completion, sets job status to ``DONE`` and emits ``job.completed``.
-     e. On exception or non-paused cancellation, sets job status to ``FAILED``.
+        emitting ``approval.required`` / holding reply and delivering the ``approval.required``
+        webhook, leaving the job paused.
+     d. On clean completion, sets job status to ``DONE`` and emits ``job.completed``
+        (SSE + webhook).
+     e. On exception or non-paused cancellation, sets job status to ``FAILED`` and sends the
+        ``job.completed`` failure webhook.
   7. Return the ``Job`` (caller extracts ``job_id`` for the 202 response).
 
 Future extension points (documented, not built):
-  - Task 3.10: webhook delivery on job completion / pause.
   - Task 5.8: startup recovery scan of orphaned ``QUEUED`` / ``RUNNING`` jobs.
 """
 
