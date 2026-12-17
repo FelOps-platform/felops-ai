@@ -1,6 +1,6 @@
 # Feature brief: Context-enriched heading-aware chunking (Task 3.12)
 
-- **Status:** In Progress (Slices 1–3 complete offline; Slice 4 live baseline pending commit + make up)
+- **Status:** Done (offline, live TEI/Qdrant/Postgres, and fresh-eye review verified)
 - **Created:** 2026-12-17 · **Plan:** [plan.md](plan.md) · **Issue:** [#43](https://github.com/FelOps-platform/felops-ai/issues/43)
 
 ## Context & goal
@@ -38,8 +38,8 @@ Task 3.12 introduces a structure- and heading-aware chunker (`HeadingAwareChunke
 - [x] **AC-3 (Structure-aware oversized section splitting & bounds):** Sections exceeding `chunk_size` (including the heading prefix budget) split within the section only, keeping fenced code blocks, GFM pipe tables (splitting oversized tables on row boundaries with repeated headers), and image-caption blocks intact where possible, falling back through paragraphs, lines, sentences (EN + AR), words, and characters. Overlap applies only within the same section, prefix length is capped so body text always has guaranteed room, and strict forward progress is guaranteed for every valid `ChunkingConfig`.
 - [x] **AC-4 (Metadata end-to-end & workspace-scoped deterministic IDs):** `TextChunk` exposes `heading` (leaf heading, plain text) and `heading_path` (ancestor-to-leaf tuple), `IngestionPipeline` stores both in Qdrant payloads (omitting them when absent/empty), `DenseRetriever` forwards both in `RetrievedChunk.metadata`, `(char_start, char_end)` stay valid normalized-source spans, and chunk IDs are deterministic and isolated by `(workspace_id, agent_id, source_id, content_hash, chunker_identity)`.
 - [x] **AC-5 (Config-driven selection & fingerprint invalidation):** `Settings.ingestion.chunking` and `config/default.yaml` default to `strategy: heading` (`chunk_size: 1000`, `chunk_overlap: 100`, `include_heading_context: true`) while keeping `strategy: fixed` selectable. `Container` wires the configured chunker, and switching strategy or chunking parameters changes `index_fingerprint` so Task 3.11 dedupe re-indexes instead of serving stale vectors.
-- [ ] **AC-6 (Retrieval eval harness & live baseline):** `evals/retrieval` defaults to `HeadingAwareChunker` (`heading-v1`), adds `--chunker heading|fixed`, preserves `evals/baselines/retrieval_dense_v0.json` untouched, compares live `BAAI/bge-m3` + Qdrant results against `v0`, and commits a validated `evals/baselines/retrieval_heading_v1.json` captured on a clean tree.
-- [ ] **AC-7 (Verification & living docs):** Unit tests (chunker, domain, pipeline, retriever, settings, container, evals), parser-to-chunker integration tests (PDF, DOCX, URL, Qdrant), live TEI + Qdrant eval/ingestion runs, `ruff`, `lint-imports`, Compose config check, `check-agent-workflow.sh`, living-doc updates (`docs/project-context.md`, Design §8.5, `evals/README.md`), and a fresh-eyes review all pass.
+- [x] **AC-6 (Retrieval eval harness & live baseline):** `evals/retrieval` defaults to `HeadingAwareChunker` (`heading-v1`), adds `--chunker heading|fixed`, preserves `evals/baselines/retrieval_dense_v0.json` untouched, compares live `BAAI/bge-m3` + Qdrant results against `v0`, and commits a validated `evals/baselines/retrieval_heading_v1.json` captured on a clean tree.
+- [x] **AC-7 (Verification & living docs):** Unit tests (chunker, domain, pipeline, retriever, settings, container, evals), parser-to-chunker integration tests (PDF, DOCX, URL, Qdrant), live TEI + Qdrant eval/ingestion runs, `ruff`, `lint-imports`, Compose config check, `check-agent-workflow.sh`, living-doc updates (`docs/project-context.md`, Design §8.5, `evals/README.md`), and a fresh-eyes review all pass.
 
 ## References
 

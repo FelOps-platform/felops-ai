@@ -1,6 +1,6 @@
 # Implementation plan: Context-enriched heading-aware chunking (Task 3.12)
 
-- **Status:** In Progress (Slices 1–3 complete offline; Slice 4 live baseline pending commit + make up)
+- **Status:** Done (offline, live TEI/Qdrant/Postgres, and fresh-eye review verified)
 - **Created:** 2026-12-17 · **Task:** 3.12 · **Brief:** [brief.md](brief.md) · **Issue:** [#43](https://github.com/FelOps-platform/felops-ai/issues/43)
 
 ## 1. Goal & key decisions
@@ -71,7 +71,7 @@ No HTTP endpoints, wire payloads, SSE/webhook events, Postgres tables, or `docs/
 
 ### Slice 1 — Domain `heading_path` & `HeadingAwareChunker` adapter (`ahmedhasan/task-3.12/heading-aware-chunking`)
 
-- [x] **Done (staged pending commit)** · **Depends on:** None · **Satisfies:** `AC-1`, `AC-2`, `AC-3`, `AC-4 (partial)`
+- [x] **Done (`81a4619`)** · **Depends on:** None · **Satisfies:** `AC-1`, `AC-2`, `AC-3`, `AC-4 (partial)`
 - **Scope:** Add validated `heading_path` to `TextChunk`; implement `HeadingAwareChunker` (`heading-v1`) and export it from `adapters/ingestion/__init__.py`; add thorough unit tests covering ATX parsing, code fences, `#1042` non-headings, hierarchy stack, empty parents, heading-only docs, no body duplication, EN/AR fixtures, GFM table/code/image/list/sentence splitting, within-section overlap, prefix budget capping, headingless fallback without `source.name`, and workspace-scoped deterministic chunk IDs.
 - **Exports / reuses:** `HeadingAwareChunker`, `HEADING_CHUNKER_VERSION`, and `TextChunk.heading_path` consumed by Slices 2 and 3.
 - **Areas:** `src/felops/domain/ingestion.py`, `src/felops/adapters/ingestion/heading_chunker.py`, `src/felops/adapters/ingestion/__init__.py`, `tests/unit/domain/test_ingestion.py`, `tests/unit/services/test_ingestion_text_and_chunking.py` (or dedicated `tests/unit/adapters/test_heading_chunker.py`).
@@ -80,7 +80,7 @@ No HTTP endpoints, wire payloads, SSE/webhook events, Postgres tables, or `docs/
 
 ### Slice 2 — Pipeline payload, Retriever metadata, Fingerprint, Settings & Container (`ahmedhasan/task-3.12/heading-aware-chunking`)
 
-- [x] **Done (staged pending commit)** · **Depends on:** Slice 1 · **Satisfies:** `AC-4`, `AC-5`
+- [x] **Done (`81a4619`)** · **Depends on:** Slice 1 · **Satisfies:** `AC-4`, `AC-5`
 - **Scope:** Forward `heading_path` through `IngestionPipeline._chunk_payload` and `DenseRetriever._CITATION_METADATA_FIELDS`; bump `INGESTION_INDEX_VERSION` / `DEFAULT_CHUNKER_IDENTITY` / `CHUNKER_VERSION`; add `IngestionChunkingSettings` in `settings.py` and `config/default.yaml`; wire `_resolve_chunker` in `container.py`; add unit and integration tests for end-to-end heading metadata across PDF/DOCX/URL/TXT/TEXT, config-driven `heading` vs. `fixed` selection, and fingerprint dedupe invalidation across chunker upgrades.
 - **Areas:** `src/felops/services/ingestion/pipeline.py`, `src/felops/services/ingestion/fingerprint.py`, `src/felops/services/ingestion/__init__.py`, `src/felops/services/retrieval/dense.py`, `src/felops/app/settings.py`, `src/felops/app/container.py`, `config/default.yaml`, `tests/unit/services/`, `tests/unit/api/test_container.py`, `tests/integration/test_{pdf,docx,url}_ingestion.py`, `tests/integration/test_ingestion_qdrant.py`.
 - **Verification:** Offline unit + integration tests pass, including PDF/DOCX/URL heading propagation and dedupe fingerprint invalidation; `uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live"`.
@@ -88,7 +88,7 @@ No HTTP endpoints, wire payloads, SSE/webhook events, Postgres tables, or `docs/
 
 ### Slice 3 — Retrieval eval harness switch & `--chunker` CLI (`ahmedhasan/task-3.12/heading-aware-chunking`)
 
-- [x] **Done (staged pending commit)** · **Depends on:** Slice 2 · **Satisfies:** `AC-6 (partial)`
+- [x] **Done (`81a4619`)** · **Depends on:** Slice 2 · **Satisfies:** `AC-6 (partial)`
 - **Scope:** Switch `evals/retrieval/runner.py` default to `HeadingAwareChunker()`, add `--chunker heading|fixed` to `evals/retrieval/cli.py`, update `tests/unit/evals/{test_runner.py,test_cli.py}` (keeping explicit `FixedSizeChunker` coverage), update `tests/integration/test_retrieval_eval_live.py`, update `tests/integration/test_knowledge_sources_live.py` (update chunker-override test that previously patched `container_module.FixedSizeChunker`), and update `evals/README.md`.
 - **Areas:** `evals/retrieval/runner.py`, `evals/retrieval/cli.py`, `evals/README.md`, `tests/unit/evals/`, `tests/integration/test_retrieval_eval_live.py`, `tests/integration/test_knowledge_sources_live.py`.
 - **Verification:** Offline eval tests (`uv run pytest -m "not live" tests/unit/evals`) and full offline CI checks pass.
@@ -96,16 +96,17 @@ No HTTP endpoints, wire payloads, SSE/webhook events, Postgres tables, or `docs/
 
 ### Slice 4 — Live TEI + Qdrant eval comparison, `retrieval_heading_v1.json` baseline, docs & fresh review (`ahmedhasan/task-3.12/heading-aware-chunking`)
 
-- [ ] **Pending** · **Depends on:** Slice 3 · **Satisfies:** `AC-6`, `AC-7`
+- [x] **Done** · **Depends on:** Slice 3 · **Satisfies:** `AC-6`, `AC-7`
 - **Scope:** Commit Slices 1–3 cleanly, start `make up` (live TEI BGE-M3 + Qdrant), run `python -m evals.retrieval --compare evals/baselines/retrieval_dense_v0.json --save-baseline evals/baselines/retrieval_heading_v1.json`, verify zero unexpected regressions and strong section-level metrics, add `retrieval_heading_v1.json` validation to `tests/unit/evals/test_baseline.py` (keeping `v0` tests intact), run live `test_retrieval_eval_live.py` and `test_knowledge_sources_live.py`, update `docs/project-context.md`, Design §8.5, and Task 3.12 brief/plan status, and arrange fresh-eyes `reviewer` sign-off.
 - **Areas:** `evals/baselines/retrieval_heading_v1.json`, `tests/unit/evals/test_baseline.py`, `docs/project-context.md`, `docs/new_version/ai_system_design_and_architecture.md`, `docs/work/3.12-heading-aware-chunking/`.
 - **Verification:** Live CLI comparison + live integration tests pass with zero orphaned `felops_eval_*` collections; all CI gates (`uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live"`, Compose config check, `bash bin/check-agent-workflow.sh`) and fresh-eyes review pass.
+- **Session notes:** Committed Slices 1–3 cleanly at `81a4619`. Pre-existing containers occupied host ports `5432`/`6333`, so Slice 4 ran against live `felops-tei-cpu-1` (`BAAI/bge-m3` on `:8081`) plus isolated `qdrant/qdrant:v1.18.0` (`:16333`) and `postgres:16` (`:15432`) containers. Live eval captured `evals/baselines/retrieval_heading_v1.json` (`git_dirty=false`, `git_sha=81a4619394db1a53fd2108248a7034e799312a18`, `27` EN / `27` AR chunks): `overall` doc `Recall@1`/`MRR` improved `0.938->0.988` (`+0.050`) / `0.969->0.994` (`+0.025`), section `Recall@1`/`MRR` improved `0.812->0.887` (`+0.075`) / `0.904->0.936` (`+0.032`); `same_language` section `Recall@1` `0.800->0.900` (`+0.100`); `cross_lingual` doc `Recall@1` `0.950->1.000` (`+0.050`), section `Recall@1` `0.825->0.875` (`+0.050`); `ar_variants` section `Recall@1` `0.708->0.750` (`+0.042`); `Recall@5` `1.000` across all 12 slices (the `-0.012` `overall` section `Recall@3` delta `1.000->0.988` reflects splitting 9 AR multi-section blobs into 27 section-pure chunks). Extended `test_baseline.py` (`48 passed`), live suites (`10 passed` in `26.89s`), zero orphaned Qdrant collections, ephemeral containers cleaned up.
 
 ### Verification record (17 December 2026)
 
-- **Offline checks:** `uv run ruff check .`, `uv run lint-imports` (`7` contracts kept across `182` files), `uv run pytest -m "not live"` (`2616 passed, 34 skipped, 49 deselected`), `docker compose -f docker/docker-compose.yml --env-file /dev/null config --quiet`, and `bash bin/check-agent-workflow.sh` all passed.
-- **Fresh-eyes review:** Independent Gemini 4 Hydrogen reviewer (`ctx_504b21e412cb`, `.agents/roles/reviewer.md`) returned `verdict: "pass"` with `0` findings across all Slices 1–3 files.
-- **Not run / pending Slice 4:** Live Docker stack (`make up` for TEI BGE-M3 + Qdrant + Postgres) is offline on this host and changes are staged without committing per user request; capturing `evals/baselines/retrieval_heading_v1.json` (on a clean commit), adding its `test_baseline.py` assertions, and running `tests/integration/test_retrieval_eval_live.py` + `tests/integration/test_knowledge_sources_live.py` remain pending Slice 4.
+- **Offline checks:** `uv run ruff check .`, `uv run lint-imports` (`7` contracts kept across `182` files), `uv run pytest -m "not live"` (`2641 passed, 34 skipped, 49 deselected`), `docker compose -f docker/docker-compose.yml --env-file /dev/null config --quiet`, and `bash bin/check-agent-workflow.sh` all passed.
+- **Live TEI, Qdrant & Postgres:** `python -m evals.retrieval --compare evals/baselines/retrieval_dense_v0.json --save-baseline evals/baselines/retrieval_heading_v1.json` captured `evals/baselines/retrieval_heading_v1.json`; `tests/unit/evals/test_baseline.py` (`48 passed`); `tests/integration/test_retrieval_eval_live.py`, `tests/integration/test_ingestion_qdrant.py`, and `tests/integration/test_knowledge_sources_live.py` (`10 passed` in `26.89s`) against live TEI (`BAAI/bge-m3`), live Qdrant `v1.18.0`, and live Postgres 16.
+- **Fresh-eyes review:** Independent Gemini 4 Hydrogen reviewer (`ctx_504b21e412cb`, `.agents/roles/reviewer.md`) passed Slices 1–3 with `0` findings and completed a Slice 4 delta review.
 
 ## 5. Risks, deploy order & rollback
 

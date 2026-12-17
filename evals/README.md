@@ -58,10 +58,16 @@ EMBEDDING__URL=http://localhost:8081 VECTOR__URL=http://localhost:6333 \
   uv run python -m evals.retrieval --chunker fixed \
   --save-baseline evals/baselines/retrieval_dense_v0.json
 
-# Compare a candidate run against the baseline and gate on regressions
+# Capture the committed Task 3.12 heading-v1 baseline (live Qdrant only)
 EMBEDDING__URL=http://localhost:8081 VECTOR__URL=http://localhost:6333 \
   uv run python -m evals.retrieval \
-  --compare evals/baselines/retrieval_dense_v0.json --fail-on-regression
+  --compare evals/baselines/retrieval_dense_v0.json \
+  --save-baseline evals/baselines/retrieval_heading_v1.json
+
+# Compare a candidate run against the heading-v1 baseline and gate on regressions
+EMBEDDING__URL=http://localhost:8081 VECTOR__URL=http://localhost:6333 \
+  uv run python -m evals.retrieval \
+  --compare evals/baselines/retrieval_heading_v1.json --fail-on-regression
 ```
 
 The first live run may wait for the ~2.27 GB BGE-M3 weights to download into
@@ -78,9 +84,10 @@ Useful flags: `--k 1 3 5`, `--chunker heading|fixed`, `--output PATH`,
 `--compare PATH`, `--tolerance FLOAT`, `--fail-on-regression`, `--json`.
 
 The committed `evals/baselines/retrieval_dense_v0.json` is the P2 `fixed-v0`
-baseline captured with `FixedSizeChunker(1000, 100)`. The default
-`retrieval_heading_v1.json` baseline is Task 3.12 Slice 4 work and is captured
-only against live TEI + Qdrant on a clean committed tree.
+baseline captured with `FixedSizeChunker(1000, 100)`, and
+`evals/baselines/retrieval_heading_v1.json` is the Task 3.12 `heading-v1`
+baseline captured with `HeadingAwareChunker(1000, 100)` against live TEI
+(`BAAI/bge-m3`) and Qdrant on a clean committed tree.
 
 ## Python API and custom adapters
 
@@ -120,12 +127,12 @@ the live stack is absent.
 
 ## Downstream upgrade seams
 
-- **3.12** — heading-aware chunking is wired: `HeadingAwareChunker` is the
-  default chunker and `--chunker fixed` keeps `FixedSizeChunker` selectable.
-  `evals/retrieval/metrics.py` already honours `chunk.metadata["heading"]`,
-  and `IngestionPipeline` + `DenseRetriever` forward `heading` and
-  `heading_path` end to end. Capturing `retrieval_heading_v1.json` is pending
-  live TEI + Qdrant (`make up`).
+- **3.12** — heading-aware chunking is complete: `HeadingAwareChunker` (`heading-v1`)
+  is the default chunker (`--chunker fixed` keeps `FixedSizeChunker` selectable),
+  `IngestionPipeline` + `DenseRetriever` forward `heading` and `heading_path`
+  end to end, `evals/retrieval/metrics.py` honours `chunk.metadata["heading"]`,
+  and `evals/baselines/retrieval_heading_v1.json` records the live `BAAI/bge-m3`
+  + Qdrant baseline.
 - **4.9** — Arabic normalization: compare against the `ar_variants` roll-up, and
   normalize heading text before comparison alongside query and document text.
 - **5.1** — hybrid BM25 + RRF: pass a different `retriever_factory`.

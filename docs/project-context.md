@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Tasks 3.2 [#164], 3.4 [#166], 3.5 [#163], 3.6 [#135], 3.8 [#165], Task 3.11 offline + live verification [PR #167], and Task 3.12 Slice 1–3 offline verification, 17 December 2026)
+## Verified technical state (updated for Tasks 3.2 [#164], 3.4 [#166], 3.5 [#163], 3.6 [#135], 3.8 [#165], Task 3.11 offline + live verification [PR #167], and Task 3.12 offline + live verification, 17 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -251,10 +251,15 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   ([`retrieval_dense_v0.json`](../evals/baselines/retrieval_dense_v0.json)) shows doc
   `Recall@1`/`MRR` of `0.938`/`0.969` overall, `0.925`/`0.963` same-language, `0.950`/`0.975`
   cross-lingual and `0.917`/`0.948` on noisy Arabic variants (section `Recall@1` `0.812`, `0.800`,
-  `0.825`, `0.708` respectively), with `Recall@5` at `1.000` in every slice. Task 3.12 Slices 1–3
-  are implemented and offline-verified (heading chunker produces 27 EN and 27 AR chunks with
-  populated `heading`/`heading_path` metadata); capturing the live TEI + Qdrant
-  `retrieval_heading_v1.json` baseline is pending commit + `make up`.
+  `0.825`, `0.708` respectively), with `Recall@5` at `1.000` in every slice. The Task 3.12
+  live `BAAI/bge-m3` + Qdrant `heading-v1` baseline
+  ([`retrieval_heading_v1.json`](../evals/baselines/retrieval_heading_v1.json), 27 EN + 27 AR
+  heading chunks with `heading`/`heading_path` metadata) reaches doc `Recall@1`/`MRR` of
+  `0.988`/`0.994` overall, `0.975`/`0.988` same-language, `1.000`/`1.000` cross-lingual, and
+  `0.917`/`0.951` on `ar_variants` (section `Recall@1`/`MRR` `0.887`/`0.936`, `0.900`/`0.944`,
+  `0.875`/`0.929`, `0.750`/`0.838`; `Recall@5` `1.000` across all 12 slices), and live
+  integration suites (`test_retrieval_eval_live.py`, `test_ingestion_qdrant.py`,
+  `test_knowledge_sources_live.py`) passed 10/10 against live TEI, Qdrant, and Postgres 16.
 - **Local stack** ([`docker/docker-compose.yml`](../docker/docker-compose.yml)): `api`, `postgres`,
   `qdrant`, `mock-backend`, and `tei-cpu` or `tei-gpu` by profile; `make up` defaults to `cpu`.
   Named volume `ingested_assets` mounts at `/data/ingested_images` on `api` for interim V1 image storage.
@@ -334,7 +339,7 @@ was not read.
 | 3.9 | Tool failure path (post-approval end-to-end verified in 3.4 [#166]) | Not started | [#40](https://github.com/FelOps-platform/felops-ai/issues/40) | – |
 | 3.10 | Webhook sender | Not started | [#41](https://github.com/FelOps-platform/felops-ai/issues/41) | – |
 | 3.11 | Ingestion status machine | In review (offline, live, and fresh-eye review verified) | [#42](https://github.com/FelOps-platform/felops-ai/issues/42) | [#167](https://github.com/FelOps-platform/felops-ai/pull/167) |
-| 3.12 | Heading-aware chunking | In progress (Slices 1–3 offline-verified; Slice 4 live baseline pending) | [#43](https://github.com/FelOps-platform/felops-ai/issues/43) | – |
+| 3.12 | Heading-aware chunking | Done ([brief](work/3.12-heading-aware-chunking/brief.md), [plan](work/3.12-heading-aware-chunking/plan.md); offline, live, and fresh-eye review verified) | [#43](https://github.com/FelOps-platform/felops-ai/issues/43) | – |
 
 **P4 and later:** not started; every issue from [#44](https://github.com/FelOps-platform/felops-ai/issues/44)
 to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with no PR
