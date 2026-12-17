@@ -45,6 +45,7 @@ from felops.domain.tools import (
 )
 from felops.domain.workspace import WorkspaceContext
 from felops.ports.connector import Connector
+from felops.ports.ledger import CorruptLedgerEntryError, IdempotencyLedger
 from felops.ports.tools import ToolRegistryPort
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,12 @@ Sleeper = Callable[[float], Awaitable[None]]
 # ``adapters/connector/backend.py``; keep the two in sync.
 _RETRYABLE_CODES = frozenset(
     {"backend_timeout", "backend_unavailable", "execution_in_progress"}
+)
+
+# Transport, auth, and malformed-response outages must never be permanently
+# pinned to an idem_key; only terminal provider/connector outcomes are cached.
+_NON_CACHEABLE_ERROR_CODES = _RETRYABLE_CODES | frozenset(
+    {"backend_unauthorized", "invalid_backend_response"}
 )
 
 
@@ -86,12 +93,14 @@ class ExecutorOptions:
     """Runtime options for one executor instance.
 
     Grouped so the constructor stays small and callers pass only what they
-    change: per-class retry policies, an event sink and an async sleeper.
+    change: per-class retry policies, an event sink, an async sleeper, and an
+    optional idempotency ledger.
     """
 
     retry: Mapping[SideEffectClass, RetryPolicy] | None = None
     emit: EventEmitter | None = None
     sleep: Sleeper = asyncio.sleep
+    ledger: IdempotencyLedger | None = None
 
 
 class Executor:
@@ -111,6 +120,7 @@ class Executor:
             self._retry.update(options.retry)
         self._emit = options.emit
         self._sleep = options.sleep
+        self._ledger = options.ledger
 
     async def execute(
         self,
@@ -136,21 +146,43 @@ class Executor:
                 tool_id=call.tool_id,
                 side_effect_class=spec.side_effect_class,
                 attempts=0,
+                deduplicated=False,
                 result=mock_preview_write(spec, call.arguments),
             )
             return self._record_outcome(call, spec, outcome, scope.initiated_by, emit)
+
+        if not scope.preview:
+            cached = await self._lookup(call, ctx)
+            if cached is not None:
+                self._emit_started(call, spec, emit)
+                outcome = ToolOutcome(
+                    call_id=call.call_id,
+                    tool_id=call.tool_id,
+                    side_effect_class=spec.side_effect_class,
+                    attempts=0,
+                    deduplicated=True,
+                    result=cached,
+                )
+                return self._record_outcome(call, spec, outcome, scope.initiated_by, emit)
 
         request = ToolCallRequest.from_spec(spec, scope, call)
         self._emit_started(call, spec, emit)
         result, attempts = await self._call_with_retry(
             request, ctx, spec.side_effect_class
         )
+        canonical_result = result
+        deduplicated = False
+        if not scope.preview and self._ledger is not None and _is_terminal(result):
+            canonical_result, deduplicated = await self._store_and_reconcile(
+                call, ctx, result
+            )
         outcome = ToolOutcome(
             call_id=call.call_id,
             tool_id=call.tool_id,
             side_effect_class=spec.side_effect_class,
             attempts=attempts,
-            result=result,
+            deduplicated=deduplicated,
+            result=canonical_result,
         )
         return self._record_outcome(call, spec, outcome, scope.initiated_by, emit)
 
@@ -201,6 +233,54 @@ class Executor:
             if not _should_retry(result, attempts, policy):
                 return result, attempts
             await self._sleep(policy.delay_after(attempts))
+
+    async def _lookup(self, call: ToolCall, ctx: WorkspaceContext) -> ToolResult | None:
+        if self._ledger is None:
+            return None
+        try:
+            return await self._ledger.get(ctx.workspace_id, call.idem_key)
+        except CorruptLedgerEntryError:
+            logger.error(
+                "corrupt_ledger_entry workspace_id=%s call_id=%s",
+                ctx.workspace_id,
+                call.call_id,
+            )
+            return None
+        except Exception as exc:  # noqa: BLE001 - fail open on ledger outage
+            logger.warning(
+                "idempotency ledger lookup failed: workspace_id=%s error=%s",
+                ctx.workspace_id,
+                type(exc).__name__,
+            )
+            return None
+
+    async def _store_and_reconcile(
+        self, call: ToolCall, ctx: WorkspaceContext, result: ToolResult
+    ) -> tuple[ToolResult, bool]:
+        if self._ledger is None:
+            return result, False
+        try:
+            inserted = await self._ledger.put(ctx.workspace_id, call.idem_key, result)
+            if inserted:
+                return result, False
+            winner = await self._ledger.get(ctx.workspace_id, call.idem_key)
+            if winner is not None:
+                return winner, True
+            return result, False
+        except CorruptLedgerEntryError:
+            logger.error(
+                "corrupt_ledger_entry workspace_id=%s call_id=%s",
+                ctx.workspace_id,
+                call.call_id,
+            )
+            return result, False
+        except Exception as exc:  # noqa: BLE001 - fail open, never lose live tool result
+            logger.warning(
+                "idempotency ledger store failed: workspace_id=%s error=%s",
+                ctx.workspace_id,
+                type(exc).__name__,
+            )
+            return result, False
 
     def _record_outcome(
         self,
@@ -279,6 +359,16 @@ def _should_retry(result: ToolResult, attempts: int, policy: RetryPolicy) -> boo
         and result.error.retryable
         and result.error.code in _RETRYABLE_CODES
         and attempts < policy.max_attempts
+    )
+
+
+def _is_terminal(result: ToolResult) -> bool:
+    if result.status == "succeeded":
+        return True
+    return (
+        result.error is not None
+        and not result.error.retryable
+        and result.error.code not in _NON_CACHEABLE_ERROR_CODES
     )
 
 

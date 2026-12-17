@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Task 3.2 [#164], Task 3.4 [#166], and Task 3.5 [#163], 17 December 2026)
+## Verified technical state (updated for Task 3.2 [#164], Task 3.4 [#166], Task 3.5 [#163], and Task 3.6 [#135], 17 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -89,9 +89,12 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   statement_timeout = 0`, SHA-256 checksum checks, and `prepare=False` in [`migrations.py`](../src/felops/adapters/postgres/migrations.py)
   so multi-statement SQL files execute cleanly on real Postgres) run via `uv run python -m felops.app.migrate`
   and on startup when enabled; the numbered migrations now include
-  [`0001_baseline.sql`](../src/felops/adapters/postgres/sql/0001_baseline.sql) and
+  [`0001_baseline.sql`](../src/felops/adapters/postgres/sql/0001_baseline.sql),
   [`0002_jobs.sql`](../src/felops/adapters/postgres/sql/0002_jobs.sql) (`jobs` table plus
-  workspace-scoped partial unique indexes). Postgres vendors (`psycopg`, `psycopg_pool`,
+  workspace-scoped partial unique indexes), and
+  [`0003_idempotency_ledger.sql`](../src/felops/adapters/postgres/sql/0003_idempotency_ledger.sql)
+  (`idempotency_ledger` table with `PRIMARY KEY (workspace_id, idem_key)` and a `created_at` index).
+  Postgres vendors (`psycopg`, `psycopg_pool`,
   `langgraph_checkpoint_postgres`) are forbidden across `services`, `orchestrator`, `domain`,
   `ports`, and `api` via `import-linter` (`7` contracts) and deferred off import paths.
 - **Wiring** ([`container.py`](../src/felops/app/container.py), [`main.py`](../src/felops/api/main.py)):
@@ -111,7 +114,10 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   and `tools.subagents_dir` exist, and `ToolRegistry` + `PolicyEngine` + `Executor` into
   `build_graph()` when `BACKEND__URL` (which requires a valid `AUTH__AI_IDENTITY_TOKEN` at startup)
   and the seed catalog (`tools.catalog_path` copied in [`Dockerfile`](../docker/Dockerfile)) are
-  present. `Container.catalog_source` is built late from the validated connector config, `lifespan`
+  present. `Container.ledger` wires `PostgresLedger(PostgresPool)` when Postgres is active and
+  falls back to `InMemoryLedger` otherwise, injecting the resolved ledger into `Executor` via
+  `ExecutorOptions(ledger=...)`. `Container.catalog_source` is built late from the validated
+  connector config, `lifespan`
   runs the startup sync before serving, and the client is closed on shutdown. When `BACKEND__URL`
   is omitted, the graph runs RAG-only without proposing unexecutable tools.
 - **Settings** ([`settings.py`](../src/felops/app/settings.py)): priority is constructor arguments,
@@ -127,7 +133,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `persona` and `wizard_block` ([`reasoner.py`](../src/felops/orchestrator/nodes/reasoner.py)); no
   node loads `router.md` or `responder.md`.
 - **Tool domain** ([`domain/tools.py`](../src/felops/domain/tools.py), [`ports/tools.py`](../src/felops/ports/tools.py)):
-  `SideEffectClass`, `ToolSpec`, `ToolOutcome`, `ExecutionScope`, `ToolCallRequest`,
+  `SideEffectClass`, `ToolSpec`, `ToolOutcome` (including `deduplicated`), `ExecutionScope`, `ToolCallRequest`,
   `ProposedToolCall`, `ToolResult`, `ToolError`, `mock_preview_write`, pure `effective_tools(P, S)`
   (task 1.11), the `CatalogSnapshot` loader schema (task 1.12), plus `ToolRegistryPort`,
   `CatalogSource` with `CatalogFetchError`, and `ToolExecutor` protocols.
@@ -142,10 +148,25 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **Executor** ([`executor.py`](../src/felops/services/executor.py)):
   `Executor` v0 (task 2.2) validates arguments against the catalog, requires an explicit
   `ExecutionScope` (no fake default ids), builds catalog-verified `ToolCallRequest` payloads
-  through `Connector.call`, mocks side-effecting preview writes, emits best-effort `tool.started` /
-  `tool.completed` events (wired per call via [`emit_to_stream`](../src/felops/orchestrator/stream_events.py) in [`nodes/executor.py`](../src/felops/orchestrator/nodes/executor.py) so `MessageService` publishes live `tool.*` SSE envelopes without duplicating them in `execution_trace`), and retries only non-terminal Backend failures (`backend_timeout`,
-  `backend_unavailable`, `execution_in_progress`) with the same `idem_key`; terminal provider errors
-  remain the Backend's retry responsibility, and a duplicate key replays the stored result/error.
+  through `Connector.call`, and mocks side-effecting preview writes. Task 3.6 uses
+  `IdempotencyLedger` for all non-preview calls, both reads and side-effecting calls; each new
+  invocation receives a fresh `idem_key` in `tool_selector`. It replays stored terminal outcomes
+  with `attempts=0` and `deduplicated=True`, emitting `tool.started` and `tool.completed`. Live calls
+  retry only non-terminal Backend failures (`backend_timeout`, `backend_unavailable`,
+  `execution_in_progress`) with the same `idem_key`; terminal provider errors remain the Backend's
+  retry responsibility. The ledger skips retryable, transport, auth, and malformed failures, and
+  fails open while logging only safe `type(exc).__name__` values or the `corrupt_ledger_entry` marker.
+  Best-effort `tool.*` events are also wired per call via
+  [`emit_to_stream`](../src/felops/orchestrator/stream_events.py) in
+  [`nodes/executor.py`](../src/felops/orchestrator/nodes/executor.py), so `MessageService` publishes
+  live SSE envelopes without duplicating them in `execution_trace`.
+- **Idempotency ledger** ([`ports/ledger.py`](../src/felops/ports/ledger.py), [`adapters/postgres/ledger.py`](../src/felops/adapters/postgres/ledger.py), [`services/ledger.py`](../src/felops/services/ledger.py)):
+  `IdempotencyLedger` is workspace-scoped and first-writer-wins. A cold-miss race is reconciled
+  when `put()` returns `False`: the executor re-reads and uses the winning stored result. The
+  Postgres adapter uses the shared pool and `0003_idempotency_ledger.sql`; `InMemoryLedger` provides
+  the fallback. Only terminal outcomes are cached, excluding retryable, transport, auth, and
+  malformed failures; lookup and store errors fail open with safe exception-type or
+  `corrupt_ledger_entry` logging.
 - **Backend connector** ([`connector/backend.py`](../src/felops/adapters/connector/backend.py)):
   `BackendConnector` implements the `Connector` port over `POST /internal/workspaces/{workspace_id}/tools/call`
   with `AUTH__AI_IDENTITY_TOKEN`, omits `conversationId` for preview reads, and polls bounded `202 running`
@@ -156,7 +177,8 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   against `ToolRegistry.effective_for` (`DENY` outside `E_s` or on missing `agent_config`) and
   `requires_approval` (`REQUIRE_APPROVAL` / `ALLOW`), and is wired into `policy_check` in
   [`graph.py`](../src/felops/orchestrator/graph.py).
-- **Ports** ([`ports/`](../src/felops/ports/)): connector, embedding, ingestion, jobs, llm, memory,
+- **Ports** ([`ports/`](../src/felops/ports/)): connector, embedding, ingestion, jobs, ledger
+  (`IdempotencyLedger`, `CorruptLedgerEntryError`), llm, memory,
   policy, prompts, retrieval, tools, vector. No memory adapter exists.
 - **Mocks** ([`mocks/`](../mocks/)): the mock backend serves `/catalog`, `/catalog/push`, config
   fixtures, `/files` (text, binary `.pdf`/`.docx`, and `.html` KB documents), `/webhooks/ai`, and
@@ -237,7 +259,7 @@ was not read.
 | 2.9 | Retrieval eval seed | Done ([brief](work/2.9-retrieval-eval-seed/brief.md), [plan](work/2.9-retrieval-eval-seed/plan.md)) | [#31](https://github.com/FelOps-platform/felops-ai/issues/31) | [#160](https://github.com/FelOps-platform/felops-ai/pull/160) |
 | 2.10 | Catalog sync | Done ([brief](work/2.10-catalog-sync/brief.md), [plan](work/2.10-catalog-sync/plan.md)) | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | [#158](https://github.com/FelOps-platform/felops-ai/pull/158) |
 
-**P3, Approval and resume:** five done (Task 3.1 [#162](https://github.com/FelOps-platform/felops-ai/pull/162), Task 3.2 [#164](https://github.com/FelOps-platform/felops-ai/pull/164), Task 3.3 [#133](https://github.com/FelOps-platform/felops-ai/pull/133), Task 3.4 [#166](https://github.com/FelOps-platform/felops-ai/pull/166), Task 3.5 [#163](https://github.com/FelOps-platform/felops-ai/pull/163)), one in review (Task 3.6 [#135](https://github.com/FelOps-platform/felops-ai/pull/135)), five not started, one superseded.
+**P3, Approval and resume:** six done (Task 3.1 [#162](https://github.com/FelOps-platform/felops-ai/pull/162), Task 3.2 [#164](https://github.com/FelOps-platform/felops-ai/pull/164), Task 3.3 [#133](https://github.com/FelOps-platform/felops-ai/pull/133), Task 3.4 [#166](https://github.com/FelOps-platform/felops-ai/pull/166), Task 3.5 [#163](https://github.com/FelOps-platform/felops-ai/pull/163), Task 3.6 [#135](https://github.com/FelOps-platform/felops-ai/pull/135)), five not started, one superseded.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
@@ -246,7 +268,7 @@ was not read.
 | 3.3 | Policy v1: `requires_approval` | Done | [#34](https://github.com/FelOps-platform/felops-ai/issues/34) | [#133](https://github.com/FelOps-platform/felops-ai/pull/133) |
 | 3.4 | Approval decision endpoint | Done ([brief](work/3.4-approval-decision-endpoint/brief.md), [plan](work/3.4-approval-decision-endpoint/plan.md)) | [#35](https://github.com/FelOps-platform/felops-ai/issues/35) | [#166](https://github.com/FelOps-platform/felops-ai/pull/166) |
 | 3.5 | Jobs table, `GET .../jobs/{id}` | Done ([brief](work/3.5-jobs-table-status-endpoint/brief.md), [plan](work/3.5-jobs-table-status-endpoint/plan.md)) | [#36](https://github.com/FelOps-platform/felops-ai/issues/36) | [#163](https://github.com/FelOps-platform/felops-ai/pull/163) |
-| 3.6 | Idempotency ledger | In review | [#37](https://github.com/FelOps-platform/felops-ai/issues/37) | [#135](https://github.com/FelOps-platform/felops-ai/pull/135) |
+| 3.6 | Idempotency ledger | Done ([brief](work/3.6-idempotency-ledger/brief.md), [plan](work/3.6-idempotency-ledger/plan.md)) | [#37](https://github.com/FelOps-platform/felops-ai/issues/37) | [#135](https://github.com/FelOps-platform/felops-ai/pull/135) |
 | 3.7 | Tool outcome handling (the issue still says Verifier v0, marked superseded) | Superseded | [#38](https://github.com/FelOps-platform/felops-ai/issues/38) | [#136](https://github.com/FelOps-platform/felops-ai/pull/136) (closed) |
 | 3.8 | Planner v0 | Not started | [#39](https://github.com/FelOps-platform/felops-ai/issues/39) | – |
 | 3.9 | Tool failure path (post-approval end-to-end verified in 3.4 [#166]) | Not started | [#40](https://github.com/FelOps-platform/felops-ai/issues/40) | – |
@@ -260,7 +282,7 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## In flight
 
-- **Open Phase 3 PR:** [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (Task 3.6 idempotency ledger); see the table above.
+- No open Phase 3 PRs remain.
 - **[#38](https://github.com/FelOps-platform/felops-ai/issues/38)** (task 3.7): a 27 November comment marks the Verifier v0 scope superseded
   because verification moved to the Backend ([ADR-0004](adr/ADR-0004-backend-owns-verification.md)).
 
@@ -296,7 +318,3 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
   polls `POST .../tools/call` with the same `idempotencyKey` up to `backend.max_running_polls` times
   and returns `execution_in_progress` (`retryable=True`) if still running; a dedicated Backend execution
   status endpoint is not defined in the contract.
-
-## Unknown
-
-- Code on open PR [#135](https://github.com/FelOps-platform/felops-ai/pull/135); only its GitHub metadata was read.
