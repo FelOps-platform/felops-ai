@@ -18,6 +18,7 @@ from felops.app.settings import (
     IngestionPdfSettings,
     IngestionUrlSettings,
     IngestionVisionSettings,
+    PlannerSettings,
     Settings,
     VisionConfig,
     redact_dsn,
@@ -33,6 +34,7 @@ _ENV_PREFIXES = (
     "AUTH__",
     "BACKEND__",
     "TOOLS__",
+    "PLANNER__",
     "DATABASE__",
 )
 
@@ -704,7 +706,7 @@ def test_tools_settings_defaults_and_env_overrides(
     root = Path(__file__).resolve().parents[3]
     assert defaults.tools.catalog_path == "fixtures/catalog/catalog.json"
     assert defaults.tools.subagents_dir == "config/subagents"
-    assert defaults.tools.max_steps == 1
+    assert defaults.tools.max_steps == 2
     assert defaults.tools.resolve_catalog_path() == (
         root / "fixtures/catalog/catalog.json"
     ).resolve()
@@ -726,6 +728,71 @@ def test_tools_approval_ttl_env_override_and_validation(
     assert Settings(_env_file=None).tools.approval_ttl_seconds == 3600.0
 
     monkeypatch.setenv("TOOLS__APPROVAL_TTL_SECONDS", bad_ttl)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
+def test_planner_settings_defaults_and_env_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    defaults = Settings(_env_file=None)
+    assert defaults.planner.max_steps == 2
+    assert defaults.planner.plan_timeout_seconds == 15.0
+    assert defaults.planner.max_duration_seconds == 45.0
+
+    monkeypatch.setenv("PLANNER__MAX_STEPS", "1")
+    monkeypatch.setenv("PLANNER__PLAN_TIMEOUT_SECONDS", "5.5")
+    monkeypatch.setenv("PLANNER__MAX_DURATION_SECONDS", "30.0")
+    overridden = Settings(_env_file=None)
+    assert overridden.planner.max_steps == 1
+    assert overridden.planner.plan_timeout_seconds == 5.5
+    assert overridden.planner.max_duration_seconds == 30.0
+
+
+@pytest.mark.parametrize("bad_steps", [0, 3, -1])
+def test_planner_settings_reject_out_of_range_max_steps(bad_steps: int) -> None:
+    with pytest.raises(ValidationError, match="max_steps"):
+        PlannerSettings(max_steps=bad_steps)
+
+
+def test_planner_settings_reject_bool_max_steps() -> None:
+    with pytest.raises(ValidationError, match="max_steps"):
+        PlannerSettings(max_steps=True)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_bool", [True, False])
+def test_planner_settings_reject_bool_durations(bad_bool: bool) -> None:
+    with pytest.raises(ValidationError):
+        PlannerSettings(plan_timeout_seconds=bad_bool)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        PlannerSettings(max_duration_seconds=bad_bool)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_float", [0.0, -1.0, math.nan, math.inf, -math.inf])
+def test_planner_settings_reject_non_finite_or_non_positive_timeouts(
+    bad_float: float,
+) -> None:
+    with pytest.raises(ValidationError):
+        PlannerSettings(plan_timeout_seconds=bad_float)
+    with pytest.raises(ValidationError):
+        PlannerSettings(max_duration_seconds=bad_float)
+
+
+@pytest.mark.parametrize("bad_value", ["0", "-1", "nan", "inf"])
+def test_planner_settings_env_validation(
+    monkeypatch: pytest.MonkeyPatch, bad_value: str
+) -> None:
+    monkeypatch.setenv("PLANNER__PLAN_TIMEOUT_SECONDS", bad_value)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+    monkeypatch.delenv("PLANNER__PLAN_TIMEOUT_SECONDS")
+    monkeypatch.setenv("PLANNER__MAX_DURATION_SECONDS", bad_value)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+    monkeypatch.delenv("PLANNER__MAX_DURATION_SECONDS")
+    monkeypatch.setenv("PLANNER__MAX_STEPS", "3")
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
 

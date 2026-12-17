@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from datetime import datetime
 
@@ -20,6 +21,7 @@ from felops.orchestrator.nodes import (
     make_approval_request_node,
     make_executor_node,
     make_guardrails_in_node,
+    make_planner_node,
     make_policy_check_node,
     make_reasoner_node,
     make_responder_node,
@@ -28,10 +30,43 @@ from felops.orchestrator.nodes import (
     router,
 )
 from felops.ports.llm import LLMProvider
+from felops.ports.planner import PlannerPort
 from felops.ports.policy import PolicyEvaluator
 from felops.ports.prompts import PromptStore
 from felops.ports.retrieval import RetrievalStrategy
 from felops.ports.tools import ToolExecutor, ToolRegistryPort
+
+
+def _after_planner(state: AgentState) -> str:
+    if state.handoff is not None or (
+        state.policy_decision is not None
+        and state.policy_decision.decision is PolicyDecision.DENY
+    ):
+        return "responder"
+    if state.proposed_tool_call is not None:
+        return "tool_selector"
+    if state.plan is None or not state.plan.steps:
+        return "responder"
+    if state.plan.is_complete():
+        return "reasoner"
+    step = state.plan.current_step()
+    if step is None or step.status == "failed":
+        return "responder"
+    if step.tool_id is None:
+        return "retriever"
+    return "reasoner"
+
+
+def _after_retriever(state: AgentState) -> str:
+    if state.handoff is not None:
+        return "responder"
+    if (
+        state.plan is not None
+        and not state.plan.is_complete()
+        and not state.plan.has_failed_step()
+    ):
+        return "planner"
+    return "reasoner"
 
 
 def _after_reasoner(state: AgentState) -> str:
@@ -66,9 +101,17 @@ def _after_approval_gate(state: AgentState) -> str:
 
 
 def _after_executor(state: AgentState) -> str:
-    # A failed or fail-closed execution hands off; a success loops back so the
-    # reasoner can ground its answer in the verified tool result.
-    return "responder" if state.handoff is not None else "reasoner"
+    # A failed or fail-closed execution hands off; active plans re-enter planner
+    # while legacy single-step runs return to reasoner for final grounding.
+    if state.handoff is not None:
+        return "responder"
+    if (
+        state.plan is not None
+        and not state.plan.is_complete()
+        and not state.plan.has_failed_step()
+    ):
+        return "planner"
+    return "reasoner"
 
 
 def build_graph(
@@ -80,9 +123,12 @@ def build_graph(
     tool_registry: ToolRegistryPort | None = None,
     policy_evaluator: PolicyEvaluator | None = None,
     tool_executor: ToolExecutor | None = None,
+    planner: PlannerPort | None = None,
     confidence_threshold: float = 0.55,
     retrieval_k: int = 5,
-    max_tool_steps: int = 1,
+    max_tool_steps: int | None = None,
+    max_plan_steps: int = 2,
+    max_plan_duration_seconds: float = 45.0,
     approval_ttl_seconds: float = 86_400.0,
     clock: Callable[[], datetime] | None = None,
     guardrails_block_predicate: Callable[[str], bool] | None = None,
@@ -92,11 +138,47 @@ def build_graph(
     Without ``tool_registry`` the graph behaves exactly like Graph v1: the model
     is offered no tools and a ``task`` intent takes the safe responder fallback.
     """
+    if (
+        isinstance(max_plan_steps, bool)
+        or not isinstance(max_plan_steps, int)
+        or not (1 <= max_plan_steps <= 2)
+    ):
+        raise ValueError(
+            f"max_plan_steps must be an int between 1 and 2, got {max_plan_steps!r}"
+        )
+    if (
+        isinstance(max_plan_duration_seconds, bool)
+        or not isinstance(max_plan_duration_seconds, (int, float))
+        or not math.isfinite(float(max_plan_duration_seconds))
+        or float(max_plan_duration_seconds) <= 0.0
+    ):
+        raise ValueError(
+            "max_plan_duration_seconds must be a finite positive float, "
+            f"got {max_plan_duration_seconds!r}"
+        )
+    effective_max_tool_steps = (
+        max_tool_steps
+        if max_tool_steps is not None
+        else (max_plan_steps if planner is not None else 1)
+    )
+    if (
+        isinstance(effective_max_tool_steps, bool)
+        or not isinstance(effective_max_tool_steps, int)
+        or effective_max_tool_steps < 1
+    ):
+        raise ValueError(
+            f"max_tool_steps must be an int >= 1, got {effective_max_tool_steps!r}"
+        )
+
     if checkpointer is None:
         checkpointer = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES))
 
     tools_enabled = llm is not None and tool_registry is not None
-    task_target = "reasoner" if tools_enabled else "responder"
+    task_target = (
+        "planner"
+        if (tools_enabled and planner is not None)
+        else ("reasoner" if tools_enabled else "responder")
+    )
 
     builder = StateGraph(AgentState)
     builder.add_node(
@@ -104,6 +186,18 @@ def build_graph(
         make_guardrails_in_node(block_predicate=guardrails_block_predicate),
     )
     builder.add_node("router", router)
+    builder.add_node(
+        "planner",
+        make_planner_node(
+            planner,
+            tool_registry,
+            max_plan_steps=max_plan_steps,
+            max_tool_steps=effective_max_tool_steps,
+            max_plan_duration_seconds=max_plan_duration_seconds,
+            has_retriever=retriever is not None,
+            clock=clock,
+        ),
+    )
     builder.add_node("retriever", make_retriever_node(retriever, k=retrieval_k))
     builder.add_node(
         "reasoner",
@@ -112,7 +206,7 @@ def build_graph(
             prompt_store,
             tool_registry=tool_registry,
             confidence_threshold=confidence_threshold,
-            max_tool_steps=max_tool_steps,
+            max_tool_steps=effective_max_tool_steps,
         ),
     )
     builder.add_node("tool_selector", make_tool_selector_node(tool_registry))
@@ -147,13 +241,29 @@ def build_graph(
         {
             "human_control": END,
             "question": "retriever",
-            # Planner (task 3.8) is not built: a task goes straight to the reasoner,
-            # which may propose one tool call over the effective tools.
             "task": task_target,
             "greeting": "responder",
         },
     )
-    builder.add_edge("retriever", "reasoner")
+    builder.add_conditional_edges(
+        "planner",
+        _after_planner,
+        {
+            "tool_selector": "tool_selector",
+            "retriever": "retriever",
+            "reasoner": "reasoner",
+            "responder": "responder",
+        },
+    )
+    builder.add_conditional_edges(
+        "retriever",
+        _after_retriever,
+        {
+            "planner": "planner",
+            "reasoner": "reasoner",
+            "responder": "responder",
+        },
+    )
     builder.add_conditional_edges(
         "reasoner",
         _after_reasoner,
@@ -182,7 +292,7 @@ def build_graph(
     builder.add_conditional_edges(
         "executor",
         _after_executor,
-        {"reasoner": "reasoner", "responder": "responder"},
+        {"planner": "planner", "reasoner": "reasoner", "responder": "responder"},
     )
     builder.add_edge("responder", END)
     return builder.compile(checkpointer=checkpointer)

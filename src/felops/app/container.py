@@ -25,6 +25,7 @@ from felops.ports.ingestion import ImageStore, VisionClient
 from felops.ports.jobs import JobRepository
 from felops.ports.ledger import IdempotencyLedger
 from felops.ports.llm import LLMProvider
+from felops.ports.planner import PlannerPort
 from felops.ports.policy import PolicyEvaluator
 from felops.ports.prompts import PromptStore
 from felops.ports.retrieval import RetrievalStrategy
@@ -37,6 +38,7 @@ from felops.services.jobs import InMemoryJobRepository
 from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
 from felops.services.ledger import InMemoryLedger
 from felops.services.message_service import MessageService
+from felops.services.planner import Planner
 from felops.services.policy import PolicyEngine
 from felops.services.retrieval.dense import DenseRetriever
 from felops.services.tool_registry import ToolRegistry
@@ -63,6 +65,7 @@ class Container:
     knowledge_sources: KnowledgeSourceService | None = None
     tool_registry: ToolRegistryPort | None = None
     policy_evaluator: PolicyEvaluator | None = None
+    planner: PlannerPort | None = None
     executor: ToolExecutor | None = None
     postgres: PostgresPool | None = None
     jobs: JobRepository | None = None
@@ -135,6 +138,7 @@ def init_container(
     image_store: ImageStore | None = None,
     tool_registry: ToolRegistryPort | None = None,
     policy_evaluator: PolicyEvaluator | None = None,
+    planner: PlannerPort | None = None,
     tool_executor: ToolExecutor | None = None,
     jobs: JobRepository | None = None,
     ledger: IdempotencyLedger | None = None,
@@ -324,6 +328,20 @@ def init_container(
     ):
         resolved_retriever = DenseRetriever(resolved_embedding, resolved_vector_store)
 
+    resolved_planner: PlannerPort | None
+    if planner is not None:
+        resolved_planner = planner
+    elif resolved_llm is not None and resolved_tool_registry is not None and tools_wired:
+        resolved_planner = Planner(
+            resolved_llm,
+            resolved_tool_registry,
+            resolved_prompt_store,
+            max_steps=resolved_settings.planner.max_steps,
+            timeout_seconds=resolved_settings.planner.plan_timeout_seconds,
+        )
+    else:
+        resolved_planner = None
+
     graph = build_graph(
         checkpointer=resolved_checkpointer,
         llm=resolved_llm,
@@ -332,7 +350,10 @@ def init_container(
         tool_registry=resolved_tool_registry if tools_wired else None,
         policy_evaluator=resolved_policy if tools_wired else None,
         tool_executor=resolved_executor if tools_wired else None,
+        planner=resolved_planner if tools_wired else None,
         max_tool_steps=resolved_settings.tools.max_steps,
+        max_plan_steps=resolved_settings.planner.max_steps,
+        max_plan_duration_seconds=resolved_settings.planner.max_duration_seconds,
         approval_ttl_seconds=resolved_settings.tools.approval_ttl_seconds,
     )
     if graph.checkpointer is None:
@@ -443,6 +464,7 @@ def init_container(
         knowledge_sources=knowledge_sources,
         tool_registry=resolved_tool_registry,
         policy_evaluator=resolved_policy,
+        planner=resolved_planner,
         executor=resolved_executor,
         postgres=resolved_postgres,
         jobs=resolved_jobs,

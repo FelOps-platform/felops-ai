@@ -17,7 +17,7 @@ felops-ai/
 │   └── subagents/                  # SubAgentSpec manifests (customer_support.json)
 │
 ├── prompts/                        # file PromptStore source (§5.2, #147). Git-versioned templates.
-│   ├── platform/                   # default.md, router.md, responder.md, wizard_block.md
+│   ├── platform/                   # default.md, router.md, responder.md, wizard_block.md, planner.md (P3·3.8)
 │   └── customer_support/           # P1·1.6 — persona.md
 │
 ├── fixtures/                       # P0·0.10, #152, #156 — catalog/catalog.json, kb/ (AR+EN .txt, .pdf & .docx), qa/qa_seed.jsonl
@@ -47,7 +47,7 @@ felops-ai/
 │
 ├── docs/                           # architecture, contracts, ADRs, work records
 │   ├── .gitkeep                    # placeholder
-│   ├── adr/                        # ADR-0001..ADR-0009, README.md
+│   ├── adr/                        # ADR-0001..ADR-0010 (incl. ADR-0010-bounded-planner-v0-port-and-hybrid-dispatch.md), README.md
 │   ├── new_version/                # ai_system_design_and_architecture.md, ai-service-contract.md, Execution Plan
 │   ├── templates/                  # ADR-template.md, feature-template.md, implementation-plan-template.md
 │   ├── work/                       # active multi-slice task records (README.md)
@@ -62,11 +62,12 @@ felops-ai/
 │   │   ├── 3.4-approval-decision-endpoint/ # brief.md, plan.md (POST approval decision, resume job, tool-failure handoff)
 │   │   ├── 3.5-jobs-table-status-endpoint/ # brief.md, plan.md (Postgres jobs table, JobRepository, GET /jobs/{id})
 │   │   ├── 3.6-idempotency-ledger/ # brief.md, plan.md (Executor idempotency ledger on shared Postgres pool, replay events & concurrency reconciliation)
+│   │   ├── 3.8-planner-v0/         # brief.md, plan.md (bounded planner, hybrid dispatch, pause-safe duration cap)
 │   │   └── pre-p3-hardening/       # plan.md (H1/H2, M1–M6, L1–L2, L4–L6 fixes; deferred items)
 │   ├── project-context.md          # verified technical state on dev
 │   └── tree.txt                    # repository structure map (this file)
 │
-├── tests/                          # unit (adapters incl. test_docx_parser_security.py, test_postgres_config_and_pool.py, test_postgres_migrations.py, test_postgres_checkpointer.py, test_postgres_jobs.py, test_postgres_ledger.py, api incl. test_agents.py, test_approvals.py, test_jobs.py, app, domain incl. test_approval_helpers.py, evals, mocks, orchestrator incl. test_approval_gate.py, test_approval_resume_ledger.py, ports/test_ingestion_ports.py, ports/test_job_repository_contract.py, services incl. test_approval_resume.py, test_memory_ledger.py, test_run_graph_job.py), integration (incl. test_postgres_checkpointer_live.py, test_approval_decision_live.py, test_approval_gate_live.py, test_jobs_live.py, test_postgres_ledger_live.py), support/docx_builder.py, fakes (incl. jobs.py, job_contract.py)
+├── tests/                          # unit (adapters incl. test_docx_parser_security.py, test_postgres_config_and_pool.py, test_postgres_migrations.py, test_postgres_checkpointer.py, test_postgres_jobs.py, test_postgres_ledger.py, api incl. test_agents.py, test_approvals.py, test_jobs.py, app, domain incl. test_approval_helpers.py, evals, mocks, orchestrator incl. test_approval_gate.py, test_approval_resume_ledger.py, test_planner_v0.py, ports/test_ingestion_ports.py, ports/test_job_repository_contract.py, services incl. test_approval_resume.py, test_memory_ledger.py, test_run_graph_job.py), integration (incl. test_approval_decision_live.py, test_approval_gate_live.py, test_jobs_live.py, test_planner_v0_live.py, test_postgres_checkpointer_live.py, test_postgres_ledger_live.py), support/docx_builder.py, fakes (incl. jobs.py, job_contract.py)
 │
 └── src/felops/
     ├── domain/                     # shared language, pure logic (§4.1 inv.7). No I/O. Anyone may import.
@@ -77,6 +78,8 @@ felops-ai/
     │   ├── job.py                  # P1·1.7, P3·3.2, P3·3.5 — JobStatus, JobType, ALLOWED_FROM, validate_transition, ActiveJobExists, DuplicateApprovalId, hydrate_job_metadata
     │   ├── knowledge_source.py     # source record domain model
     │   ├── memory.py               # memory scope and item types
+    │   ├── plan.py                 # P3·3.8 — Plan, PlanStep, PlanRequest, PlanResult
+    │   ├── prompts.py              # P3·3.8 — shared prompt sanitization and wizard-block rendering
     │   ├── policy.py               # P2·2.3 — PolicyDecision, Decision (§4 Policy)
     │   ├── retrieval_types.py      # Query, VectorItem, Filter, Hit, RetrievedChunk
     │   ├── state.py                # P0·0.3, P3·3.2 — AgentState (§6.1), Approval
@@ -94,6 +97,7 @@ felops-ai/
     │   ├── memory.py               # P0·0.6 — MemoryStore
     │   ├── policy.py               # P2·2.3 — PolicyEvaluator (§4 Policy, §5.1)
     │   ├── prompts.py              # P0·0.4 — PromptStore
+    │   ├── planner.py              # P3·3.8 — PlannerPort
     │   ├── retrieval.py            # P1·1.4 — RetrievalStrategy
     │   ├── tools.py                # P2·2.4, P2·2.10 — ToolRegistryPort (apply_catalog, subagent_ids, predefined_tool_ids), CatalogSource, CatalogFetchError, ToolExecutor
     │   └── vector.py               # P0·0.5 — VectorStore
@@ -120,6 +124,7 @@ felops-ai/
     │   ├── ledger.py               # P3·3.6 — InMemoryLedger
     │   ├── message_service.py      # P1·1.7, P2·2.5, P2·2.6, P3·3.4, P3·3.5 — async message job runner (run_graph_job), JobRepository-backed idempotency & pause lifecycle, approval decision resume (Command(resume=...)), agent_config snapshot + effective_tools recompute, TraceEvent dispatch
     │   ├── model_gateway.py        # P0 — one provider, direct (plan §5 map) · v1 P5 · tiers P8
+    │   ├── planner.py              # P3·3.8 — bounded Planner service
     │   ├── policy.py               # P2·2.3 / P3·3.3 — PolicyEngine v1 (allowlist + requires_approval, §4 Policy)
     │   ├── retrieval/              # P1·1.4 — dense.py (DenseRetriever)
     │   └── tool_registry.py        # P2·2.1, P2·2.5, P2·2.10 — ToolRegistry (catalog copy, pinned reads, predefined P, effective_for, recompute)
@@ -130,10 +135,12 @@ felops-ai/
     │   ├── stream_events.py        # P2·2.6 — guarded LangGraph custom-stream adapter (emit_to_stream)
     │   └── nodes/                  # one file per §6.2 node
     │       ├── _message_utils.py   # message extraction helpers
+    │       ├── _plan_utils.py      # P3·3.8 — plan step and duration helpers
     │       ├── approval_gate.py    # P3·3.2 — two-node approval_request & approval_gate (ADR-0009, interrupt() pause & fail-closed resume)
     │       ├── executor.py         # P2·2.4, P2·2.6 — authorised tool execution + live tool.* stream events
     │       ├── guardrails.py       # P1·1.5, P2·2.4 — input guardrails stub + per-turn channel reset
     │       ├── policy_check.py     # P2·2.4 — PolicyEvaluator gate (ALLOW / REQUIRE_APPROVAL / DENY)
+    │       ├── planner.py          # P3·3.8 — plan.created, hybrid dispatch, bounded plan loop
     │       ├── reasoner.py         # P1·1.5, P2·2.4 — grounded RAG + tool-calling synthesis
     │       ├── responder.py        # P0·0.9, P1·1.5, P2·2.4 — final response & handoff/policy formatting
     │       ├── retriever.py        # P1·1.5 — namespace-scoped retrieval node

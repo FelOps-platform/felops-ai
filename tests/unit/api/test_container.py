@@ -65,6 +65,7 @@ from felops.services.event_bus import EventBus
 from felops.services.executor import Executor
 from felops.services.ingestion import IngestionPipeline
 from felops.services.message_service import MessageService
+from felops.services.planner import Planner
 from felops.services.policy import PolicyEngine
 from felops.services.retrieval.dense import DenseRetriever
 from felops.services.tool_registry import ToolRegistry
@@ -1062,6 +1063,84 @@ def test_init_container_wires_tool_pipeline_when_backend_configured(
     assert captured["policy_evaluator"] is container.policy_evaluator
     assert captured["tool_executor"] is container.executor
     assert captured["max_tool_steps"] == 3
+
+
+def test_init_container_auto_wires_planner_when_backend_and_llm_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(root / "fixtures/catalog/catalog.json"))
+    monkeypatch.setenv("TOOLS__SUBAGENTS_DIR", str(root / "config/subagents"))
+    monkeypatch.setenv("LLM__API_KEY", "test-api-key")
+    monkeypatch.setenv("LLM__PROVIDER", "openai")
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=Settings(_env_file=None))
+
+    assert isinstance(container.planner, Planner)
+    assert container.planner._max_steps == 2  # noqa: SLF001
+    assert container.planner._timeout_seconds == 15.0  # noqa: SLF001
+    assert captured["planner"] is container.planner
+    assert captured["max_plan_steps"] == 2
+    assert captured["max_plan_duration_seconds"] == 45.0
+
+
+def test_init_container_leaves_planner_none_without_llm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(root / "fixtures/catalog/catalog.json"))
+    monkeypatch.setenv("TOOLS__SUBAGENTS_DIR", str(root / "config/subagents"))
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+
+    assert container.planner is None
+    assert captured["planner"] is None
+    assert captured["max_plan_steps"] == 2
+    assert captured["max_plan_duration_seconds"] == 45.0
+
+
+def test_init_container_leaves_planner_none_without_backend_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("TOOLS__CATALOG_PATH", str(root / "fixtures/catalog/catalog.json"))
+    monkeypatch.setenv("TOOLS__SUBAGENTS_DIR", str(root / "config/subagents"))
+    monkeypatch.setenv("LLM__API_KEY", "test-api-key")
+    monkeypatch.setenv("LLM__PROVIDER", "openai")
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=Settings(_env_file=None))
+
+    assert container.planner is None
+    assert captured["planner"] is None
+    assert captured["tool_registry"] is None
+
+
+def test_init_container_forwards_explicit_planner_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _capture_graph_build(monkeypatch)
+    planner = object()
+    reg = object()
+    pol = object()
+    exe = object()
+
+    container = init_container(
+        settings=_unconfigured_settings(monkeypatch),
+        tool_registry=reg,  # type: ignore[arg-type]
+        policy_evaluator=pol,  # type: ignore[arg-type]
+        tool_executor=exe,  # type: ignore[arg-type]
+        planner=planner,  # type: ignore[arg-type]
+    )
+
+    assert container.planner is planner
+    assert captured["planner"] is planner
 
 
 def test_init_container_keeps_tools_unwired_on_graph_without_backend(

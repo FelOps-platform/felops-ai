@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import socket
@@ -47,7 +48,7 @@ from felops.services.executor import Executor
 from felops.services.message_service import ConversationBusy, MessageService, SubmitMessageCommand
 from felops.services.policy import PolicyEngine
 from felops.services.tool_registry import ToolRegistry
-from tests.fakes.scripted_llm import ScriptedLLM, answer_step, tool_step
+from tests.fakes.scripted_llm import ScriptedLLM, answer_step, raw_step, tool_step
 
 ROOT = Path(__file__).resolve().parents[2]
 _ENV_FILE = ROOT / ".env"
@@ -833,7 +834,25 @@ async def test_message_service_waiting_approval_and_sse_envelopes_with_postgres_
     thread_id = make_thread_id(workspace_id, conversation_id)
     thread_cfg = make_thread_config(workspace_id, conversation_id)
 
-    llm = ScriptedLLM([tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call_sse_1")])
+    llm = ScriptedLLM(
+        [
+            raw_step(
+                json.dumps(
+                    {
+                        "steps": [
+                            {
+                                "step_id": "step_1",
+                                "description": "Send invoice INV-2210",
+                                "tool_id": "send_invoice",
+                                "depends_on": [],
+                                "arguments": _SEND_INVOICE_ARGS,
+                            }
+                        ]
+                    }
+                )
+            )
+        ]
+    )
     agent_config = _make_agent_config(("send_invoice", True))
     container: Container | None = None
 
@@ -898,10 +917,14 @@ async def test_message_service_waiting_approval_and_sse_envelopes_with_postgres_
             assert snapshot.values["active_approval_id"] == job.approval_id
 
             event_types = [ev.type for ev in events]
+            assert EventType.PLAN_CREATED in event_types
             assert EventType.APPROVAL_REQUIRED in event_types
             assert EventType.MESSAGE_DELTA in event_types
             assert EventType.MESSAGE_FINAL in event_types
             assert EventType.JOB_COMPLETED not in event_types
+            assert event_types.index(EventType.PLAN_CREATED) < event_types.index(
+                EventType.APPROVAL_REQUIRED
+            )
 
             req_env = next(ev for ev in events if ev.type is EventType.APPROVAL_REQUIRED)
             wire = req_env.model_dump(mode="json")

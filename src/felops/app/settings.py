@@ -22,6 +22,7 @@ from pydantic import (
     Field,
     SecretStr,
     StringConstraints,
+    field_validator,
     model_validator,
 )
 from pydantic_settings import (
@@ -453,7 +454,7 @@ class ToolsSettings(BaseModel):
 
     catalog_path: NonBlankStr = "fixtures/catalog/catalog.json"
     subagents_dir: NonBlankStr = "config/subagents"
-    max_steps: int = Field(default=1, ge=1, le=5)
+    max_steps: int = Field(default=2, ge=1, le=5)
     approval_ttl_seconds: float = Field(default=86_400.0, gt=0, allow_inf_nan=False)
 
     def resolve_catalog_path(self) -> Path:
@@ -558,6 +559,28 @@ class DatabaseSettings(BaseModel):
         )
 
 
+class PlannerSettings(BaseModel):
+    """Bounded Planner v0 limits (Design §4.1, ADR-0010)."""
+
+    max_steps: int = Field(default=2, ge=1, le=2)
+    plan_timeout_seconds: float = Field(default=15.0, gt=0, allow_inf_nan=False)
+    max_duration_seconds: float = Field(default=45.0, gt=0, allow_inf_nan=False)
+
+    @field_validator("max_steps", mode="before")
+    @classmethod
+    def _reject_bool_max_steps(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("planner.max_steps must be an integer, not bool")
+        return value
+
+    @field_validator("plan_timeout_seconds", "max_duration_seconds", mode="before")
+    @classmethod
+    def _reject_bool_durations(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("planner duration settings must be numbers, not bool")
+        return value
+
+
 class Settings(BaseSettings):
     """Single source of truth for runtime configuration."""
 
@@ -576,6 +599,7 @@ class Settings(BaseSettings):
     llm: LLMSettings = Field(default_factory=LLMSettings)
     prompts: PromptSettings = Field(default_factory=PromptSettings)
     tools: ToolsSettings = Field(default_factory=ToolsSettings)
+    planner: PlannerSettings = Field(default_factory=PlannerSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
     backend: BackendSettings = Field(default_factory=BackendSettings)
     database: DatabaseSettings = Field(default_factory=DatabaseSettings)

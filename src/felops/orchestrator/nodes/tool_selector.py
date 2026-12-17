@@ -86,6 +86,20 @@ def make_tool_selector_node(
         if state.agent_config is None:
             return _rejection("missing_agent_config")
 
+        if state.plan is not None:
+            active_step = state.plan.current_step()
+            if (
+                active_step is not None
+                and active_step.status == "running"
+                and active_step.tool_id is not None
+                and proposed.tool_id != active_step.tool_id
+            ):
+                logger.info(
+                    "tool selection rejected: tool_id=%s reason=out_of_effective_set",
+                    proposed.tool_id,
+                )
+                return _rejection("out_of_effective_set")
+
         agent_ref = AgentRef(
             agent_id=state.agent_id,
             sub_agent_id=state.sub_agent_id,

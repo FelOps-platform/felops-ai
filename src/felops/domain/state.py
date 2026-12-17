@@ -45,6 +45,8 @@ from felops.domain.agent import (
 from felops.domain.agent import (
     StrictAgentToolConfig as StrictAgentToolConfig,
 )
+from felops.domain.plan import Plan as Plan
+from felops.domain.plan import PlanStep as PlanStep
 from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.tools import ProposedToolCall
@@ -53,29 +55,6 @@ from felops.domain.tools import ToolCall as ToolCall
 _Locale = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 # Supporting value objects
-
-
-class PlanStep(BaseModel, frozen=True):
-    """A single step in a plan.
-
-    status transitions: pending → running → done | failed
-    """
-
-    step_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    description: str
-    tool_id: str | None = None
-    depends_on: list[str] = Field(default_factory=list)
-    status: Literal["pending", "running", "done", "failed"] = "pending"
-
-
-class Plan(BaseModel):
-    """Bounded plan over the active sub-agent's effective tools.
-
-    cursor tracks which step is currently executing.
-    """
-
-    steps: list[PlanStep] = Field(default_factory=list)
-    cursor: int = 0
 
 
 class ApprovalStatus(StrEnum):
@@ -158,6 +137,9 @@ class AgentState(BaseModel):
 
     # Planning (Planner)
     plan: Plan | None = None
+    plan_step_args: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    plan_started_at: datetime | None = None
+    plan_elapsed_seconds: float = 0.0
 
     # Retrieval (Retriever)
     retrieved_context: list[RetrievedChunk] = Field(default_factory=list)

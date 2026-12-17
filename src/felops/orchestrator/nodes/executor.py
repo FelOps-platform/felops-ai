@@ -25,6 +25,7 @@ from felops.domain.policy import PolicyDecision
 from felops.domain.state import AgentState
 from felops.domain.tools import ExecutionScope
 from felops.domain.workspace import WorkspaceContext
+from felops.orchestrator.nodes._plan_utils import fail_active_plan, has_active_running_step
 from felops.orchestrator.stream_events import emit_to_stream
 from felops.ports.tools import ToolExecutor
 
@@ -33,7 +34,7 @@ logger = logging.getLogger(__name__)
 _CONNECTOR_NOT_CONNECTED = "connector_not_connected"
 
 
-def _failure(handoff: HandoffReason) -> dict[str, Any]:
+def _failure(state: AgentState, handoff: HandoffReason) -> dict[str, Any]:
     return {
         "selected_tool_call": None,
         "policy_decision": None,
@@ -41,6 +42,7 @@ def _failure(handoff: HandoffReason) -> dict[str, Any]:
         "handoff": handoff,
         "draft_answer": None,
         "citations": [],
+        **fail_active_plan(state),
     }
 
 
@@ -58,9 +60,9 @@ def make_executor_node(
             or decision is None
             or decision.decision is not PolicyDecision.ALLOW
         ):
-            return _failure(HandoffReason.TOOL_FAILED)
+            return _failure(state, HandoffReason.TOOL_FAILED)
         if not state.preview and not state.conversation_id.strip():
-            return _failure(HandoffReason.TOOL_FAILED)
+            return _failure(state, HandoffReason.TOOL_FAILED)
 
         has_started = False
         has_completed = False
@@ -101,7 +103,7 @@ def make_executor_node(
                         "initiated_by": initiated_by,
                     },
                 )
-            return _failure(HandoffReason.TOOL_FAILED)
+            return _failure(state, HandoffReason.TOOL_FAILED)
 
         executed = call.model_copy(
             update={"outcome": outcome.result.model_dump(mode="json")}, deep=True
@@ -122,8 +124,14 @@ def make_executor_node(
             )
             update["draft_answer"] = None
             update["citations"] = []
+            update.update(fail_active_plan(state))
         else:
             update["handoff"] = None
+            if has_active_running_step(state) and state.plan is not None:
+                updated_plan = state.plan.mark_done()
+                update["plan"] = updated_plan
+                if updated_plan.is_complete():
+                    update["plan_started_at"] = None
         return update
 
     return executor_node
