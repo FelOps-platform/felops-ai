@@ -15,6 +15,13 @@ class FixedSizeChunker:
     def __init__(self, config: ChunkingConfig = ChunkingConfig()) -> None:
         self.config = config
 
+    @property
+    def index_identity(self) -> str:
+        return (
+            f"{CHUNKER_VERSION}:size={self.config.chunk_size}:"
+            f"overlap={self.config.chunk_overlap}"
+        )
+
     def chunk(
         self,
         text: str,

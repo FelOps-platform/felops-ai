@@ -27,7 +27,11 @@ from felops.domain.ingestion import (
 )
 from felops.ports.ingestion import VisionClient
 from felops.services.ingestion import IngestionPipeline
-from felops.services.knowledge_sources import InMemorySourceStore, KnowledgeSourceService
+from felops.services.jobs import InMemoryJobRepository
+from felops.services.knowledge_sources import (
+    InMemoryKnowledgeSourceRepository,
+    KnowledgeSourceService,
+)
 from tests.fakes.retrieval import FakeEmbeddingModel, FakeVectorStore
 
 _TOKEN = "test-backend-token"
@@ -151,7 +155,13 @@ def _build_test_client(
         image_store=image_store,
         max_binary_bytes=max_pdf_bytes,
     )
-    service = KnowledgeSourceService(store=InMemorySourceStore(), pipeline=pipeline)
+    service = KnowledgeSourceService(
+        repository=InMemoryKnowledgeSourceRepository(),
+        pipeline=pipeline,
+        jobs=InMemoryJobRepository(),
+        vector_store=vector_store,
+        image_store=image_store,
+    )
     test_app = FastAPI()
     test_app.include_router(router)
     test_app.state.knowledge_sources = service

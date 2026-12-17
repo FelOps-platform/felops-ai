@@ -74,7 +74,7 @@ flowchart LR
 |---|---|---|
 | `interactive` | Live chat turns | Starts immediately as an asyncio task |
 | `resume` | Post-approval resumes | Same `thread_id`, loads checkpoint |
-| `ingest` | Parse, chunk, embed | Background task with status in Postgres. Sources left in `processing` after a restart are re-run on startup. |
+| `ingest` | Parse, chunk, embed | Background task; durable `processing`/`ready`/`failed` source rows in Postgres provide recovery input. Startup re-execution of `processing` sources is deferred to Task `5.8`. |
 | failed jobs | Transient errors | Retried with exponential backoff inside the task. After the retry limit the job becomes `failed` and an `error` event is emitted. |
 
 - Checkpoints are written after every node. After a crash or restart, jobs left `running` are resumed from the last checkpoint on startup. The job row and checkpoint keep the run's request, including its `agent_config`, so recovery needs no backend call.
@@ -135,7 +135,7 @@ Modules marked **(§5)** implement a Protocol shown in §5. Their remaining meth
 | **Policy Engine** | Returns `allow`, `require_approval` or `deny` from allowlist (the active sub-agent's effective tool set), the tool's `requires_approval` flag (the user's setting), args (e.g. amount), actor. The AI repo adds no risk classification. | `evaluate(call, agent_ref, agent_config) -> Decision` | Governance in one auditable place. Last line of defense against out-of-set calls. | Tool Registry, Executor, approval gate |
 | **Memory** | Short-term window plus rolling summary. Long-term customer facts, workspace-scoped. | `read(scope, q)`, `write(scope, items)`, `summarize(thread)` · `MemoryStore` (§5) | Context continuity across turns and channels at bounded token cost. | Conversation Manager, Retriever, Embedding |
 | **Conversation Manager** | Thread state and mode: Active / Assistance requested / Human control / Closed. Message ordering, job-to-thread mapping. Holds `Thread.active_sub_agent_id` (V1: constant). | `append(msg)`, `set_mode(mode, actor)`, `get_thread(id)` | Agent is silenced under human control and resumes cleanly. Thread ownership is ready for sub-agent pinning. | Orchestrator, Memory, API layer |
-| **Ingestion Pipeline** | Fetch, parse, clean, chunk, embed, upsert. Files come from a presigned S3 URL. Status machine, content-hash dedupe. | `ingest(source)`, `retry(source_id, ref?)`, `delete(source_id)`, `purge(agent_id)`, `status(source_id)` | Idempotent, resumable, per-source failure isolation. | Parsers, Embedding, VectorStore, backend webhook |
+| **Ingestion Pipeline** | Fetch, parse, clean, chunk, embed, upsert. Files come from a presigned S3 URL. Status machine, content-hash dedupe. | `ingest(source)`, `retry(source_id, ref)` (requires a fresh non-blank `ref`), `delete(source_id)`, `purge(agent_id)`, `status(source_id)` | Idempotent, resumable, per-source failure isolation. | Parsers, Embedding, VectorStore, backend webhook |
 | **Evaluation Harness** | Offline and CI suites: retrieval (Recall@k, MRR, nDCG), tool-call correctness, trajectory, groundedness. Samples production traces. | `run_suite(name, cfg)`, `compare(run_a, run_b)` | Every swap in §5 is gated by measured regression. | All modules, Langfuse, CI |
 | **Guardrails** | Input: injection, PII. Output: groundedness, cross-workspace leakage, language, forbidden content. | `check_input(msg)`, `check_output(draft, ctx)` | Enforces the agent's constraints deterministically. | Orchestrator, Model Gateway, Retriever |
 | **Sub-Agent Registry** (seam) | Loads `SubAgentSpec` manifests: `sub_agent_id`, audience, predefined tool ids, persona template refs. Resolves the `AgentRef` for a request. V1 ships one sub-agent: `customer_support`. | `get(sub_agent_id)`, `enabled(ctx)`, `resolve(req, ctx)` · `SubAgentRegistry`, `SubAgentResolver` (§5) | A new sub-agent is a manifest plus persona templates, with no change to existing modules. | Tool Registry, Prompt Registry, Conversation Manager, application layer |
@@ -463,7 +463,7 @@ In every path below, `{workspace_id}` is the workspace id, and `{id}` under `/ag
 | GET | `/catalog` | n/a (`?full=true` returns the tools) | `{tools[]}` | no |
 | POST | `/workspaces/{workspace_id}/knowledge-sources` | `{source_id, agent_id, type: url\|text\|txt\|pdf\|docx, ref, name}`. `source_id` is a positive integer assigned by the Backend; `ref` is a presigned S3 URL for files. | `202 {source_id, status: processing}` (same integer) | yes |
 | GET | `/workspaces/{workspace_id}/knowledge-sources/{id}` | n/a | `{status, chunks, error?}` | no |
-| POST | `/workspaces/{workspace_id}/knowledge-sources/{id}/retry` | `{ref?}` (a fresh URL if the old one expired) | `202` | yes |
+| POST | `/workspaces/{workspace_id}/knowledge-sources/{id}/retry` | `{ref}` (required fresh non-blank URL if the old one expired) | `202` | yes |
 | DELETE | `/workspaces/{workspace_id}/knowledge-sources/{id}` | n/a | `204` (purges vectors) | no |
 | DELETE | `/workspaces/{workspace_id}/agents/{id}/knowledge-sources` | n/a | `204` (purges the agent's sources) | no |
 | POST | `/workspaces/{workspace_id}/conversations/{id}/messages` | Header `Idempotency-Key`; `{agent_id, channel, sender, content, locale, agent_config}` | `202 {job_id}` | **yes** |
@@ -473,6 +473,8 @@ In every path below, `{workspace_id}` is the workspace id, and `{id}` under `/ag
 | POST | `/workspaces/{workspace_id}/conversations/{id}/mode` | `{mode: human_control\|active\|closed, actor}` | `200` | no |
 | POST | `/workspaces/{workspace_id}/approvals/{id}/decision` | `{decision, approver_id, note?, agent_config}` | `202 {job_id}` | yes |
 | POST | `{backend}/webhooks/ai` | `job.completed`, `approval.required`, `ingestion.status`, `usage.recorded` | `2xx` | n/a |
+
+Knowledge-source endpoint errors: `404 source_not_found`; `409 source_not_failed`, `source_agent_mismatch`, or `source_metadata_mismatch`; sanitized `422` validation details (`detail` entries contain only `loc` and `msg`, never submitted values such as `ref`); `502 vector_store_unavailable`; and `503 ingestion_not_configured`.
 
 **`agent_config`.** Sent by the backend in every request that runs or validates an agent. Required: `name`, `instructions` (role, language_constraints, response_format), `tools[{tool_id, requires_approval}]`. Optional: `description`, `sub_agents`, and any other agent-level parameter (unknown fields are ignored). It applies to that request only.
 
@@ -486,7 +488,7 @@ Backend-owned lists (conversations, approval queue and history, execution histor
 
 ### 7.2 Event vocabulary
 
-Envelope: `{event_id, seq, ts, type, workspace_id, agent_id, sub_agent_id, conversation_id, job_id, data}`. `seq` is monotonic per conversation.
+Envelope: `{event_id, seq, ts, type, workspace_id, agent_id, sub_agent_id, conversation_id, job_id, data}`. `seq` is monotonic per conversation. Non-conversation events such as `ingestion.status` currently carry `seq: 0` and an empty `conversation_id` until Contract §9 makes those fields optional or nullable.
 
 | Event | Emitted by | `data` keys |
 |---|---|---|
@@ -501,6 +503,7 @@ Envelope: `{event_id, seq, ts, type, workspace_id, agent_id, sub_agent_id, conve
 | `message.delta` | responder | text |
 | `message.final` | responder, approval_request (holding reply) | message_id, text, citations[] |
 | `usage.recorded` | gateway, executor | tokens, cost, executions |
+| `ingestion.status` | ingestion service | `source_id`, `agent_id`, `status`, `chunks`, `error` |
 | `error` | any | code, retryable, message |
 
 ---

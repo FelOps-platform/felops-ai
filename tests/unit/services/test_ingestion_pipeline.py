@@ -542,8 +542,8 @@ async def test_partial_upsert_failure_clears_old_chunks_and_retry_restores_all()
     assert failed.status is IngestionStatus.FAILED
     assert failed.error is IngestionErrorCode.UPSERT_FAILED
     assert failed.retryable is True
-    partial_bucket = store._data[("w", "a", "s")]
-    assert len(partial_bucket) == 2
+    partial_bucket = store._data.get(("w", "a", "s"), {})
+    assert len(partial_bucket) == 0
     assert not (old_ids & set(partial_bucket))
     store.fail_on_second = False
     retried = await p.ingest(changed)
@@ -1987,3 +1987,276 @@ async def test_http_source_fetcher_url_dns_total_timeout_failover_and_compressio
     res = await pipe.ingest(source(SourceType.URL, ref="https://example.com/bypass"))
     assert res.status is IngestionStatus.FAILED
     assert res.error is IngestionErrorCode.PARSE_FAILED
+
+
+async def test_dedupe_skips_embed_delete_and_upsert_on_matching_fingerprint():
+    embedding = FakeEmbeddingModel()
+    store = FakeVectorStore()
+    pipe = pipeline(model=embedding, store=store)
+    first = await pipe.ingest(source(ref="hello world"))
+    assert first.status is IngestionStatus.READY
+    first_upserts = store.upsert_calls
+    first_deletes = store.delete_calls
+    first_embeds = embedding.embed_documents_calls
+    fingerprint = pipe.index_fingerprint(first.content_hash)
+
+    second = await pipe.ingest(
+        source(ref="hello world"), reuse_if_fingerprint=fingerprint
+    )
+    assert second.status is IngestionStatus.READY
+    assert second.chunks == first.chunks
+    assert second.content_hash == first.content_hash
+    assert embedding.embed_documents_calls == first_embeds
+    assert store.delete_calls == first_deletes
+    assert store.upsert_calls == first_upserts
+
+
+async def test_dedupe_runs_when_content_or_embedding_model_changes():
+    embedding = FakeEmbeddingModel()
+    store = FakeVectorStore()
+    pipe = pipeline(model=embedding, store=store)
+    first = await pipe.ingest(source(ref="hello world"))
+    assert first.status is IngestionStatus.READY
+    first_embeds = embedding.embed_documents_calls
+    first_upserts = store.upsert_calls
+    first_fingerprint = pipe.index_fingerprint(first.content_hash)
+
+    changed = await pipe.ingest(
+        source(ref="goodbye world"), reuse_if_fingerprint=first_fingerprint
+    )
+    assert changed.status is IngestionStatus.READY
+    assert changed.content_hash != first.content_hash
+    assert embedding.embed_documents_calls > first_embeds
+    assert store.upsert_calls > first_upserts
+
+    other = FakeEmbeddingModel(model_id="other-model")
+    other_pipe = pipeline(model=other, store=store)
+    changed_embeds = embedding.embed_documents_calls
+    changed_upserts = store.upsert_calls
+    model_changed = await other_pipe.ingest(
+        source(ref="goodbye world"), reuse_if_fingerprint=first_fingerprint
+    )
+    assert model_changed.status is IngestionStatus.READY
+    assert other.embed_documents_calls >= 1
+    assert store.upsert_calls > changed_upserts
+    assert embedding.embed_documents_calls == changed_embeds
+
+
+async def test_dedupe_never_skips_a_failing_parse():
+    pipe = pipeline()
+    failed = await pipe.ingest(source(ref="   "))
+    assert failed.status is IngestionStatus.FAILED
+    assert failed.error is IngestionErrorCode.EMPTY_CONTENT
+
+    good = await pipe.ingest(source(ref="hello world"))
+    fingerprint = pipe.index_fingerprint(good.content_hash)
+    still_failed = await pipe.ingest(
+        source(ref="   "), reuse_if_fingerprint=fingerprint
+    )
+    assert still_failed.status is IngestionStatus.FAILED
+    assert still_failed.error is IngestionErrorCode.EMPTY_CONTENT
+
+
+async def test_dedupe_invalidated_when_chunker_config_changes():
+    embedding = FakeEmbeddingModel()
+    store = FakeVectorStore()
+    pipe1 = IngestionPipeline(
+        embedding,
+        store,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=10, chunk_overlap=0)),
+    )
+    pipe2 = IngestionPipeline(
+        embedding,
+        store,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=4, chunk_overlap=1)),
+    )
+    src = source(ref="0123456789abcdefghij")
+
+    res1 = await pipe1.ingest(src)
+    assert res1.status is IngestionStatus.READY
+    assert res1.chunks == 2
+    fp1 = pipe1.index_fingerprint(res1.content_hash)
+    embeds1 = embedding.embed_documents_calls
+    deletes1 = store.delete_calls
+    upserts1 = store.upsert_calls
+
+    res2 = await pipe2.ingest(src, reuse_if_fingerprint=fp1)
+    assert res2.status is IngestionStatus.READY
+    assert res2.content_hash == res1.content_hash
+    assert pipe2.index_fingerprint(res2.content_hash) != fp1
+    assert embedding.embed_documents_calls > embeds1
+    assert store.delete_calls > deletes1
+    assert store.upsert_calls > upserts1
+    assert res2.chunks != res1.chunks
+    assert len(store._data[("w", "a", "s")]) == res2.chunks
+
+
+async def test_dedupe_preserves_existing_chunks_count():
+    embedding = FakeEmbeddingModel()
+    store = FakeVectorStore()
+    pipe = pipeline(model=embedding, store=store)
+
+    first = await pipe.ingest(source(ref="hello world"))
+    assert first.status is IngestionStatus.READY
+    assert first.chunks == 3
+    fp = pipe.index_fingerprint(first.content_hash)
+    embeds = embedding.embed_documents_calls
+    upserts = store.upsert_calls
+    deletes = store.delete_calls
+
+    second = await pipe.ingest(
+        source(ref="hello world"),
+        reuse_if_fingerprint=fp,
+        existing_chunks=7,
+    )
+    assert second.status is IngestionStatus.READY
+    assert second.chunks == 7
+    assert second.content_hash == first.content_hash
+    assert embedding.embed_documents_calls == embeds
+    assert store.upsert_calls == upserts
+    assert store.delete_calls == deletes
+
+
+async def test_partial_upsert_vector_store_error_rolls_back_and_preserves_retryable():
+    class FailSecondUpsertStore(FakeVectorStore):
+        async def upsert(self, ns, items):
+            if self.upsert_calls == 1:
+                self.upsert_calls += 1
+                raise VectorStoreError("quota exceeded", retryable=False)
+            await super().upsert(ns, items)
+
+    store = FailSecondUpsertStore()
+    pipe = IngestionPipeline(
+        FakeEmbeddingModel(),
+        store,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=2, chunk_overlap=0)),
+        upsert_batch_size=2,
+    )
+    res = await pipe.ingest(source(ref="abcdefghij"))
+    assert res.status is IngestionStatus.FAILED
+    assert res.error is IngestionErrorCode.UPSERT_FAILED
+    assert res.retryable is False
+    assert store.delete_calls == 2
+    assert ("w", "a", "s") not in store._data
+
+
+async def test_partial_upsert_rollback_delete_failure_logs_warning_and_returns_failed(caplog):
+    class RollbackFailStore(FakeVectorStore):
+        async def delete(self, ns, flt):
+            if self.delete_calls >= 1:
+                self.delete_calls += 1
+                raise VectorStoreError("rollback delete down")
+            return await super().delete(ns, flt)
+
+        async def upsert(self, ns, items):
+            if self.upsert_calls == 1:
+                self.upsert_calls += 1
+                raise VectorStoreError("second batch down", retryable=True)
+            await super().upsert(ns, items)
+
+    store = RollbackFailStore()
+    pipe = IngestionPipeline(
+        FakeEmbeddingModel(),
+        store,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=2, chunk_overlap=0)),
+        upsert_batch_size=2,
+    )
+    with caplog.at_level("WARNING"):
+        res = await pipe.ingest(source(ref="abcdefghij"))
+    assert res.status is IngestionStatus.FAILED
+    assert res.error is IngestionErrorCode.UPSERT_FAILED
+    assert res.retryable is True
+    assert store.delete_calls == 3
+    assert any("Failed to clean up partial vectors" in msg for msg in caplog.messages)
+
+
+async def test_partial_upsert_rollback_retries_once_on_transient_delete_failure(caplog):
+    class TransientRollbackDeleteStore(FakeVectorStore):
+        async def delete(self, ns, flt):
+            if self.delete_calls == 1:
+                self.delete_calls += 1
+                raise VectorStoreError("transient rollback failure")
+            return await super().delete(ns, flt)
+
+        async def upsert(self, ns, items):
+            if self.upsert_calls == 1:
+                self.upsert_calls += 1
+                raise VectorStoreError("second batch down", retryable=True)
+            await super().upsert(ns, items)
+
+    store = TransientRollbackDeleteStore()
+    pipe = IngestionPipeline(
+        FakeEmbeddingModel(),
+        store,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=2, chunk_overlap=0)),
+        upsert_batch_size=2,
+    )
+    with caplog.at_level("WARNING"):
+        res = await pipe.ingest(source(ref="abcdefghij"))
+    assert res.status is IngestionStatus.FAILED
+    assert res.error is IngestionErrorCode.UPSERT_FAILED
+    assert res.retryable is True
+    assert store.delete_calls == 3
+    assert store._data.get(("w", "a", "s"), {}) == {}
+    assert not any("Failed to clean up partial vectors" in msg for msg in caplog.messages)
+
+
+async def test_binary_raw_bytes_parsed_cache_skips_parser_on_unchanged_resubmit():
+    class CountingSourceFetcher:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+            self.calls = 0
+
+        async def fetch(self, ref: str, *, source_type: SourceType) -> bytes:
+            assert source_type is SourceType.PDF
+            self.calls += 1
+            return self.payload
+
+    class CountingPdfParser:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def parse(self, raw: bytes, *, source: IngestionSource) -> ParsedDocument:
+            self.calls += 1
+            return ParsedDocument(
+                text=f"parsed:{raw.decode('utf-8')}",
+                page_count=1,
+                page_routes=(PageRoute.DIGITAL,),
+            )
+
+    embedding = FakeEmbeddingModel()
+    store = FakeVectorStore()
+    fetcher = CountingSourceFetcher(b"%PDF-1.4-version-1")
+    parser = CountingPdfParser()
+    pipe = pipeline(
+        model=embedding,
+        store=store,
+        source_fetcher=fetcher,
+        parsers={SourceType.PDF: parser},
+    )
+    pdf_src = source(SourceType.PDF, "https://files.example/doc.pdf")
+
+    res1 = await pipe.ingest(pdf_src)
+    assert res1.status is IngestionStatus.READY
+    assert parser.calls == 1
+    assert embedding.embed_documents_calls == 1
+    assert store.upsert_calls == 1
+    assert store.delete_calls == 1
+    fp = pipe.index_fingerprint(res1.content_hash)
+
+    res2 = await pipe.ingest(pdf_src, reuse_if_fingerprint=fp)
+    assert res2.status is IngestionStatus.READY
+    assert res2.content_hash == res1.content_hash
+    assert res2.chunks == res1.chunks
+    assert parser.calls == 1
+    assert embedding.embed_documents_calls == 1
+    assert store.upsert_calls == 1
+    assert store.delete_calls == 1
+
+    fetcher.payload = b"%PDF-1.4-version-2"
+    res3 = await pipe.ingest(pdf_src, reuse_if_fingerprint=fp)
+    assert res3.status is IngestionStatus.READY
+    assert parser.calls == 2
+    assert embedding.embed_documents_calls == 2
+    assert store.upsert_calls == 2
+    assert res3.content_hash != res1.content_hash
