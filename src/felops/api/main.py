@@ -30,8 +30,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
             # AsyncExitStack runs callbacks LIFO: message_service shuts down first
             # (cancels in-flight jobs), then the EventBus closes its SSE streams,
-            # then knowledge_sources, embedding, vector_store, connector and
-            # catalog_source close, and postgres closes strictly last.
+            # then knowledge_sources, embedding, vector_store, connector,
+            # catalog_source and event_sender close, and postgres closes strictly last.
             postgres_close = getattr(container.postgres, "close", None)
             if callable(postgres_close):
                 stack.push_async_callback(postgres_close)
@@ -42,6 +42,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     container.vector_store,
                     container.connector,
                     container.catalog_source,
+                    container.event_sender,
                 )
             ):
                 close_fn = getattr(adapter, "close", None)

@@ -100,4 +100,16 @@ def coerce_domain_id(value: Any) -> str:
     return normalized
 
 
+def to_wire_id(value: str) -> int | str:
+    """Convert canonical string IDs to integers on the wire when strictly numeric."""
+    stripped = value.strip()
+    if (
+        stripped.isascii()
+        and stripped.isdigit()
+        and (stripped == "0" or not stripped.startswith("0"))
+    ):
+        return int(stripped)
+    return stripped
+
+
 IngressId = Annotated[str, BeforeValidator(coerce_domain_id)]

@@ -14,7 +14,11 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.state import CompiledStateGraph
 
 import felops.app.container as container_module
-from felops.adapters.connector import BackendCatalogClient, BackendConnector
+from felops.adapters.connector import (
+    BackendCatalogClient,
+    BackendConnector,
+    BackendWebhookSender,
+)
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.ingestion import (
     FixedSizeChunker,
@@ -1275,6 +1279,50 @@ def test_init_container_preserves_explicit_catalog_source_override(
     assert container.catalog_source is explicit_source
 
 
+def test_init_container_wires_event_sender_when_backend_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+
+    assert isinstance(container.event_sender, BackendWebhookSender)
+    assert container.message_service._event_sender is container.event_sender
+    assert container.knowledge_sources is not None
+    assert container.knowledge_sources._sender is container.event_sender
+    assert container.event_sender._max_attempts == 3
+    assert container.event_sender._retry_interval == 0.25
+    assert container.event_sender._attempt_timeout == 3.0
+
+
+def test_init_container_leaves_event_sender_none_without_backend_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    container = init_container(settings=_unconfigured_settings(monkeypatch))
+
+    assert container.event_sender is None
+    assert container.message_service._event_sender is None
+
+
+def test_init_container_preserves_explicit_event_sender_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BACKEND__URL", "http://mock-backend:8080")
+    monkeypatch.setenv("AUTH__AI_IDENTITY_TOKEN", "dev_ai_token")
+    explicit_sender = object()
+
+    container = init_container(
+        settings=_unconfigured_settings(monkeypatch),
+        event_sender=explicit_sender,  # type: ignore[arg-type]
+    )
+
+    assert container.event_sender is explicit_sender
+    assert container.message_service._event_sender is explicit_sender
+
+
 def test_lifespan_syncs_catalog_on_startup_and_closes_catalog_source_on_shutdown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1672,6 +1720,12 @@ def test_lifespan_startup_order_and_lifo_teardown_closes_postgres_last(
         events.append("embedding.close")
         await orig_emb_close(self)
 
+    orig_webhook_close = BackendWebhookSender.close
+
+    async def _tracked_webhook_close(self: BackendWebhookSender) -> None:
+        events.append("event_sender.close")
+        await orig_webhook_close(self)
+
     monkeypatch.setattr(PostgresPool, "open", _fake_open)
     monkeypatch.setattr(PostgresPool, "close", _fake_close)
     monkeypatch.setattr(pg_migrations_module, "run_migrations", _fake_run_migrations)
@@ -1680,6 +1734,7 @@ def test_lifespan_startup_order_and_lifo_teardown_closes_postgres_last(
     monkeypatch.setattr(MessageService, "shutdown", _tracked_msg_shutdown)
     monkeypatch.setattr(EventBus, "close", _tracked_bus_close)
     monkeypatch.setattr(TeiEmbeddingModel, "close", _tracked_emb_close)
+    monkeypatch.setattr(BackendWebhookSender, "close", _tracked_webhook_close)
 
     with TestClient(app):
         assert isinstance(app.state.postgres, PostgresPool)
@@ -1695,7 +1750,8 @@ def test_lifespan_startup_order_and_lifo_teardown_closes_postgres_last(
     assert app.state.postgres is None
     assert events.index("message_service.shutdown") < events.index("event_bus.close")
     assert events.index("event_bus.close") < events.index("embedding.close")
-    assert events.index("embedding.close") < events.index("postgres.close")
+    assert events.index("embedding.close") < events.index("event_sender.close")
+    assert events.index("event_sender.close") < events.index("postgres.close")
     assert events[-1] == "postgres.close"
 
 

@@ -1302,3 +1302,45 @@ async def test_first_attempt_partial_upsert_rollback_and_service_cleanup_failure
     await service.delete(workspace_id="w1", source_id="102")
     assert await service.get("w1", "102") is None
     assert store._data.get(("w1", "12", "102"), {}) == {}
+
+
+async def test_mock_backend_sink_receives_ingestion_status_webhook():
+    import httpx
+    from mocks.mock_backend.app import MockBackendConfig, create_app
+
+    from felops.adapters.connector import BackendConnectorConfig, BackendWebhookSender
+
+    mock_app = create_app(MockBackendConfig(ai_identity_token="dev-ai-token"))
+    transport = httpx.ASGITransport(app=mock_app)
+    pipeline = FakePipeline(chunks=4)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://mock-backend"
+    ) as http_client:
+        sender = BackendWebhookSender(
+            BackendConnectorConfig(
+                url="http://mock-backend", ai_identity_token="dev-ai-token"
+            ),
+            client=http_client,
+        )
+        service = make_service(pipeline, sender=sender)
+        submitted = await submit(service, workspace_id="3", agent_id="12", source_id="99")
+        done = await finished(service, "3", "99")
+        if service._tasks:
+            await asyncio.gather(*list(service._tasks.values()))
+
+    assert done.status is IngestionStatus.READY
+    events = mock_app.state.mock_backend.list_webhooks("ingestion.status")
+    assert len(events) == 2
+    assert [event["data"]["status"] for event in events] == ["processing", "ready"]
+    ready = events[-1]
+    assert ready["workspace_id"] == 3
+    assert ready["agent_id"] == 12
+    assert ready["conversation_id"] is None
+    assert ready["job_id"] == submitted.job_id
+    assert ready["data"] == {
+        "source_id": 99,
+        "agent_id": 12,
+        "status": "ready",
+        "chunks": 4,
+        "error": None,
+    }

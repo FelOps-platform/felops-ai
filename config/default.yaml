@@ -35,6 +35,9 @@ backend:
   timeout: 10.0
   max_running_polls: 5
   running_poll_interval: 0.5
+  webhook_timeout: 3.0
+  webhook_max_attempts: 3
+  webhook_retry_interval: 0.25
 
 ingestion:
   fetch:
