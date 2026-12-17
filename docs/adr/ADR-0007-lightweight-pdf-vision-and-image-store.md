@@ -75,7 +75,7 @@ Digital DOCX files store logical Unicode text directly (including Arabic RTL wor
 ## Follow-ups
 
 - [x] Complete Task `2.7` Part 2: add DOCX parser behind `DocumentParser` (Issue `#29`, PR `#156`).
-- [ ] Complete Task `3.11`: wire `ImageStore.delete_source` into source deletion, agent purge, and retry flows.
+- [x] Complete Task `3.11`: wire `ImageStore.delete_source` into source deletion, agent purge, and retry flows.
 - [ ] Swap `LocalFileImageStore` for object storage (cloud S3 / self-hosted MinIO) or Postgres behind `ImageStore` before multi-replica deployment.
 - [ ] Enforce workspace `ModelPolicy` (`local-only` data residency) on ingestion Vision calls or route `local-only` workspaces to a self-hosted VLM via `INGESTION__VISION__API_BASE`.
 

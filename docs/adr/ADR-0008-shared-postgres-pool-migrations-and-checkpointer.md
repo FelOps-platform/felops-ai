@@ -78,7 +78,8 @@ Without one shared Postgres driver, connection pool lifecycle, and migration con
 - [x] Rebase and align open PR [#135](https://github.com/FelOps-platform/felops-ai/pull/135) (Task `3.6` idempotency ledger) onto the shared `psycopg` pool and numbered SQL migration runner.
 - [ ] Flag the M8 V1 catalog persistence deferral in the consolidated Backend contract-sync PR so `ai-service-contract.md` §1 and `ai_system_design_and_architecture.md` §4.3 reflect V1 reality.
 - [x] Build Task `3.5` (`jobs`) schema as numbered forward-only migration `0002_jobs.sql`.
-- [ ] Build Tasks `3.11` (`knowledge_sources`) and `4.4` (`events`) schemas as numbered forward-only `.sql` migrations on this runner.
+- [x] Build Task `3.11` (`knowledge_sources`) schema as numbered forward-only migration `0004_knowledge_sources.sql` on this runner.
+- [ ] Build Task `4.4` (`events`) schema as a numbered forward-only `.sql` migration on this runner.
 
 ## References
 

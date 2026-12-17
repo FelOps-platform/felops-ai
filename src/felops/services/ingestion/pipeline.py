@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import logging
 import math
+from collections import OrderedDict
 from collections.abc import Mapping
 
 from felops.domain.ingestion import (
@@ -30,7 +32,10 @@ from felops.ports.ingestion import (
     TextFetcher,
 )
 from felops.ports.vector import VectorStore, VectorStoreError
-from felops.services.ingestion.fingerprint import compute_index_fingerprint
+from felops.services.ingestion.fingerprint import (
+    compute_index_fingerprint,
+    resolve_chunker_identity,
+)
 from felops.services.ingestion.text import (
     MAX_INGESTION_BYTES,
     compute_content_hash,
@@ -42,6 +47,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_EXTRACTED_CHARS = 2_000_000
 DEFAULT_MAX_BINARY_BYTES = 20 * 1024 * 1024
 _LARGE_TEXT_OFFLOAD_THRESHOLD = 100_000
+_PARSED_CACHE_MAX_ENTRIES = 1024
 
 
 def _supports_source_type(fetcher: object) -> bool:
@@ -154,6 +160,41 @@ class IngestionPipeline:
         self.max_extracted_chars_by_type: dict[SourceType, int] = dict(
             max_extracted_chars_by_type or {}
         )
+        self._parsed_cache: OrderedDict[tuple[str, str, str], tuple[str, str, int]] = OrderedDict()
+
+    def index_fingerprint(self, content_hash: str) -> str:
+        """Compute the indexing fingerprint for the active chunker and embedding model."""
+        return compute_index_fingerprint(
+            content_hash=content_hash,
+            model_id=self.embedding_model.model_id,
+            chunker_identity=resolve_chunker_identity(self.chunker),
+        )
+
+    def _clear_parsed_cache_for_source(self, workspace_id: str, source_id: str) -> None:
+        stale_keys = [
+            key
+            for key in self._parsed_cache
+            if key[0] == workspace_id and key[1] == source_id
+        ]
+        for key in stale_keys:
+            self._parsed_cache.pop(key, None)
+
+    def _record_parsed_cache(
+        self,
+        *,
+        workspace_id: str,
+        source_id: str,
+        fingerprint: str,
+        raw_sha256: str,
+        content_hash: str,
+        chunks_count: int,
+    ) -> None:
+        self._clear_parsed_cache_for_source(workspace_id, source_id)
+        cache_key = (workspace_id, source_id, fingerprint)
+        self._parsed_cache[cache_key] = (raw_sha256, content_hash, chunks_count)
+        self._parsed_cache.move_to_end(cache_key)
+        while len(self._parsed_cache) > _PARSED_CACHE_MAX_ENTRIES:
+            self._parsed_cache.popitem(last=False)
 
     @staticmethod
     def _failed(
@@ -195,6 +236,33 @@ class IngestionPipeline:
         except BaseException:
             pass
 
+    async def _fetch_parser_bytes(
+        self, source: IngestionSource
+    ) -> tuple[DocumentParser, bytes]:
+        parser = self.parsers.get(source.type)
+        if parser is None:
+            raise IngestionError(IngestionErrorCode.UNSUPPORTED_TYPE, "Unsupported source type")
+        if self.source_fetcher is None:
+            raise IngestionError(
+                IngestionErrorCode.FETCH_FAILED,
+                "No source fetcher is configured",
+            )
+        try:
+            raw = await self.source_fetcher.fetch(source.ref, source_type=source.type)
+        except OSError as exc:
+            raise IngestionError(
+                IngestionErrorCode.FETCH_FAILED,
+                str(exc) or "Source fetch failed",
+                retryable=True,
+            ) from exc
+        binary_limit = self.max_binary_bytes_by_type.get(source.type, self.max_binary_bytes)
+        if len(raw) > binary_limit:
+            raise IngestionError(
+                IngestionErrorCode.VALIDATION_ERROR,
+                f"Input exceeds the maximum size of {binary_limit} bytes",
+            )
+        return parser, raw
+
     async def _extract_raw_content(
         self, source: IngestionSource
     ) -> tuple[str, int, tuple[ExtractedImageRef, ...]]:
@@ -228,28 +296,7 @@ class IngestionPipeline:
             raw_text = decode_utf8_strict(raw, max_bytes=self.max_bytes)
             return raw_text, self.max_bytes, ()
 
-        parser = self.parsers.get(source.type)
-        if parser is None:
-            raise IngestionError(IngestionErrorCode.UNSUPPORTED_TYPE, "Unsupported source type")
-        if self.source_fetcher is None:
-            raise IngestionError(
-                IngestionErrorCode.FETCH_FAILED,
-                "No source fetcher is configured",
-            )
-        try:
-            raw = await self.source_fetcher.fetch(source.ref, source_type=source.type)
-        except OSError as exc:
-            raise IngestionError(
-                IngestionErrorCode.FETCH_FAILED,
-                str(exc) or "Source fetch failed",
-                retryable=True,
-            ) from exc
-        binary_limit = self.max_binary_bytes_by_type.get(source.type, self.max_binary_bytes)
-        if len(raw) > binary_limit:
-            raise IngestionError(
-                IngestionErrorCode.VALIDATION_ERROR,
-                f"Input exceeds the maximum size of {binary_limit} bytes",
-            )
+        parser, raw = await self._fetch_parser_bytes(source)
         try:
             parsed = await parser.parse(raw, source=source)
         except OSError as exc:
@@ -268,11 +315,52 @@ class IngestionPipeline:
         source: IngestionSource,
         *,
         reuse_if_fingerprint: str | None = None,
+        existing_chunks: int | None = None,
     ) -> IngestionResult:
         content_hash: str | None = None
         parsed_images: tuple[ExtractedImageRef, ...] = ()
+        raw_sha256: str | None = None
         try:
-            raw_text, max_chars, parsed_images = await self._extract_raw_content(source)
+            if source.type in (SourceType.TEXT, SourceType.TXT):
+                raw_text, max_chars, parsed_images = await self._extract_raw_content(source)
+            else:
+                parser, raw = await self._fetch_parser_bytes(source)
+                raw_sha256 = hashlib.sha256(raw).hexdigest()
+                if reuse_if_fingerprint is not None:
+                    cache_key = (source.workspace_id, source.source_id, reuse_if_fingerprint)
+                    cached = self._parsed_cache.get(cache_key)
+                    if (
+                        cached is not None
+                        and cached[0] == raw_sha256
+                        and self.index_fingerprint(cached[1]) == reuse_if_fingerprint
+                    ):
+                        self._parsed_cache.move_to_end(cache_key)
+                        preserved_chunks = (
+                            existing_chunks
+                            if (existing_chunks is not None and existing_chunks >= 1)
+                            else cached[2]
+                        )
+                        return IngestionResult(
+                            source_id=source.source_id,
+                            agent_id=source.agent_id,
+                            status=IngestionStatus.READY,
+                            chunks=preserved_chunks,
+                            content_hash=cached[1],
+                        )
+                try:
+                    parsed = await parser.parse(raw, source=source)
+                except OSError as exc:
+                    raise IngestionError(
+                        IngestionErrorCode.PARSE_FAILED,
+                        str(exc) or "Document parsing failed",
+                        retryable=True,
+                    ) from exc
+                max_chars = self.max_extracted_chars_by_type.get(
+                    source.type, self.max_extracted_chars
+                )
+                raw_text = parsed.text
+                parsed_images = parsed.images
+
             if len(raw_text) > _LARGE_TEXT_OFFLOAD_THRESHOLD:
                 normalized, content_hash = await asyncio.to_thread(
                     _normalize_and_hash, raw_text, max_chars=max_chars
@@ -307,16 +395,27 @@ class IngestionPipeline:
             if not chunks:
                 raise IngestionError(IngestionErrorCode.EMPTY_CONTENT, "Input text is empty")
             if reuse_if_fingerprint is not None:
-                fingerprint = compute_index_fingerprint(
-                    content_hash=document.content_hash,
-                    model_id=self.embedding_model.model_id,
-                )
+                fingerprint = self.index_fingerprint(document.content_hash)
                 if fingerprint == reuse_if_fingerprint:
+                    preserved_chunks = (
+                        existing_chunks
+                        if (existing_chunks is not None and existing_chunks >= 1)
+                        else len(chunks)
+                    )
+                    if raw_sha256 is not None:
+                        self._record_parsed_cache(
+                            workspace_id=source.workspace_id,
+                            source_id=source.source_id,
+                            fingerprint=fingerprint,
+                            raw_sha256=raw_sha256,
+                            content_hash=document.content_hash,
+                            chunks_count=preserved_chunks,
+                        )
                     return IngestionResult(
                         source_id=source.source_id,
                         agent_id=source.agent_id,
                         status=IngestionStatus.READY,
-                        chunks=len(chunks),
+                        chunks=preserved_chunks,
                         content_hash=document.content_hash,
                     )
             vectors = []
@@ -386,18 +485,44 @@ class IngestionPipeline:
                     str(exc) or "Failed to delete stale vectors",
                     retryable=retryable,
                 ) from exc
+            upserted_any = False
             for offset in range(0, len(items), self.upsert_batch_size):
                 try:
                     await self.vector_store.upsert(
                         ns, items[offset : offset + self.upsert_batch_size]
                     )
+                    upserted_any = True
                 except (VectorStoreError, RuntimeError, OSError) as exc:
+                    if upserted_any:
+                        rollback_attempts = 2
+                        for attempt in range(rollback_attempts):
+                            try:
+                                await self.vector_store.delete(ns, Filter())
+                                break
+                            except Exception:
+                                if attempt + 1 < rollback_attempts:
+                                    await asyncio.sleep(0.02)
+                                else:
+                                    logger.warning(
+                                        "Failed to clean up partial vectors for source %s",
+                                        source.source_id,
+                                        exc_info=True,
+                                    )
                     retryable = exc.retryable if isinstance(exc, VectorStoreError) else True
                     raise IngestionError(
                         IngestionErrorCode.UPSERT_FAILED,
                         str(exc) or "Vector upsert failed",
                         retryable=retryable,
                     ) from exc
+            if raw_sha256 is not None:
+                self._record_parsed_cache(
+                    workspace_id=source.workspace_id,
+                    source_id=source.source_id,
+                    fingerprint=self.index_fingerprint(document.content_hash),
+                    raw_sha256=raw_sha256,
+                    content_hash=document.content_hash,
+                    chunks_count=len(items),
+                )
             return IngestionResult(
                 source_id=source.source_id,
                 agent_id=source.agent_id,
@@ -406,6 +531,7 @@ class IngestionPipeline:
                 content_hash=content_hash,
             )
         except IngestionError as exc:
+            self._clear_parsed_cache_for_source(source.workspace_id, source.source_id)
             await self._cleanup_parsed_images(source, parsed_images)
             return self._failed(
                 source,
@@ -414,9 +540,11 @@ class IngestionPipeline:
                 content_hash=content_hash,
             )
         except Exception:
+            self._clear_parsed_cache_for_source(source.workspace_id, source.source_id)
             await self._cleanup_parsed_images(source, parsed_images)
             logger.exception("Unexpected error while ingesting source %s", source.source_id)
             raise
         except BaseException:
+            self._clear_parsed_cache_for_source(source.workspace_id, source.source_id)
             await self._cleanup_parsed_images(source, parsed_images)
             raise

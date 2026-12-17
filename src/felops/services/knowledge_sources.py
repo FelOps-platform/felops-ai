@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from pydantic import BaseModel, Field, field_validator
 
 from felops.domain.events import EventEnvelope, EventType
 from felops.domain.ingestion import (
+    IngestionErrorCode,
     IngestionResult,
     IngestionSource,
     IngestionStatus,
@@ -24,7 +27,10 @@ from felops.ports.ingestion import ImageStore
 from felops.ports.jobs import JobRepository
 from felops.ports.knowledge_sources import KnowledgeSourceRepository
 from felops.ports.vector import VectorStore, VectorStoreError
-from felops.services.ingestion.fingerprint import compute_index_fingerprint
+from felops.services.ingestion.fingerprint import (
+    compute_index_fingerprint,
+    resolve_chunker_identity,
+)
 from felops.services.ingestion.pipeline import IngestionPipeline
 from felops.services.ingestion.text import MAX_INGESTION_BYTES
 
@@ -32,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 UNEXPECTED_ERROR = "internal_error"
 CANCELLED_ERROR = "cancelled"
+VECTOR_STORE_UNAVAILABLE_ERROR = "vector_store_unavailable"
 DEFAULT_MAX_CONCURRENCY = 4
 
 
@@ -196,6 +203,14 @@ class InMemoryKnowledgeSourceRepository:
         return self._items.pop((workspace_id, source_id), None) is not None
 
 
+class _LockEntry:
+    __slots__ = ("lock", "waiters")
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.waiters = 0
+
+
 class KnowledgeSourceService:
     def __init__(
         self,
@@ -218,17 +233,25 @@ class KnowledgeSourceService:
         self._sender = sender
         self._slots = asyncio.Semaphore(max_concurrency)
         self._tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
-        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._locks: dict[tuple[str, str], _LockEntry] = {}
 
     def _key(self, workspace_id: str, source_id: str) -> tuple[str, str]:
         return (workspace_id, source_id)
 
-    def _lock_for(self, key: tuple[str, str]) -> asyncio.Lock:
-        lock = self._locks.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._locks[key] = lock
-        return lock
+    @asynccontextmanager
+    async def _source_lock(self, key: tuple[str, str]) -> AsyncIterator[None]:
+        entry = self._locks.get(key)
+        if entry is None:
+            entry = _LockEntry()
+            self._locks[key] = entry
+        entry.waiters += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            entry.waiters -= 1
+            if entry.waiters == 0 and self._locks.get(key) is entry:
+                self._locks.pop(key, None)
 
     @staticmethod
     def _check_identity(
@@ -265,7 +288,7 @@ class KnowledgeSourceService:
             ref=ref,
         )
         key = self._key(workspace_id, source_id)
-        async with self._lock_for(key):
+        async with self._source_lock(key):
             existing = await self._repository.get(workspace_id, source_id)
             if existing is not None:
                 self._check_identity(
@@ -276,21 +299,36 @@ class KnowledgeSourceService:
                 )
                 if existing.status is IngestionStatus.PROCESSING:
                     return existing
+                await self._await_prior_task_locked(key)
+                if existing.status is IngestionStatus.FAILED:
+                    await self._delete_images_best_effort(
+                        workspace_id=workspace_id,
+                        source_id=source_id,
+                    )
+                    await self._delete_vectors(existing)
                 reuse = (
                     existing.index_fingerprint
                     if existing.status is IngestionStatus.READY
                     else None
                 )
-                await self._await_prior_task_locked(key)
+                existing_chunks = (
+                    existing.chunks
+                    if reuse is not None and existing.chunks >= 1
+                    else None
+                )
                 return await self._start_attempt_locked(
                     source=source,
                     existing=existing,
                     reuse_if_fingerprint=reuse,
+                    existing_chunks=existing_chunks,
+                    cleanup_stale_on_failure=existing.status is IngestionStatus.READY,
                 )
             return await self._start_attempt_locked(
                 source=source,
                 existing=None,
                 reuse_if_fingerprint=None,
+                existing_chunks=None,
+                cleanup_stale_on_failure=False,
             )
 
     async def retry(
@@ -303,7 +341,7 @@ class KnowledgeSourceService:
         clean_ref = _RetryRefInput(ref=ref).ref
         source_id = source_id.strip()
         key = self._key(workspace_id, source_id)
-        async with self._lock_for(key):
+        async with self._source_lock(key):
             existing = await self._repository.get(workspace_id, source_id)
             if existing is None:
                 raise SourceNotFound(workspace_id, source_id)
@@ -327,6 +365,8 @@ class KnowledgeSourceService:
                 source=source,
                 existing=existing,
                 reuse_if_fingerprint=None,
+                existing_chunks=None,
+                cleanup_stale_on_failure=False,
             )
 
     async def get(self, workspace_id: str, source_id: str) -> KnowledgeSource | None:
@@ -335,7 +375,7 @@ class KnowledgeSourceService:
     async def delete(self, *, workspace_id: str, source_id: str) -> None:
         source_id = source_id.strip()
         key = self._key(workspace_id, source_id)
-        async with self._lock_for(key):
+        async with self._source_lock(key):
             record = await self._repository.get(workspace_id, source_id)
             if record is None:
                 return
@@ -347,7 +387,7 @@ class KnowledgeSourceService:
         first_failure: tuple[str, str] | None = None
         for listed in sorted(records, key=lambda record: record.source_id):
             key = self._key(workspace_id, listed.source_id)
-            async with self._lock_for(key):
+            async with self._source_lock(key):
                 current = await self._repository.get(workspace_id, listed.source_id)
                 if current is None or current.agent_id != agent_id:
                     continue
@@ -365,6 +405,23 @@ class KnowledgeSourceService:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
+        self._locks.clear()
+
+    async def _fail_job_best_effort(
+        self,
+        ctx: WorkspaceContext,
+        job_id: str,
+        *,
+        error: str,
+    ) -> None:
+        try:
+            await self._jobs.transition(ctx, job_id, JobStatus.FAILED, error=error)
+        except Exception:
+            logger.warning(
+                "Failed to transition orphaned job %s to failed",
+                job_id,
+                exc_info=True,
+            )
 
     async def _start_attempt_locked(
         self,
@@ -372,6 +429,8 @@ class KnowledgeSourceService:
         source: IngestionSource,
         existing: KnowledgeSource | None,
         reuse_if_fingerprint: str | None,
+        existing_chunks: int | None,
+        cleanup_stale_on_failure: bool,
     ) -> KnowledgeSource:
         ctx = WorkspaceContext(workspace_id=source.workspace_id)
         job, _ = await self._jobs.create(
@@ -396,20 +455,26 @@ class KnowledgeSourceService:
                 status=IngestionStatus.PROCESSING,
                 job_id=job.job_id,
             )
-            stored, created = await self._repository.add(candidate)
+            try:
+                stored, created = await self._repository.add(candidate)
+            except Exception:
+                await self._fail_job_best_effort(ctx, job.job_id, error=UNEXPECTED_ERROR)
+                raise
             if not created:
                 return await self._reconcile_add_race_locked(source, stored, job.job_id)
             record = stored
         else:
-            updated = await self._repository.begin_attempt(
-                source.workspace_id,
-                source.source_id,
-                job_id=job.job_id,
-            )
-            if updated is None:
-                await self._jobs.transition(
-                    ctx, job.job_id, JobStatus.FAILED, error=CANCELLED_ERROR
+            try:
+                updated = await self._repository.begin_attempt(
+                    source.workspace_id,
+                    source.source_id,
+                    job_id=job.job_id,
                 )
+            except Exception:
+                await self._fail_job_best_effort(ctx, job.job_id, error=UNEXPECTED_ERROR)
+                raise
+            if updated is None:
+                await self._fail_job_best_effort(ctx, job.job_id, error=CANCELLED_ERROR)
                 raise SourceNotFound(source.workspace_id, source.source_id)
             record = updated
 
@@ -419,6 +484,8 @@ class KnowledgeSourceService:
             source=source,
             job_id=job.job_id,
             reuse_if_fingerprint=reuse_if_fingerprint,
+            existing_chunks=existing_chunks,
+            cleanup_stale_on_failure=cleanup_stale_on_failure,
         )
         return record
 
@@ -437,21 +504,39 @@ class KnowledgeSourceService:
                 name=source.name,
             )
         except (SourceAgentMismatch, SourceMetadataMismatch):
-            await self._jobs.transition(ctx, job_id, JobStatus.FAILED, error=CANCELLED_ERROR)
+            await self._fail_job_best_effort(ctx, job_id, error=CANCELLED_ERROR)
             raise
         if stored.status is IngestionStatus.PROCESSING:
-            await self._jobs.transition(ctx, job_id, JobStatus.FAILED, error=CANCELLED_ERROR)
+            await self._fail_job_best_effort(ctx, job_id, error=CANCELLED_ERROR)
             return stored
         key = self._key(source.workspace_id, source.source_id)
         await self._await_prior_task_locked(key)
+        if stored.status is IngestionStatus.FAILED:
+            await self._delete_images_best_effort(
+                workspace_id=source.workspace_id,
+                source_id=source.source_id,
+            )
+            try:
+                await self._delete_vectors(stored)
+            except Exception:
+                await self._fail_job_best_effort(ctx, job_id, error=CANCELLED_ERROR)
+                raise
         reuse = stored.index_fingerprint if stored.status is IngestionStatus.READY else None
-        updated = await self._repository.begin_attempt(
-            source.workspace_id,
-            source.source_id,
-            job_id=job_id,
+        existing_chunks = (
+            stored.chunks if reuse is not None and stored.chunks >= 1 else None
         )
+        cleanup_stale_on_failure = stored.status is IngestionStatus.READY
+        try:
+            updated = await self._repository.begin_attempt(
+                source.workspace_id,
+                source.source_id,
+                job_id=job_id,
+            )
+        except Exception:
+            await self._fail_job_best_effort(ctx, job_id, error=UNEXPECTED_ERROR)
+            raise
         if updated is None:
-            await self._jobs.transition(ctx, job_id, JobStatus.FAILED, error=CANCELLED_ERROR)
+            await self._fail_job_best_effort(ctx, job_id, error=CANCELLED_ERROR)
             raise SourceNotFound(source.workspace_id, source.source_id)
         await self._emit_status(updated)
         self._spawn_task(
@@ -459,6 +544,8 @@ class KnowledgeSourceService:
             source=source,
             job_id=job_id,
             reuse_if_fingerprint=reuse,
+            existing_chunks=existing_chunks,
+            cleanup_stale_on_failure=cleanup_stale_on_failure,
         )
         return updated
 
@@ -469,6 +556,8 @@ class KnowledgeSourceService:
         source: IngestionSource,
         job_id: str,
         reuse_if_fingerprint: str | None,
+        existing_chunks: int | None = None,
+        cleanup_stale_on_failure: bool = False,
     ) -> None:
         key = self._key(record.workspace_id, record.source_id)
         task = asyncio.create_task(
@@ -477,6 +566,8 @@ class KnowledgeSourceService:
                 source=source,
                 job_id=job_id,
                 reuse_if_fingerprint=reuse_if_fingerprint,
+                existing_chunks=existing_chunks,
+                cleanup_stale_on_failure=cleanup_stale_on_failure,
             )
         )
         self._tasks[key] = task
@@ -526,7 +617,31 @@ class KnowledgeSourceService:
     async def _delete_record_locked(self, record: KnowledgeSource) -> None:
         key = self._key(record.workspace_id, record.source_id)
         await self._cancel_active_task_locked(key, record)
-        await self._delete_vectors(record)
+        try:
+            await self._delete_vectors(record)
+        except VectorStoreUnavailable:
+            if record.status is IngestionStatus.PROCESSING and record.job_id:
+                updated: KnowledgeSource | None = None
+                try:
+                    updated = await self._repository.finish_attempt(
+                        record.workspace_id,
+                        record.source_id,
+                        job_id=record.job_id,
+                        status=IngestionStatus.FAILED,
+                        chunks=0,
+                        error=VECTOR_STORE_UNAVAILABLE_ERROR,
+                        content_hash=None,
+                        index_fingerprint=None,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to mark source %s failed after vector cleanup failure",
+                        record.source_id,
+                        exc_info=True,
+                    )
+                if updated is not None:
+                    await self._emit_status(updated)
+            raise
         await self._delete_images_best_effort(
             workspace_id=record.workspace_id,
             source_id=record.source_id,
@@ -543,6 +658,31 @@ class KnowledgeSourceService:
             await self._vector_store.delete(ns, Filter())
         except (VectorStoreError, RuntimeError, OSError) as exc:
             raise VectorStoreUnavailable(record.workspace_id, record.source_id) from exc
+
+    async def _delete_vectors_with_retry(
+        self, record: KnowledgeSource, *, attempts: int = 2
+    ) -> bool:
+        if attempts < 1:
+            raise ValueError("attempts must be positive")
+        for attempt in range(attempts):
+            try:
+                ns = NameSpace(
+                    workspace_id=record.workspace_id,
+                    agent_id=record.agent_id,
+                    source_id=record.source_id,
+                )
+                await self._vector_store.delete(ns, Filter())
+                return True
+            except Exception:
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(0.02)
+                else:
+                    logger.warning(
+                        "Failed to clean up stale vectors for source %s",
+                        record.source_id,
+                        exc_info=True,
+                    )
+        return False
 
     async def _delete_images_best_effort(self, *, workspace_id: str, source_id: str) -> None:
         if self._image_store is None:
@@ -566,17 +706,27 @@ class KnowledgeSourceService:
         source: IngestionSource,
         job_id: str,
         reuse_if_fingerprint: str | None,
+        existing_chunks: int | None = None,
+        cleanup_stale_on_failure: bool = False,
     ) -> None:
         ctx = WorkspaceContext(workspace_id=record.workspace_id)
         result: IngestionResult | None = None
         crashed = False
         try:
             async with self._slots:
-                await self._jobs.transition(ctx, job_id, JobStatus.RUNNING)
+                started = await self._jobs.transition(ctx, job_id, JobStatus.RUNNING)
+                if not started:
+                    logger.debug(
+                        "Skipping ingestion for source %s; job %s did not transition to running",
+                        record.source_id,
+                        job_id,
+                    )
+                    return
                 try:
                     result = await self._pipeline.ingest(
                         source,
                         reuse_if_fingerprint=reuse_if_fingerprint,
+                        existing_chunks=existing_chunks,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -587,7 +737,7 @@ class KnowledgeSourceService:
                     crashed = True
 
             if crashed or result is None:
-                await self._finish_attempt_locked(
+                await self._finish_attempt(
                     ctx=ctx,
                     record=record,
                     job_id=job_id,
@@ -596,38 +746,51 @@ class KnowledgeSourceService:
                     error=UNEXPECTED_ERROR,
                     content_hash=None,
                     index_fingerprint=None,
+                    cleanup_stale_on_failure=True,
+                    fallback_chunks=existing_chunks,
                 )
                 return
-            await self._apply_result_locked(
+            await self._apply_result(
                 ctx=ctx,
                 record=record,
                 job_id=job_id,
                 result=result,
+                existing_chunks=existing_chunks,
+                cleanup_stale_on_failure=cleanup_stale_on_failure,
             )
         except asyncio.CancelledError:
             raise
 
-    async def _apply_result_locked(
+    async def _apply_result(
         self,
         *,
         ctx: WorkspaceContext,
         record: KnowledgeSource,
         job_id: str,
         result: IngestionResult,
+        existing_chunks: int | None = None,
+        cleanup_stale_on_failure: bool = False,
     ) -> None:
         if result.status is IngestionStatus.READY:
             content_hash = result.content_hash
             try:
-                fingerprint = compute_index_fingerprint(
-                    content_hash=content_hash or "",
-                    model_id=self._pipeline.embedding_model.model_id,
-                )
+                index_fp_fn = getattr(self._pipeline, "index_fingerprint", None)
+                if callable(index_fp_fn):
+                    fingerprint = index_fp_fn(content_hash or "")
+                else:
+                    fingerprint = compute_index_fingerprint(
+                        content_hash=content_hash or "",
+                        model_id=self._pipeline.embedding_model.model_id,
+                        chunker_identity=resolve_chunker_identity(
+                            getattr(self._pipeline, "chunker", None)
+                        ),
+                    )
             except (AttributeError, ValueError):
                 logger.warning(
                     "Ingestion result for source %s lacks a content hash or embedding model id",
                     record.source_id,
                 )
-                await self._finish_attempt_locked(
+                await self._finish_attempt(
                     ctx=ctx,
                     record=record,
                     job_id=job_id,
@@ -636,9 +799,13 @@ class KnowledgeSourceService:
                     error=UNEXPECTED_ERROR,
                     content_hash=content_hash,
                     index_fingerprint=None,
+                    cleanup_stale_on_failure=True,
+                    fallback_chunks=(
+                        result.chunks if result.chunks >= 1 else existing_chunks
+                    ),
                 )
                 return
-            await self._finish_attempt_locked(
+            await self._finish_attempt(
                 ctx=ctx,
                 record=record,
                 job_id=job_id,
@@ -647,10 +814,16 @@ class KnowledgeSourceService:
                 error=None,
                 content_hash=content_hash,
                 index_fingerprint=fingerprint,
+                cleanup_stale_on_failure=cleanup_stale_on_failure,
+                fallback_chunks=existing_chunks,
             )
             return
         if result.status is IngestionStatus.FAILED:
-            await self._finish_attempt_locked(
+            should_cleanup = (
+                cleanup_stale_on_failure
+                or result.error is IngestionErrorCode.UPSERT_FAILED
+            )
+            await self._finish_attempt(
                 ctx=ctx,
                 record=record,
                 job_id=job_id,
@@ -659,9 +832,11 @@ class KnowledgeSourceService:
                 error=result.error.value if result.error is not None else UNEXPECTED_ERROR,
                 content_hash=result.content_hash,
                 index_fingerprint=None,
+                cleanup_stale_on_failure=should_cleanup,
+                fallback_chunks=existing_chunks,
             )
             return
-        await self._finish_attempt_locked(
+        await self._finish_attempt(
             ctx=ctx,
             record=record,
             job_id=job_id,
@@ -670,9 +845,11 @@ class KnowledgeSourceService:
             error=UNEXPECTED_ERROR,
             content_hash=None,
             index_fingerprint=None,
+            cleanup_stale_on_failure=cleanup_stale_on_failure,
+            fallback_chunks=existing_chunks,
         )
 
-    async def _finish_attempt_locked(
+    async def _finish_attempt(
         self,
         *,
         ctx: WorkspaceContext,
@@ -683,7 +860,28 @@ class KnowledgeSourceService:
         error: str | None,
         content_hash: str | None,
         index_fingerprint: str | None,
+        cleanup_stale_on_failure: bool = False,
+        fallback_chunks: int | None = None,
     ) -> None:
+        if status is IngestionStatus.FAILED and cleanup_stale_on_failure:
+            current = await self._repository.get(record.workspace_id, record.source_id)
+            if current is None or current.job_id != job_id:
+                logger.debug(
+                    "Ignoring stale failure cleanup for source %s", record.source_id
+                )
+                return
+            cleaned = await self._delete_vectors_with_retry(record)
+            await self._delete_images_best_effort(
+                workspace_id=record.workspace_id,
+                source_id=record.source_id,
+            )
+            if not cleaned:
+                error = VECTOR_STORE_UNAVAILABLE_ERROR
+                chunks = (
+                    fallback_chunks
+                    if fallback_chunks is not None and fallback_chunks >= 1
+                    else 1
+                )
         updated = await self._repository.finish_attempt(
             record.workspace_id,
             record.source_id,
@@ -703,6 +901,13 @@ class KnowledgeSourceService:
             await self._jobs.transition(ctx, job_id, JobStatus.DONE)
         else:
             await self._jobs.transition(ctx, job_id, JobStatus.FAILED, error=updated.error)
+        latest = await self._repository.get(record.workspace_id, record.source_id)
+        if latest is None or latest.job_id != job_id:
+            logger.debug(
+                "Skipping terminal webhook for superseded or deleted source %s",
+                record.source_id,
+            )
+            return
         await self._emit_status(updated)
 
     async def _emit_status(self, record: KnowledgeSource) -> None:

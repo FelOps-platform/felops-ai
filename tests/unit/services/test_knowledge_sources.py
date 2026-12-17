@@ -15,6 +15,9 @@ from felops.domain.ingestion import (
     SourceType,
 )
 from felops.domain.job import JobStatus, JobType
+from felops.domain.knowledge_source import KnowledgeSource
+from felops.domain.retrieval_types import Vector, VectorItem
+from felops.domain.workspace import NameSpace, WorkspaceContext
 from felops.ports.vector import VectorStoreError
 from felops.services.ingestion import IngestionPipeline, compute_index_fingerprint
 from felops.services.jobs import InMemoryJobRepository
@@ -654,7 +657,9 @@ async def test_real_pipeline_text_source_is_ready_and_scoped():
     assert len(store._data[("w1", "12", record.source_id)]) == done.chunks
     assert done.content_hash is not None
     assert done.index_fingerprint == compute_index_fingerprint(
-        content_hash=done.content_hash, model_id="fake-bge-m3"
+        content_hash=done.content_hash,
+        model_id="fake-bge-m3",
+        chunker_identity="fixed-v0:size=5:overlap=0",
     )
 
 
@@ -739,3 +744,561 @@ async def test_real_pipeline_pdf_is_unsupported():
     done = await finished(service, "w1", record.source_id)
     assert (done.status, done.error) == (IngestionStatus.FAILED, "unsupported_type")
     assert store.upsert_calls == 0
+
+
+async def test_resubmit_ready_to_failed_cleans_prior_vectors_and_images():
+    class SwitchableTextFetcher:
+        def __init__(self) -> None:
+            self.fail = False
+
+        async def fetch(self, ref: str) -> bytes:
+            if self.fail:
+                raise OSError("network down")
+            return b"hello world"
+
+    store = FakeVectorStore()
+    images = FakeImageStore()
+    fetcher = SwitchableTextFetcher()
+    pipeline = IngestionPipeline(
+        FakeEmbeddingModel(),
+        store,
+        text_fetcher=fetcher,
+        image_store=images,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=5, chunk_overlap=0)),
+    )
+    service = make_service(pipeline, vector_store=store, image_store=images)
+
+    await submit(
+        service,
+        workspace_id="w1",
+        agent_id="12",
+        source_id=101,
+        source_type=SourceType.TXT,
+        name="faq",
+        ref="https://files.example/doc.txt",
+    )
+    ready = await finished(service, "w1", "101")
+    assert ready.status is IngestionStatus.READY
+    assert len(store._data[("w1", "12", "101")]) > 0
+
+    await images.save(workspace_id="w1", source_id="101", image_id="p1", data=b"png")
+    fetcher.fail = True
+
+    await submit(
+        service,
+        workspace_id="w1",
+        agent_id="12",
+        source_id=101,
+        source_type=SourceType.TXT,
+        name="faq",
+        ref="https://files.example/doc.txt",
+    )
+    failed = await finished(service, "w1", "101")
+    assert (failed.status, failed.chunks, failed.error) == (
+        IngestionStatus.FAILED,
+        0,
+        "fetch_failed",
+    )
+    assert store._data.get(("w1", "12", "101"), {}) == {}
+    assert images.deleted == [("w1", "101")]
+
+
+async def test_submit_on_failed_source_cleans_stale_vectors_and_images_and_handles_outage():
+    pipeline = FakePipeline(error_code=IngestionErrorCode.FETCH_FAILED)
+    jobs = InMemoryJobRepository()
+    vector_store = FakeVectorStore()
+    images = FakeImageStore()
+    service = make_service(
+        pipeline, jobs=jobs, vector_store=vector_store, image_store=images
+    )
+
+    await submit(service, workspace_id="w1", source_id=101)
+    failed = await finished(service, "w1", "101")
+    assert failed.status is IngestionStatus.FAILED
+
+    ns = NameSpace(workspace_id="w1", agent_id="12", source_id="101")
+    await vector_store.upsert(
+        ns,
+        [VectorItem(id="stale-1", vector=Vector(dense=[0.1] * 16), payload={"text": "stale"})],
+    )
+    await images.save(workspace_id="w1", source_id="101", image_id="p1", data=b"png")
+
+    vector_store.forced_exception = VectorStoreError("down")
+    with pytest.raises(VectorStoreUnavailable):
+        await submit(service, workspace_id="w1", source_id=101)
+    assert len(jobs_for(jobs, "w1")) == 1
+    still_failed = await service.get("w1", "101")
+    assert still_failed is not None and still_failed.status is IngestionStatus.FAILED
+
+    vector_store.forced_exception = None
+    images.deleted.clear()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    pipeline.error_code = None
+    pipeline.started = started
+    pipeline.release = release
+
+    second = await submit(service, workspace_id="w1", source_id=101)
+    await asyncio.wait_for(started.wait(), timeout=1)
+    assert vector_store._data.get(("w1", "12", "101"), {}) == {}
+    assert vector_store.delete_calls >= 2
+    assert images.deleted == [("w1", "101")]
+
+    release.set()
+    done = await finished(service, "w1", "101")
+    assert done.status is IngestionStatus.READY
+    assert done.job_id == second.job_id
+
+
+async def test_inflight_delete_vector_failure_marks_failed_and_allows_recovery():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    pipeline = FakePipeline(started=started, release=release)
+    jobs = InMemoryJobRepository()
+    vector_store = FakeVectorStore()
+    sender = RecordingSender()
+    service = make_service(
+        pipeline, jobs=jobs, vector_store=vector_store, sender=sender
+    )
+
+    rec1 = await submit(service, workspace_id="w1", source_id=101)
+    await asyncio.wait_for(started.wait(), timeout=1)
+    vector_store.forced_exception = VectorStoreError("down")
+    with pytest.raises(VectorStoreUnavailable):
+        await service.delete(workspace_id="w1", source_id="101")
+
+    after1 = await service.get("w1", "101")
+    assert after1 is not None
+    assert after1.status is IngestionStatus.FAILED
+    assert after1.chunks == 0
+    assert after1.error == "vector_store_unavailable"
+    job1 = await jobs.get(WorkspaceContext(workspace_id="w1"), rec1.job_id)
+    assert job1 is not None and job1.status is JobStatus.FAILED and job1.error == "cancelled"
+    assert sender.events[-1].data["status"] == "failed"
+    assert sender.events[-1].data["error"] == "vector_store_unavailable"
+
+    vector_store.forced_exception = None
+    pipeline.started = None
+    pipeline.release = None
+    retried = await service.retry(workspace_id="w1", source_id="101", ref="fresh")
+    assert retried.status is IngestionStatus.PROCESSING
+    done1 = await finished(service, "w1", "101")
+    assert done1.status is IngestionStatus.READY
+
+    started2 = asyncio.Event()
+    release2 = asyncio.Event()
+    pipeline.started = started2
+    pipeline.release = release2
+    rec2 = await submit(service, workspace_id="w1", source_id=102)
+    await asyncio.wait_for(started2.wait(), timeout=1)
+    vector_store.forced_exception = VectorStoreError("down")
+    with pytest.raises(VectorStoreUnavailable):
+        await service.delete(workspace_id="w1", source_id="102")
+
+    after2 = await service.get("w1", "102")
+    assert after2 is not None and after2.status is IngestionStatus.FAILED
+    assert after2.error == "vector_store_unavailable"
+    job2 = await jobs.get(WorkspaceContext(workspace_id="w1"), rec2.job_id)
+    assert job2 is not None and job2.status is JobStatus.FAILED and job2.error == "cancelled"
+
+    vector_store.forced_exception = None
+    pipeline.started = None
+    pipeline.release = None
+    resubmitted = await submit(service, workspace_id="w1", source_id=102)
+    assert resubmitted.status is IngestionStatus.PROCESSING
+    done2 = await finished(service, "w1", "102")
+    assert done2.status is IngestionStatus.READY
+
+
+@pytest.mark.parametrize("race", ["deleted", "superseded"])
+async def test_finish_attempt_skips_webhook_when_source_deleted_or_superseded(race):
+    repo = InMemoryKnowledgeSourceRepository()
+    sender = RecordingSender()
+
+    class RacingJobRepository(InMemoryJobRepository):
+        async def transition(self, ctx, job_id, to, *, error=None, approval_id=None):
+            ok = await super().transition(
+                ctx, job_id, to, error=error, approval_id=approval_id
+            )
+            if ok and to is JobStatus.DONE:
+                if race == "deleted":
+                    await repo.delete("w1", "101")
+                else:
+                    await repo.begin_attempt("w1", "101", job_id="job-newer")
+            return ok
+
+    jobs = RacingJobRepository()
+    ctx = WorkspaceContext(workspace_id="w1")
+    job, _ = await jobs.create(
+        ctx,
+        job_type=JobType.INGEST,
+        conversation_id="",
+        agent_id="12",
+        request={"source_id": "101", "type": "text", "name": "faq"},
+        idempotency_key=None,
+    )
+    assert await jobs.transition(ctx, job.job_id, JobStatus.RUNNING)
+
+    record = KnowledgeSource(
+        source_id="101",
+        workspace_id="w1",
+        agent_id="12",
+        type=SourceType.TEXT,
+        name="faq",
+        status=IngestionStatus.PROCESSING,
+        job_id=job.job_id,
+    )
+    await repo.add(record)
+    service = make_service(FakePipeline(), repository=repo, jobs=jobs, sender=sender)
+
+    await service._finish_attempt(
+        ctx=ctx,
+        record=record,
+        job_id=job.job_id,
+        status=IngestionStatus.READY,
+        chunks=3,
+        error=None,
+        content_hash="hash-1",
+        index_fingerprint="fp-1",
+    )
+    assert sender.calls == 0
+    assert sender.events == []
+
+
+async def test_aborted_running_transition_skips_pipeline_and_repo_errors_fail_job():
+    class RejectRunningJobRepo(InMemoryJobRepository):
+        async def transition(self, ctx, job_id, to, *, error=None, approval_id=None):
+            if to is JobStatus.RUNNING:
+                return False
+            return await super().transition(
+                ctx, job_id, to, error=error, approval_id=approval_id
+            )
+
+    pipeline = FakePipeline()
+    service = make_service(pipeline, jobs=RejectRunningJobRepo())
+    await submit(service, workspace_id="w1", source_id=101)
+    task = service._tasks.get(("w1", "101"))
+    if task is not None:
+        await task
+    assert pipeline.sources == []
+
+    class FailingRepo(InMemoryKnowledgeSourceRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_add = False
+            self.fail_begin_attempt = False
+
+        async def add(self, source):
+            if self.fail_add:
+                raise RuntimeError("db down")
+            return await super().add(source)
+
+        async def begin_attempt(self, workspace_id, source_id, *, job_id):
+            if self.fail_begin_attempt:
+                raise RuntimeError("db down")
+            return await super().begin_attempt(workspace_id, source_id, job_id=job_id)
+
+    failing_repo = FailingRepo()
+    jobs = InMemoryJobRepository()
+    pipeline2 = FakePipeline()
+    service2 = make_service(pipeline2, repository=failing_repo, jobs=jobs)
+
+    failing_repo.fail_add = True
+    with pytest.raises(RuntimeError, match="db down"):
+        await submit(service2, workspace_id="w1", source_id=101)
+    [add_failed_job] = jobs_for(jobs, "w1")
+    assert add_failed_job.status is JobStatus.FAILED
+    assert add_failed_job.error == "internal_error"
+    assert pipeline2.sources == []
+
+    failing_repo.fail_add = False
+    await submit(service2, workspace_id="w1", source_id=102)
+    done = await finished(service2, "w1", "102")
+    assert done.status is IngestionStatus.READY
+
+    failing_repo.fail_begin_attempt = True
+    with pytest.raises(RuntimeError, match="db down"):
+        await submit(service2, workspace_id="w1", source_id=102)
+    jobs_102 = sorted(
+        (j for j in jobs_for(jobs, "w1") if j.request.get("source_id") == "102"),
+        key=lambda j: j.created_at,
+    )
+    assert len(jobs_102) == 2
+    assert jobs_102[0].status is JobStatus.DONE
+    assert jobs_102[1].status is JobStatus.FAILED
+    assert jobs_102[1].error == "internal_error"
+
+
+async def test_per_source_locks_are_cleaned_up_after_operations_and_close():
+    service = make_service(FakePipeline())
+    await submit(service, workspace_id="w1", source_id=101)
+    await finished(service, "w1", "101")
+    assert service._locks == {}
+
+    await service.delete(workspace_id="w1", source_id="101")
+    assert service._locks == {}
+
+    await submit(service, workspace_id="w1", source_id=102)
+    await finished(service, "w1", "102")
+    await service.purge_agent(workspace_id="w1", agent_id="12")
+    assert service._locks == {}
+
+    slow_service = make_service(FakePipeline(delay=10))
+    await submit(slow_service, workspace_id="w1", source_id=103)
+    await asyncio.sleep(0.01)
+    await slow_service.close()
+    assert slow_service._locks == {}
+
+
+async def test_resubmit_ready_to_failed_retries_transient_vector_delete_and_preserves_error():
+    class SwitchableTextFetcher:
+        def __init__(self) -> None:
+            self.fail = False
+
+        async def fetch(self, ref: str) -> bytes:
+            if self.fail:
+                raise OSError("network down")
+            return b"hello world"
+
+    class FlakyDeleteStore(FakeVectorStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_remaining = 0
+
+        async def delete(self, ns, flt):
+            if self.fail_remaining > 0:
+                self.fail_remaining -= 1
+                self.delete_calls += 1
+                raise VectorStoreError("transient delete failure")
+            return await super().delete(ns, flt)
+
+    store = FlakyDeleteStore()
+    images = FakeImageStore()
+    fetcher = SwitchableTextFetcher()
+    pipeline = IngestionPipeline(
+        FakeEmbeddingModel(),
+        store,
+        text_fetcher=fetcher,
+        image_store=images,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=5, chunk_overlap=0)),
+    )
+    service = make_service(pipeline, vector_store=store, image_store=images)
+
+    await submit(
+        service,
+        workspace_id="w1",
+        agent_id="12",
+        source_id=101,
+        source_type=SourceType.TXT,
+        name="faq",
+        ref="https://files.example/doc.txt",
+    )
+    ready = await finished(service, "w1", "101")
+    assert ready.status is IngestionStatus.READY
+    assert len(store._data[("w1", "12", "101")]) > 0
+
+    fetcher.fail = True
+    store.fail_remaining = 1
+    await submit(
+        service,
+        workspace_id="w1",
+        agent_id="12",
+        source_id=101,
+        source_type=SourceType.TXT,
+        name="faq",
+        ref="https://files.example/doc.txt",
+    )
+    failed = await finished(service, "w1", "101")
+    assert (failed.status, failed.chunks, failed.error) == (
+        IngestionStatus.FAILED,
+        0,
+        "fetch_failed",
+    )
+    assert store._data.get(("w1", "12", "101"), {}) == {}
+    assert store.delete_calls == 3
+
+
+async def test_resubmit_ready_to_failed_vector_store_outage_preserves_chunks_and_recovers():
+    class SwitchableTextFetcher:
+        def __init__(self) -> None:
+            self.fail = False
+            self.payload = b"hello world"
+
+        async def fetch(self, ref: str) -> bytes:
+            if self.fail:
+                raise OSError("network down")
+            return self.payload
+
+    store = FakeVectorStore()
+    jobs = InMemoryJobRepository()
+    sender = RecordingSender()
+    fetcher = SwitchableTextFetcher()
+    pipeline = IngestionPipeline(
+        FakeEmbeddingModel(),
+        store,
+        text_fetcher=fetcher,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=5, chunk_overlap=0)),
+    )
+    service = make_service(
+        pipeline, vector_store=store, jobs=jobs, sender=sender
+    )
+
+    await submit(
+        service,
+        workspace_id="w1",
+        agent_id="12",
+        source_id=101,
+        source_type=SourceType.TXT,
+        name="faq",
+        ref="https://files.example/doc.txt",
+    )
+    ready = await finished(service, "w1", "101")
+    assert ready.status is IngestionStatus.READY and ready.chunks >= 1
+    prior_chunks = ready.chunks
+    old_ids = set(store._data[("w1", "12", "101")])
+
+    fetcher.fail = True
+    store.forced_exception = VectorStoreError("qdrant down")
+    await submit(
+        service,
+        workspace_id="w1",
+        agent_id="12",
+        source_id=101,
+        source_type=SourceType.TXT,
+        name="faq",
+        ref="https://files.example/doc.txt",
+    )
+    failed = await finished(service, "w1", "101")
+    assert failed.status is IngestionStatus.FAILED
+    assert failed.error == "vector_store_unavailable"
+    assert failed.chunks == prior_chunks
+    assert set(store._data[("w1", "12", "101")]) == old_ids
+    failed_job = await jobs.get(WorkspaceContext(workspace_id="w1"), failed.job_id)
+    assert failed_job is not None
+    assert failed_job.status is JobStatus.FAILED
+    assert failed_job.error == "vector_store_unavailable"
+    assert sender.events[-1].data["status"] == "failed"
+    assert sender.events[-1].data["chunks"] == prior_chunks
+    assert sender.events[-1].data["error"] == "vector_store_unavailable"
+
+    store.forced_exception = None
+    fetcher.fail = False
+    fetcher.payload = b"short"
+    await service.retry(
+        workspace_id="w1", source_id="101", ref="https://files.example/doc.txt"
+    )
+    retried = await finished(service, "w1", "101")
+    assert retried.status is IngestionStatus.READY
+    assert retried.chunks == 1
+    assert len(store._data[("w1", "12", "101")]) == 1
+    assert not (old_ids & set(store._data[("w1", "12", "101")]))
+
+    fetcher.payload = b"hello world"
+    await submit(
+        service,
+        workspace_id="w1",
+        agent_id="12",
+        source_id=102,
+        source_type=SourceType.TXT,
+        name="faq",
+        ref="https://files.example/doc2.txt",
+    )
+    ready2 = await finished(service, "w1", "102")
+    assert ready2.status is IngestionStatus.READY and ready2.chunks >= 1
+
+    fetcher.fail = True
+    store.forced_exception = VectorStoreError("qdrant down")
+    await submit(
+        service,
+        workspace_id="w1",
+        agent_id="12",
+        source_id=102,
+        source_type=SourceType.TXT,
+        name="faq",
+        ref="https://files.example/doc2.txt",
+    )
+    failed2 = await finished(service, "w1", "102")
+    assert failed2.status is IngestionStatus.FAILED
+    assert failed2.error == "vector_store_unavailable"
+    assert failed2.chunks == ready2.chunks
+
+    store.forced_exception = None
+    await service.delete(workspace_id="w1", source_id="102")
+    assert await service.get("w1", "102") is None
+    assert store._data.get(("w1", "12", "102"), {}) == {}
+
+
+async def test_first_attempt_partial_upsert_rollback_and_service_cleanup_failure_recovers():
+    class PartialUpsertOutageStore(FakeVectorStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_second_upsert = True
+            self.outage = False
+            self.per_source_upserts: dict[str, int] = {}
+
+        async def delete(self, ns, flt):
+            if self.outage:
+                self.delete_calls += 1
+                raise VectorStoreError("qdrant down")
+            return await super().delete(ns, flt)
+
+        async def upsert(self, ns, items):
+            count = self.per_source_upserts.get(ns.source_id, 0)
+            if self.fail_second_upsert and count == 1:
+                self.per_source_upserts[ns.source_id] = count + 1
+                self.upsert_calls += 1
+                self.outage = True
+                raise VectorStoreError("second batch down", retryable=True)
+            self.per_source_upserts[ns.source_id] = count + 1
+            await super().upsert(ns, items)
+
+    store = PartialUpsertOutageStore()
+    jobs = InMemoryJobRepository()
+    sender = RecordingSender()
+    pipeline = IngestionPipeline(
+        FakeEmbeddingModel(),
+        store,
+        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=2, chunk_overlap=0)),
+        upsert_batch_size=2,
+    )
+    service = make_service(
+        pipeline, vector_store=store, jobs=jobs, sender=sender
+    )
+
+    await submit(service, workspace_id="w1", source_id=101, ref="abcdefghij")
+    failed = await finished(service, "w1", "101")
+    assert failed.status is IngestionStatus.FAILED
+    assert failed.error == "vector_store_unavailable"
+    assert failed.chunks == 1
+    assert len(store._data[("w1", "12", "101")]) == 2
+    assert store.delete_calls == 5
+    failed_job = await jobs.get(WorkspaceContext(workspace_id="w1"), failed.job_id)
+    assert failed_job is not None
+    assert failed_job.status is JobStatus.FAILED
+    assert failed_job.error == "vector_store_unavailable"
+    assert sender.events[-1].data["status"] == "failed"
+    assert sender.events[-1].data["chunks"] == 1
+    assert sender.events[-1].data["error"] == "vector_store_unavailable"
+
+    partial_ids = set(store._data[("w1", "12", "101")])
+    store.outage = False
+    store.fail_second_upsert = False
+    await service.retry(workspace_id="w1", source_id="101", ref="zz")
+    done = await finished(service, "w1", "101")
+    assert done.status is IngestionStatus.READY
+    assert done.chunks == 1
+    assert len(store._data[("w1", "12", "101")]) == 1
+    assert not (partial_ids & set(store._data[("w1", "12", "101")]))
+
+    store.fail_second_upsert = True
+    await submit(service, workspace_id="w1", source_id=102, ref="abcdefghij")
+    failed2 = await finished(service, "w1", "102")
+    assert failed2.status is IngestionStatus.FAILED
+    assert failed2.error == "vector_store_unavailable"
+    assert failed2.chunks == 1
+    assert len(store._data[("w1", "12", "102")]) == 2
+
+    store.outage = False
+    await service.delete(workspace_id="w1", source_id="102")
+    assert await service.get("w1", "102") is None
+    assert store._data.get(("w1", "12", "102"), {}) == {}

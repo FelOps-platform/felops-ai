@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Tasks 3.2 [#164], 3.4 [#166], 3.5 [#163], 3.6 [#135], 3.8 [#165], and Task 3.11 offline verification [PR #167], 17 December 2026)
+## Verified technical state (updated for Tasks 3.2 [#164], 3.4 [#166], 3.5 [#163], 3.6 [#135], 3.8 [#165], and Task 3.11 offline + live verification [PR #167], 17 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -54,34 +54,44 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   events via the in-process [`EventBus`](../src/felops/services/event_bus.py) with `Last-Event-ID`
   replay and periodic keepalives ([#144](https://github.com/FelOps-platform/felops-ai/pull/144)). `retrieval.completed` (via `execution_trace`) and live `tool.*` (via [`emit_to_stream`](../src/felops/orchestrator/stream_events.py) on LangGraph's `custom` stream) reach the bus with the full 10-field envelope (`event_id`, per-conversation `seq`, `ts`, `type`, `workspace_id`, `agent_id`, `sub_agent_id`, `conversation_id`, `job_id`, `data`) and the contract `data` keys across all channels including `whatsapp` (task 2.6).
 - **Knowledge sources** ([`knowledge_sources.py`](../src/felops/api/knowledge_sources.py), [`services/knowledge_sources.py`](../src/felops/services/knowledge_sources.py), [`adapters/postgres/knowledge_sources.py`](../src/felops/adapters/postgres/knowledge_sources.py)):
-  `POST /workspaces/{workspace_id}/knowledge-sources` requires a positive integer `source_id`
-  and returns `202 {source_id, status}`; repeating a `source_id` in the same workspace is
-  idempotent while `processing`, starts a fresh attempt if `ready`/`failed`, and returns
-  `409 source_agent_mismatch` or `source_metadata_mismatch` for a different agent, type or name.
-  `GET .../knowledge-sources/{source_id}` returns exactly `{status, chunks, error}` (`404
-  source_not_found` across workspaces/unknown IDs). `POST .../knowledge-sources/{source_id}/retry`
-  requires a non-blank `ref`, accepts only a `failed` source (`409 source_not_failed`), cleans
-  prior vectors/images and returns `202 {source_id, processing}`;
-  `DELETE .../knowledge-sources/{source_id}` and
-  `DELETE .../agents/{agent_id}/knowledge-sources` return `204` idempotently, cancel/fence
-  in-flight work, clean vectors (required; `502 vector_store_unavailable` keeps the row) and
-  images (best-effort). `KnowledgeSourceRepository` has a Postgres adapter (`0004_knowledge_sources.sql`,
-  workspace-scoped `(workspace_id, source_id)` key, no unique `content_hash` index) and an
-  in-memory parity adapter; the Postgres adapter is selected when Postgres is active. Each accepted
-  submit attempt and retry records one `jobs` row with `job_type="ingest"` and
-  `conversation_id=""`, stores only source metadata (never `ref`), and uses the latest `job_id`
-  on the source row. Same-source re-ingestion compares `content_hash` plus an indexing
-  fingerprint (`INGESTION_INDEX_VERSION` and embedding `model_id`) and skips embed/delete/upsert
-  only when the prior status was `ready` and the fingerprint matches ([`fingerprint.py`](../src/felops/services/ingestion/fingerprint.py)).
-  Each status write emits `ingestion.status` through the async `EventSender` seam
-  ([`ports/events.py`](../src/felops/ports/events.py)) with `seq: 0`, empty `conversation_id`,
-  the ingest `job_id` and integer `source_id`/`agent_id` in `data`; sender failures are logged
-  without rolling back the durable status. No webhook HTTP transport is wired here (Task 3.10);
-  the proposed contract clarifications (required retry `ref`, nullable/optional `seq` for
-  non-conversation events) are recorded in
-  [`docs/work/3.11-ingestion-status/plan.md`](work/3.11-ingestion-status/plan.md) and need the
-  Backend copy updated in the same coordinated contract change. Live Postgres verification of the
-  Task 3.11 integration test is still pending a reachable Postgres (the test skips cleanly offline).
+  `POST /workspaces/{workspace_id}/knowledge-sources` requires a positive JSON integer
+  `source_id` and a positive numeric `agent_id` (a positive integer or digit-only string; booleans,
+  zero, negatives, and non-numeric values are rejected). `AddSourceRequest` forbids extra fields;
+  add and retry validate non-blank `ref` values at the API boundary. Repeating a `source_id` in the
+  same workspace while `processing` returns its current state; a `ready` or `failed` source starts
+  a fresh attempt. Different agent, type, or name values return `409 source_agent_mismatch` or
+  `source_metadata_mismatch`. `GET .../knowledge-sources/{source_id}` returns exactly
+  `{status, chunks, error}` (`404 source_not_found` across workspaces/unknown IDs). Retry validates
+  a positive numeric path ID before calling the service, requires a failed source, and cleans its
+  prior vectors/images before returning `202`; `409 source_not_failed` covers other statuses.
+  Per-source locks are reference-counted and evicted when no operation is waiting; service shutdown
+  cancels tracked tasks and clears the task and lock registries.
+  Source deletion and agent purge return `204` idempotently, cancel/fence in-flight work, require
+  vector cleanup (`502 vector_store_unavailable` keeps the row), and remove images best-effort.
+  When a delete of a `processing` source gets that vector-store failure, the row becomes
+  `failed`, `chunks=0`, `error="vector_store_unavailable"` so it is not left in progress.
+  The Postgres repository uses migration `0004_knowledge_sources.sql`, a workspace-scoped
+  `(workspace_id, source_id)` key, and no unique `content_hash` index; an in-memory adapter has
+  parity. Accepted attempts create `jobs` rows with `job_type="ingest"` and empty
+  `conversation_id`, store source metadata only (never `ref`), and attach the latest `job_id` to the
+  source row. Same-source dedupe checks content hash and an index fingerprint containing the
+  ingestion version, resolved chunker identity (including `chunk_size` and `chunk_overlap` when
+  available), and embedding `model_id`; on a match it preserves the stored chunk count and skips
+  embedding, vector deletion, and upsert. A bounded raw-bytes parsed cache also compares fetched
+  binary bytes by SHA-256; a matching fingerprint and byte hash skips parser/Vision work and image
+  rewrites. A failed re-submit removes old images best-effort and requires vector cleanup before
+  starting; if a `ready` re-submit or `UPSERT_FAILED` attempt ends in failure, a 2-attempt vector
+  cleanup retry plus best-effort image cleanup runs before writing `failed` (`chunks=0` when
+  cleaned; non-zero `chunks` with `error="vector_store_unavailable"` if cleanup fails across
+  retries). If a later batched upsert fails, the pipeline retries rollback deletion from earlier
+  batches before returning `UPSERT_FAILED`. `ingestion.status` is emitted via the async `EventSender`
+  seam with `seq: 0`, empty `conversation_id`, the ingest `job_id`, and integer IDs in `data`; sender
+  errors do not roll back status. No webhook HTTP transport is wired here (Task 3.10); retry `ref`,
+  non-conversation event fields, and error details need coordinated contract updates in both
+  repositories. The offline `uv run pytest -m "not live"` command deselects live tests; running
+  `tests/integration/test_knowledge_sources_live.py` directly skips only if Postgres, Qdrant, or TEI
+  is unreachable, and passed 3/3 against live Postgres 16 (migration `0004_knowledge_sources.sql`),
+  live Qdrant, live TEI BGE-M3, and real FastAPI lifespan restart.
 - **Graph v2** ([`graph.py`](../src/felops/orchestrator/graph.py), [`nodes/`](../src/felops/orchestrator/nodes/)):
   `guardrails_in → router → planner / retriever / reasoner → tool_selector → policy_check → (approval_request → approval_gate | executor | responder)`.
   A blocked input goes straight to the responder; `human_control` ends silently; `question` goes
@@ -314,7 +324,7 @@ was not read.
 | 3.8 | Planner v0 | Done ([brief](work/3.8-planner-v0/brief.md), [plan](work/3.8-planner-v0/plan.md), [ADR-0010](adr/ADR-0010-bounded-planner-v0-port-and-hybrid-dispatch.md)) | [#39](https://github.com/FelOps-platform/felops-ai/issues/39) | [#165](https://github.com/FelOps-platform/felops-ai/pull/165) |
 | 3.9 | Tool failure path (post-approval end-to-end verified in 3.4 [#166]) | Not started | [#40](https://github.com/FelOps-platform/felops-ai/issues/40) | – |
 | 3.10 | Webhook sender | Not started | [#41](https://github.com/FelOps-platform/felops-ai/issues/41) | – |
-| 3.11 | Ingestion status machine | In review (offline verified; full fixes and live verification in progress) | [#42](https://github.com/FelOps-platform/felops-ai/issues/42) | [#167](https://github.com/FelOps-platform/felops-ai/pull/167) |
+| 3.11 | Ingestion status machine | In review (offline, live, and fresh-eye review verified) | [#42](https://github.com/FelOps-platform/felops-ai/issues/42) | [#167](https://github.com/FelOps-platform/felops-ai/pull/167) |
 | 3.12 | Heading-aware chunking | Not started | [#43](https://github.com/FelOps-platform/felops-ai/issues/43) | – |
 
 **P4 and later:** not started; every issue from [#44](https://github.com/FelOps-platform/felops-ai/issues/44)
@@ -323,7 +333,7 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 
 ## In flight
 
-- **[#167](https://github.com/FelOps-platform/felops-ai/pull/167)** (task 3.11): open in review, offline verified; full review fixes and live verification are in progress.
+- **[#167](https://github.com/FelOps-platform/felops-ai/pull/167)** (task 3.11): open in review; all review findings (including fresh-eye `B-01`) fixed, offline CI (`2556 passed`), live Postgres/Qdrant/TEI/DeepSeek Flash verification, and fresh-eye review passed.
 - **[#38](https://github.com/FelOps-platform/felops-ai/issues/38)** (task 3.7): a 27 November comment marks the Verifier v0 scope superseded
   because verification moved to the Backend ([ADR-0004](adr/ADR-0004-backend-owns-verification.md)).
 

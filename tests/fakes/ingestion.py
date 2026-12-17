@@ -36,6 +36,7 @@ class FakePipeline:
         self.release = release
         self.sources: list[IngestionSource] = []
         self.reuse_fingerprints: list[str | None] = []
+        self.existing_chunks_seen: list[int | None] = []
         self.active = 0  # sources being ingested right now
         self.peak = 0  # the most sources ever ingested at the same time
 
@@ -44,9 +45,11 @@ class FakePipeline:
         source: IngestionSource,
         *,
         reuse_if_fingerprint: str | None = None,
+        existing_chunks: int | None = None,
     ) -> IngestionResult:
         self.sources.append(source)
         self.reuse_fingerprints.append(reuse_if_fingerprint)
+        self.existing_chunks_seen.append(existing_chunks)
         self.active += 1
         self.peak = max(self.peak, self.active)
         if self.started is not None:

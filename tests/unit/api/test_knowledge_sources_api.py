@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from pathlib import Path
@@ -25,8 +26,9 @@ from felops.api.main import app
 from felops.app.container import init_container
 from felops.app.settings import Settings
 from felops.domain.events import EventType
-from felops.domain.ingestion import IngestionErrorCode
+from felops.domain.ingestion import IngestionErrorCode, IngestionStatus, SourceType
 from felops.domain.job import JobStatus, JobType
+from felops.domain.knowledge_source import KnowledgeSource
 from felops.ports.vector import VectorStoreError
 from felops.services.ingestion.text import MAX_INGESTION_BYTES
 from felops.services.jobs import InMemoryJobRepository
@@ -597,3 +599,114 @@ def test_real_app_registers_routes_and_closes_the_service_first(monkeypatch):
         assert purge.status_code == 401
     assert closed == ["knowledge_sources", "embedding", "vector_store"]
     assert app.state.knowledge_sources is None
+
+
+@pytest.mark.parametrize(
+    "bad_agent_id",
+    ["non-numeric-agent", "0", "-5", "   ", 1.5, False],
+)
+def test_non_numeric_agent_id_returns_sanitized_422_and_emits_no_events(bad_agent_id):
+    sender = RecordingSender()
+    service = make_service(sender=sender)
+    with make_client(service=service) as client:
+        response = add(client, agent_id=bad_agent_id)
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert detail
+        assert all(set(item) == {"loc", "msg"} for item in detail)
+        if isinstance(bad_agent_id, str) and bad_agent_id.strip():
+            assert bad_agent_id.strip() not in response.text
+        elif isinstance(bad_agent_id, bool):
+            assert "false" not in response.text.lower()
+        else:
+            assert str(bad_agent_id) not in response.text
+    assert sender.events == []
+    assert sender.calls == 0
+
+
+def test_extra_fields_whitespace_ref_and_malformed_json_are_sanitized_422():
+    with make_client() as client:
+        extra = add(client, extra_secret="leaked")
+        assert extra.status_code == 422
+        extra_detail = extra.json()["detail"]
+        assert extra_detail
+        assert all(set(item) == {"loc", "msg"} for item in extra_detail)
+        assert "leaked" not in extra.text
+
+        post_ws = add(client, ref="   ")
+        retry_ws = retry(client, 101, ref="   ")
+        for response in (post_ws, retry_ws):
+            assert response.status_code == 422
+            detail = response.json()["detail"]
+            assert detail
+            assert all(set(item) == {"loc", "msg"} for item in detail)
+            assert detail[0]["loc"] == ["body", "ref"]
+            assert "   " not in response.text
+
+        malformed = client.post(
+            "/workspaces/w1/knowledge-sources",
+            content=b'{"ref": "https://secret.example/token", bad json',
+            headers={**HEADERS, "Content-Type": "application/json"},
+        )
+        assert malformed.status_code == 422
+        malformed_detail = malformed.json()["detail"]
+        assert malformed_detail
+        assert all(set(item) == {"loc", "msg"} for item in malformed_detail)
+        assert "secret.example" not in malformed.text
+
+
+def test_retry_non_numeric_source_id_returns_400_without_calling_service():
+    repository = InMemoryKnowledgeSourceRepository()
+    asyncio.run(
+        repository.add(
+            KnowledgeSource(
+                source_id="src_abc",
+                workspace_id="w1",
+                agent_id="12",
+                type=SourceType.TEXT,
+                name="faq.txt",
+                status=IngestionStatus.FAILED,
+                error="fetch_failed",
+            )
+        )
+    )
+    jobs = InMemoryJobRepository()
+    vector_store = FakeVectorStore()
+    image_store = FakeImageStore()
+    pipeline = FakePipeline()
+    service = make_service(
+        pipeline=pipeline,
+        repository=repository,
+        jobs=jobs,
+        vector_store=vector_store,
+        image_store=image_store,
+    )
+    with make_client(service=service) as client:
+        for bad_id in ("src_abc", "0", "-5"):
+            response = retry(
+                client,
+                source_id=bad_id,
+                ref="https://files.example/fresh.txt",
+            )
+            assert response.status_code == 400
+            assert response.json() == {"detail": "source_id must be numeric"}
+    assert jobs._jobs == {}
+    assert vector_store.delete_calls == 0
+    assert image_store.deleted == []
+    assert pipeline.sources == []
+
+
+def test_post_resubmit_on_failed_source_vector_failure_returns_502():
+    pipeline = FakePipeline(error_code=IngestionErrorCode.FETCH_FAILED)
+    vector_store = FakeVectorStore()
+    service = make_service(pipeline=pipeline, vector_store=vector_store)
+    with make_client(service=service) as client:
+        assert add(client, workspace_id="w1", source_id=101).status_code == 202
+        assert wait_final(client, "w1", 101)["status"] == "failed"
+
+        pipeline.error_code = None
+        vector_store.forced_exception = VectorStoreError("down")
+        response = add(client, workspace_id="w1", source_id=101)
+        assert response.status_code == 502
+        assert response.json() == {"detail": "vector_store_unavailable"}
+        assert wait_final(client, "w1", 101)["status"] == "failed"
