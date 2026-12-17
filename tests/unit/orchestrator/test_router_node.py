@@ -98,6 +98,8 @@ class TestQuestion:
         "text",
         [
             "What is your refund policy?",
+            "What is the refund order policy?",
+            "How does refund order processing work?",
             "How many days do I have to return an item?",
             "Can I return a wardrobe that has already been assembled?",
             "Do you ship to the United Kingdom?",
@@ -141,6 +143,7 @@ class TestTask:
             "cancel my order?",
             "I want to cancel my order",
             "refund my order please",
+            "refund order #1042 for 120 AED",
             "issue a refund for order 123",
             "Please change my delivery address",
             "I need to update my phone number",

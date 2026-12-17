@@ -35,6 +35,11 @@ def _reset_transient_state() -> dict[str, Any]:
         "citations": [],
         "confidence": 0.0,
         "handoff": None,
+        # Graph v2 per-turn planner channels.
+        "plan": None,
+        "plan_step_args": {},
+        "plan_started_at": None,
+        "plan_elapsed_seconds": 0.0,
         # Graph v2 per-turn tool pipeline channels.
         "proposed_tool_call": None,
         "selected_tool_call": None,

@@ -88,6 +88,7 @@ _ASSISTANCE_TERMS: tuple[str, ...] = (
 _TASK_TERMS: tuple[str, ...] = (
     "cancel",
     "refund my",
+    "refund order",
     "issue a refund",
     "change my",
     "update my",

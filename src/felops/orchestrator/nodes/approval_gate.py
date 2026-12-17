@@ -22,7 +22,7 @@ from __future__ import annotations
 import math
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from langchain_core.messages import AIMessage
@@ -36,6 +36,7 @@ from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.state import AgentState, Approval, ApprovalStatus, TraceEvent
 from felops.domain.tools import render_effect_summary
 from felops.orchestrator.nodes._message_utils import is_arabic_conversation
+from felops.orchestrator.nodes._plan_utils import as_utc, fail_active_plan, utc_now
 from felops.orchestrator.nodes.tool_selector import compute_params_hash
 from felops.ports.tools import ToolRegistryPort
 
@@ -49,19 +50,8 @@ _HOLDING_MESSAGE_AR = (
 )
 
 
-def _as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
-
-
-def _utc_now(clock: Callable[[], datetime] | None) -> datetime:
-    now = clock() if clock is not None else datetime.now(timezone.utc)
-    return _as_utc(now)
-
-
 def _format_utc_iso(value: datetime) -> str:
-    return _as_utc(value).isoformat().replace("+00:00", "Z")
+    return as_utc(value).isoformat().replace("+00:00", "Z")
 
 
 def _update_approval(
@@ -137,6 +127,7 @@ def _deny_with_resolution(
             decision=PolicyDecision.DENY,
             reason=deny_reason,
         ),
+        **fail_active_plan(state),
     }
     if extra_updates:
         update.update(extra_updates)
@@ -222,32 +213,33 @@ def make_approval_request_node(
     ):
         raise ValueError("approval_ttl_seconds must be a finite positive number")
 
-    def _fail_closed(reason: str) -> dict[str, Any]:
+    def _fail_closed(state: AgentState, reason: str) -> dict[str, Any]:
         return {
             "selected_tool_call": None,
             "policy_decision": Decision(decision=PolicyDecision.DENY, reason=reason),
             "active_approval_id": None,
             "approved_by": None,
+            **fail_active_plan(state),
         }
 
     def approval_request_node(state: AgentState) -> dict[str, Any]:
         call = state.selected_tool_call
         if call is None:
-            return _fail_closed(state.tool_selection_error or "missing_tool_call")
+            return _fail_closed(state, state.tool_selection_error or "missing_tool_call")
 
         decision = state.policy_decision
         if decision is None or decision.decision is not PolicyDecision.REQUIRE_APPROVAL:
-            return _fail_closed("approval_not_required")
+            return _fail_closed(state, "approval_not_required")
 
         if tool_registry is None:
-            return _fail_closed("tool_registry_unconfigured")
+            return _fail_closed(state, "tool_registry_unconfigured")
 
         if state.agent_config is None:
-            return _fail_closed("missing_agent_config")
+            return _fail_closed(state, "missing_agent_config")
 
         spec = tool_registry.get(call.tool_id)
         if spec is None or spec.deprecated:
-            return _fail_closed("out_of_effective_set")
+            return _fail_closed(state, "out_of_effective_set")
 
         agent_ref = AgentRef(
             agent_id=state.agent_id,
@@ -255,23 +247,24 @@ def make_approval_request_node(
             audience=state.audience,
         )
         if call.tool_id not in tool_registry.effective_for(agent_ref, state.agent_config):
-            return _fail_closed("out_of_effective_set")
+            return _fail_closed(state, "out_of_effective_set")
 
         plain_params = unfreeze_value(call.arguments)
         if not isinstance(plain_params, dict):
-            return _fail_closed("approval_params_mismatch")
+            return _fail_closed(state, "approval_params_mismatch")
 
         try:
             expected_hash = compute_params_hash(plain_params)
         except (TypeError, ValueError):
-            return _fail_closed("approval_params_mismatch")
+            return _fail_closed(state, "approval_params_mismatch")
 
         if call.params_hash != expected_hash:
-            return _fail_closed("approval_params_mismatch")
+            return _fail_closed(state, "approval_params_mismatch")
 
+        now = utc_now(clock)
         approval_id = f"apr_{uuid.uuid4().hex}"
         effect_summary = render_effect_summary(spec, plain_params)
-        expires_at = _utc_now(clock) + timedelta(seconds=approval_ttl_seconds)
+        expires_at = now + timedelta(seconds=approval_ttl_seconds)
         expires_at_iso = _format_utc_iso(expires_at)
 
         approval = Approval(
@@ -315,13 +308,20 @@ def make_approval_request_node(
             },
         )
 
-        return {
+        update: dict[str, Any] = {
             "pending_approvals": [*state.pending_approvals, approval],
             "active_approval_id": approval_id,
             "approved_by": None,
             "messages": [holding_ai_msg],
             "execution_trace": [approval_required_event, holding_final_event],
         }
+        if state.plan is not None and state.plan_started_at is not None:
+            active_delta = max(
+                0.0, (now - as_utc(state.plan_started_at)).total_seconds()
+            )
+            update["plan_elapsed_seconds"] = state.plan_elapsed_seconds + active_delta
+            update["plan_started_at"] = None
+        return update
 
     return approval_request_node
 
@@ -354,6 +354,7 @@ def make_approval_gate_node(
                 ),
                 "active_approval_id": None,
                 "approved_by": None,
+                **fail_active_plan(state),
             }
         if (
             call is None
@@ -409,7 +410,17 @@ def make_approval_gate_node(
             )
 
         # Step C: TTL expiry check.
-        if approval.expires_at is None or _utc_now(clock) >= _as_utc(approval.expires_at):
+        if approval.expires_at is None:
+            return _deny_with_resolution(
+                state,
+                approval,
+                status=ApprovalStatus.EXPIRED,
+                event_decision="expired",
+                deny_reason="approval_expired",
+                approver_id=approver_id,
+            )
+        resume_now = utc_now(clock)
+        if resume_now >= as_utc(approval.expires_at):
             return _deny_with_resolution(
                 state,
                 approval,
@@ -525,7 +536,7 @@ def make_approval_gate_node(
             )
 
         # Step F: approved and verified.
-        return {
+        approved_update: dict[str, Any] = {
             "pending_approvals": _update_approval(
                 state.pending_approvals,
                 approval.approval_id,
@@ -552,6 +563,9 @@ def make_approval_gate_node(
             "approved_by": approver_id,
             "active_approval_id": None,
         }
+        if state.plan is not None:
+            approved_update["plan_started_at"] = resume_now
+        return approved_update
 
     return approval_gate_node
 

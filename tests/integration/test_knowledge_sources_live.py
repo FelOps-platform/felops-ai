@@ -162,7 +162,8 @@ async def test_postgres_knowledge_source_repository_contract_live() -> None:
         await run_migrations(pool)
         assert await run_migrations(pool) == []
         applied = {row["version"]: row["name"] for row in await applied_migrations(pool)}
-        assert applied.get(3) == "knowledge_sources"
+        assert applied.get(3) == "idempotency_ledger"
+        assert applied.get(4) == "knowledge_sources"
 
         repo = PostgresKnowledgeSourceRepository(pool)
         checks = [

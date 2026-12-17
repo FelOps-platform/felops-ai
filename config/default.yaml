@@ -23,8 +23,13 @@ prompts:
 tools:
   catalog_path: fixtures/catalog/catalog.json
   subagents_dir: config/subagents
-  max_steps: 1
+  max_steps: 2
   approval_ttl_seconds: 86400
+
+planner:
+  max_steps: 2
+  plan_timeout_seconds: 15.0
+  max_duration_seconds: 45.0
 
 backend:
   timeout: 10.0

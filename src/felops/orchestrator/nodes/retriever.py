@@ -64,6 +64,24 @@ def _empty_update() -> dict[str, Any]:
     }
 
 
+def _is_active_knowledge_step(state: AgentState) -> bool:
+    if state.plan is None:
+        return False
+    current = state.plan.current_step()
+    return current is not None and current.status == "running" and current.tool_id is None
+
+
+def _apply_knowledge_completion(
+    state: AgentState, update: dict[str, Any]
+) -> dict[str, Any]:
+    if _is_active_knowledge_step(state) and state.plan is not None:
+        updated_plan = state.plan.mark_done()
+        update["plan"] = updated_plan
+        if updated_plan.is_complete():
+            update["plan_started_at"] = None
+    return update
+
+
 def make_retriever_node(
     retriever: RetrievalStrategy | None = None, *, k: int = 5
 ) -> Callable[[AgentState], Awaitable[dict[str, Any]]]:
@@ -76,7 +94,7 @@ def make_retriever_node(
     async def retriever_node(state: AgentState) -> dict[str, Any]:
         query_text = latest_human_text(state).strip()
         if not query_text or retriever is None:
-            return _empty_update()
+            return _apply_knowledge_completion(state, _empty_update())
 
         try:
             chunks = await retriever.retrieve(
@@ -85,19 +103,26 @@ def make_retriever_node(
             )
         except Exception as exc:  # adapter transport failures must not crash the job
             logger.warning("retrieval failed: %s", type(exc).__name__)
-            return {
+            update: dict[str, Any] = {
                 "retrieved_context": [],
                 "handoff": HandoffReason.LOW_CONFIDENCE,
                 "confidence": 0.0,
                 "execution_trace": [_retrieval_event([], 0)],
             }
+            if _is_active_knowledge_step(state) and state.plan is not None:
+                update["plan"] = state.plan.mark_failed()
+                update["plan_started_at"] = None
+            return update
 
-        return {
-            "retrieved_context": list(chunks),
-            "execution_trace": [
-                _retrieval_event(_dedupe_sources(chunks), len(chunks))
-            ],
-        }
+        return _apply_knowledge_completion(
+            state,
+            {
+                "retrieved_context": list(chunks),
+                "execution_trace": [
+                    _retrieval_event(_dedupe_sources(chunks), len(chunks))
+                ],
+            },
+        )
 
     return retriever_node
 
