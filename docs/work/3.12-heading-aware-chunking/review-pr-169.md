@@ -4,7 +4,7 @@
 - **Task & Issue:** Execution Plan Phase 3, Task `3.12` · GitHub Issue [#43](https://github.com/FelOps-platform/felops-ai/issues/43)
 - **Branch & Commit:** `ahmedhasan/task-3.12/heading-aware-chunking` (`c97811b` merged with `origin/dev`) → base `dev`
 - **Brief & Plan:** [brief.md](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/work/3.12-heading-aware-chunking/brief.md) · [plan.md](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/work/3.12-heading-aware-chunking/plan.md)
-- **Review Status:** `In Progress — Phase 1: Fixing Findings F-1..F-8 (run_5152dcf87529)`
+- **Review Status:** `In Progress — Phase 3: Fresh-Eyes Review (run_5152dcf87529)`
 - **Review Date:** 2026-12-18
 
 ---
@@ -413,7 +413,8 @@ Three live customer conversations ran through `POST /workspaces/ws_review_169/co
 | Worker (`--agent`) | Findings Assigned | Task / Dispatch IDs | Status | Report Path |
 | --- | --- | --- | --- | --- |
 | `codex` | `F-1`, `F-2`, `F-6`, `F-7` (chunker overlap, table splitting, domain `TextChunk`, retriever validation + unit tests) | `task_b65f48db5daa` (`ctx_7daf46d2ed3f`) → Round 2: `task_9f4bb30afb96` (`ctx_54641532585f`) | **Reviewed & Accepted** | `scratch/fix-report-codex.md` |
-| `opencode` | `F-3`, `F-4`, `F-5`, `F-8` (eval CLI/runner settings wiring, `EvalProvenance`, baseline parity test, live test `== 4` relaxation, SDD living docs + §8.5) | `task_2281800812bd` / `ctx_1b283cc65a4e` | Reviewed & Accepted | `scratch/fix-report-opencode.md` |
+| `opencode` | `F-3`, `F-4`, `F-5`, `F-8` (eval CLI/runner settings wiring, `EvalProvenance`, baseline parity test, live test `== 4` relaxation, SDD living docs + §8.5) | `task_2281800812bd` / `ctx_1b283cc65a4e` | **Reviewed & Accepted** | `scratch/fix-report-opencode.md` |
+| `antigravity` (Phase 2) | Live re-validation + baseline refresh (`Checks A–D` + `23/23` live pytest) on Commit `95194c0` | `task_a612f113444a` / `ctx_5b5321939378` | **Reviewed & Accepted** | `/tmp/fix-report-agy-live.md` |
 
 ### Fix Action Log
 
@@ -423,3 +424,11 @@ Three live customer conversations ran through `POST /workspaces/ws_review_169/co
 | 22:19 | Reviewed `codex` Round 1 diff (`msg_3c78063d8e86`); requested Round 2 refinements (`code/table + short text -> text` overlap floor, `int | None` narrowing, non-positional `_CITATION_METADATA_FIELDS` filter) | Coordinator | Done | `fix-followup-codex.md` sent to `ctx_7daf46d2ed3f` |
 | 22:21 | Reviewed and accepted `opencode` Phase 1 fixes (`msg_24563cccfeee`, `ctx_1b283cc65a4e`): eval CLI/runner settings wiring, `EvalProvenance` fields, baseline parity tests, live test relaxation, Design §8.5 + SDD sync | Coordinator | Done | `186` eval tests, `ruff`, `lint-imports`, `check-agent-workflow` passed |
 | 22:24 | Reviewed and accepted `codex` Round 2 refinements (`msg_8b18060f0cd8`, `ctx_54641532585f`) and ran full Phase 1 offline verification | Coordinator | Done | `ruff`, `lint-imports` (`7/7` across `183` files / `929` deps), Compose config, `check-agent-workflow`, `uv run pytest -m "not live"` (`2768 passed, 34 skipped, 49 deselected`) |
+| 22:26 | Created clean Phase 1 Commit 1 (`95194c0`) and launched Phase 2 live re-validation & baseline refresh (`antigravity`, `ctx_5b5321939378`) | Coordinator | Done | `95194c0b34ed05c0caf812837d45e2e643348e94` |
+| 22:36 | Reviewed and accepted `antigravity` Phase 2 live re-validation (`msg_873bed8a8af8`, `/tmp/fix-report-agy-live.md`); stopped Docker containers cleanly preserving `felops_teidata`, tightened `test_baseline.py` provenance assertions | Coordinator | Done | Baseline refreshed (`git_sha=95194c0`, `git_dirty=false`, `ctx=1`, `chunker_identity=heading-v1:size=1000:overlap=100:ctx=1`); live `F-1`/`F-2`/`F-3` proved fixed on Qdrant; `23/23` live pytests passed |
+
+### Phase 2 Live Re-Validation Summary (`95194c0`)
+- **Check A (Baseline Refresh):** `retrieval_heading_v1.json` refreshed cleanly (`git_sha=95194c0b34ed05c0caf812837d45e2e643348e94`, `git_dirty=false`, `include_heading_context=true`, `chunker_identity="heading-v1:size=1000:overlap=100:ctx=1"`), matching metrics (`overall` `docR@1=0.988`, `secR@1=0.887`, `secMRR=0.936`), zero leftover `felops_eval_*` collections.
+- **Check B (`F-3` Live Env Proof):** `INGESTION__CHUNKING__CHUNK_SIZE=500`, `CHUNK_OVERLAP=50`, `INCLUDE_HEADING_CONTEXT=false` produced `30` EN / `27` AR chunks with `chunker_identity="heading-v1:size=500:overlap=50:ctx=0"`; `STRATEGY=fixed` produced `21` EN / `20` AR chunks with `chunker_identity="fixed-v0:size=500:overlap=50"` without `--chunker`.
+- **Check C (`F-1` & `F-2` Fixed on Live Qdrant):** `code -> text` started cleanly at `After the code block...`; `table -> text` started cleanly at `After the pricing table...`; compound `code + short text -> text` started at `Short.`; oversized GFM table (`chunk_size=40`) emitted both row chunks prefixed with `|A|B|\n|---|---|` and zero orphan header-only chunks.
+- **Check D (Live Chat + Live Suites):** EN & AR DeepSeek Flash chat succeeded with accurate citations, and `23/23` live pytest tests passed (`10` integration + `13` `test_litellm_live.py` in `40.82s`).

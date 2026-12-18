@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "suite": "retrieval",
-  "generated_at": "2026-12-17T22:41:26.357038+00:00",
-  "git_sha": "81a4619394db1a53fd2108248a7034e799312a18",
+  "generated_at": "2026-12-18T20:28:57.984146+00:00",
+  "git_sha": "95194c0b34ed05c0caf812837d45e2e643348e94",
   "git_dirty": false,
   "provenance": {
     "embedding_model_id": "BAAI/bge-m3",
@@ -12,6 +12,8 @@
     "chunker": "heading-v1",
     "chunk_size": 1000,
     "chunk_overlap": 100,
+    "include_heading_context": true,
+    "chunker_identity": "heading-v1:size=1000:overlap=100:ctx=1",
     "ks": [
       1,
       3,

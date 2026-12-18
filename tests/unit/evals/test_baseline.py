@@ -157,13 +157,11 @@ def test_baseline_provenance_matches_live_bge_m3(
     assert provenance.section_overlap_threshold == 0.5
     assert provenance.fixtures_root == "fixtures"
     if spec.require_headings:
-        if provenance.chunker_identity is not None:
-            assert (
-                provenance.chunker_identity
-                == "heading-v1:size=1000:overlap=100:ctx=1"
-            )
-        if provenance.include_heading_context is not None:
-            assert provenance.include_heading_context is True
+        assert (
+            provenance.chunker_identity
+            == "heading-v1:size=1000:overlap=100:ctx=1"
+        )
+        assert provenance.include_heading_context is True
 
 
 def test_baseline_corpus_stats(
