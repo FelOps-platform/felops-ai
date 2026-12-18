@@ -135,8 +135,8 @@ the live stack is absent.
 
 ## Downstream upgrade seams
 
-- **3.12** — heading-aware chunking ([PR #169](https://github.com/FelOps-platform/felops-ai/pull/169),
-  in review): `HeadingAwareChunker` (`heading-v1`) is selected from
+- **3.12** — heading-aware chunking ([PR #169](https://github.com/FelOps-platform/felops-ai/pull/169)):
+  `HeadingAwareChunker` (`heading-v1`) is selected from
   `Settings.ingestion.chunking` (`--chunker fixed` keeps `FixedSizeChunker`
   selectable while preserving configured bounds), `IngestionPipeline` +
   `DenseRetriever` forward `heading` and `heading_path` end to end,

@@ -1,6 +1,6 @@
 # Feature brief: Context-enriched heading-aware chunking (Task 3.12)
 
-- **Status:** In Review ([#169](https://github.com/FelOps-platform/felops-ai/pull/169)) — offline, live TEI/Qdrant/Postgres, and fresh-eyes review verified; Phase 1 findings fixed, Phase 2 baseline refresh pending
+- **Status:** Done ([#169](https://github.com/FelOps-platform/felops-ai/pull/169)) — offline, live TEI/Qdrant/Postgres/DeepSeek Flash, and fresh-eyes review passed
 - **Created:** 2026-12-17 · **Updated:** 2026-12-18 · **Plan:** [plan.md](plan.md) · **Issue:** [#43](https://github.com/FelOps-platform/felops-ai/issues/43)
 
 ## Context & goal
