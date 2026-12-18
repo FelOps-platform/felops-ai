@@ -12,6 +12,8 @@ the same ``RetrievalStrategy`` port (P5, P8).
 
 from __future__ import annotations
 
+from typing import Any
+
 from felops.domain.retrieval_types import Hit, HybridQuery, Query, RetrievedChunk
 from felops.domain.workspace import NameSpace, WorkspaceContext
 from felops.ports.embedding import EmbeddingModel
@@ -46,9 +48,21 @@ def _to_chunk(hit: Hit, ns: NameSpace) -> RetrievedChunk | None:
     if not isinstance(source_id, str) or not source_id.strip():
         return None
 
-    metadata = {
-        key: value for key, value in payload.items() if key in _CITATION_METADATA_FIELDS
+    metadata: dict[str, Any] = {
+        key: payload[key]
+        for key in _CITATION_METADATA_FIELDS
+        if key not in {"heading", "heading_path"} and key in payload
     }
+    heading = payload.get("heading")
+    if isinstance(heading, str) and heading.strip():
+        metadata["heading"] = heading
+    heading_path = payload.get("heading_path")
+    if (
+        isinstance(heading_path, (list, tuple))
+        and heading_path
+        and all(isinstance(item, str) and item.strip() for item in heading_path)
+    ):
+        metadata["heading_path"] = list(heading_path)
     return RetrievedChunk(
         chunk_id=hit.id,
         source_id=source_id,

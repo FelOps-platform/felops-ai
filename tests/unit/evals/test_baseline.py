@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from evals.retrieval.dataset import load_eval_cases
 from evals.retrieval.metrics import (
     aggregate_slices,
     compute_recall_at_k,
@@ -18,6 +19,12 @@ from evals.retrieval.metrics import (
 )
 from evals.retrieval.runner import load_report
 from evals.retrieval.schema import SCHEMA_VERSION, EvalReport
+from felops.adapters.ingestion.heading_chunker import HeadingAwareChunker
+from felops.domain.ingestion import (
+    ChunkingConfig,
+    IngestionSource,
+    SourceType,
+)
 
 _BASELINES_DIR = Path(__file__).resolve().parents[3] / "evals" / "baselines"
 BASELINE_PATH = _BASELINES_DIR / "retrieval_dense_v0.json"
@@ -149,6 +156,14 @@ def test_baseline_provenance_matches_live_bge_m3(
     assert provenance.ks == (1, 3, 5)
     assert provenance.section_overlap_threshold == 0.5
     assert provenance.fixtures_root == "fixtures"
+    if spec.require_headings:
+        if provenance.chunker_identity is not None:
+            assert (
+                provenance.chunker_identity
+                == "heading-v1:size=1000:overlap=100:ctx=1"
+            )
+        if provenance.include_heading_context is not None:
+            assert provenance.include_heading_context is True
 
 
 def test_baseline_corpus_stats(
@@ -185,6 +200,60 @@ def test_baseline_hit_headings_match_chunker(
         assert len(headings) == sum(len(query.hits) for query in baseline.queries)
     else:
         assert headings == []
+
+
+def test_baseline_matches_fixture_chunks() -> None:
+    baseline = load_report(HEADING_V1_BASELINE_PATH)
+    provenance = baseline.provenance
+    repo_root = Path(__file__).resolve().parents[3]
+    corpus, _ = load_eval_cases(repo_root / provenance.fixtures_root)
+    chunk_size = provenance.chunk_size or 1000
+    chunk_overlap = provenance.chunk_overlap or 0
+    include_heading_context = (
+        True
+        if provenance.include_heading_context is None
+        else provenance.include_heading_context
+    )
+    chunker = HeadingAwareChunker(
+        ChunkingConfig(
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+        ),
+        include_heading_context=include_heading_context,
+    )
+    headings_by_doc: dict[str, dict[str, set[str]]] = {"en": {}, "ar": {}}
+    for locale in ("en", "ar"):
+        actual_counts: dict[str, int] = {}
+        for doc_id, doc in corpus[locale].items():
+            source = IngestionSource(
+                workspace_id=f"baseline-parity-{locale}",
+                agent_id="customer_support",
+                source_id=doc_id,
+                type=SourceType.TEXT,
+                name=Path(doc.path).name,
+                ref=doc.text,
+            )
+            chunks = chunker.chunk(
+                doc.text,
+                source=source,
+                content_hash="parity",
+            )
+            actual_counts[doc_id] = len(chunks)
+            headings_by_doc[locale][doc_id] = {
+                chunk.heading
+                for chunk in chunks
+                if isinstance(chunk.heading, str) and chunk.heading.strip()
+            }
+        assert (
+            provenance.corpus_stats[locale].chunks_per_doc
+            == actual_counts
+        )
+
+    for query in baseline.queries:
+        for hit in query.hits:
+            if hit.heading is None:
+                continue
+            assert hit.heading in headings_by_doc[query.corpus][hit.source_id]
 
 
 @pytest.mark.parametrize(("slice_name", "expected"), EXPECTED_SLICE_COUNTS.items())

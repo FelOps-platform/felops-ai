@@ -75,8 +75,7 @@ async def test_chunk_heading_is_written_to_payload():
     assert item.payload["heading"] == "Delivery Rates"
 
 
-@pytest.mark.parametrize("heading", [None, "", "   "])
-async def test_absent_chunk_heading_omits_payload_key(heading):
+async def test_absent_chunk_heading_omits_payload_key():
     class HeadingChunker:
         def chunk(self, text, *, source, content_hash):
             return [
@@ -87,7 +86,7 @@ async def test_absent_chunk_heading_omits_payload_key(heading):
                     total_chunks=1,
                     char_start=0,
                     char_end=len(text),
-                    heading=heading,
+                    heading=None,
                 )
             ]
 

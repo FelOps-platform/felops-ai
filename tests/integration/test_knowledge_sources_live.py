@@ -666,7 +666,11 @@ async def test_knowledge_sources_full_stack_http_qdrant_tei_restart_live(
                     rechunked = await _poll_http_final(client, workspace_id, 101, headers)
                     assert rechunked["status"] == "ready"
                     assert rechunked["error"] is None
-                    assert rechunked["chunks"] == 4
+                    assert (
+                        isinstance(rechunked["chunks"], int)
+                        and rechunked["chunks"] > 1
+                    )
+                    assert rechunked["chunks"] != ready1["chunks"]
                     assert (
                         await _count_qdrant_points(
                             qdrant,

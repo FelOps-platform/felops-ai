@@ -379,7 +379,13 @@ def _find_split_end(
     return limit
 
 
-def _snap_overlap_start(text: str, raw_next: int, end: int) -> int:
+def _snap_overlap_start(
+    text: str,
+    raw_next: int,
+    end: int,
+    *,
+    allow_raw_fallback: bool = True,
+) -> int | None:
     """Snap overlap start forward to a line or whitespace boundary inside ``[raw_next, end)``."""
     if raw_next > 0 and text[raw_next - 1] == "\n" and not text[raw_next].isspace():
         return raw_next
@@ -403,7 +409,7 @@ def _snap_overlap_start(text: str, raw_next: int, end: int) -> int:
             if candidate < end:
                 return candidate
 
-    return raw_next
+    return raw_next if allow_raw_fallback else None
 
 
 def _split_span(
@@ -438,7 +444,8 @@ def _split_span(
         if raw_next >= end:
             pos = end
         else:
-            pos = _snap_overlap_start(text, raw_next, end)
+            snapped = _snap_overlap_start(text, raw_next, end, allow_raw_fallback=True)
+            pos = raw_next if snapped is None else snapped
     return slices
 
 
@@ -455,6 +462,9 @@ def _split_table(
     header, delim = block.lines[0], block.lines[1]
     rows = block.lines[2:]
     header_prefix = f"{header.content}\n{delim.content}"
+    repeat_header = (
+        len(header_prefix) <= body_budget // 2 and body_budget - len(header_prefix) - 1 >= 1
+    )
 
     # First chunk includes the original header + delimiter + as many rows as fit.
     first_end_row = 0
@@ -463,17 +473,15 @@ def _split_table(
             break
         first_end_row += 1
 
-    if first_end_row == 0:
+    if first_end_row == 0 and not repeat_header:
         return _split_span(text, block.start, block.end, body_budget, effective_overlap)
 
     slices: list[tuple[int, int, str]] = []
-    first_end = rows[first_end_row - 1].content_end
-    slices.append((header.start, first_end, text[header.start : first_end]))
-
-    repeat_header = (
-        len(header_prefix) <= body_budget // 2 and body_budget - len(header_prefix) - 1 >= 1
-    )
     row_idx = first_end_row
+    if first_end_row > 0:
+        first_end = rows[first_end_row - 1].content_end
+        slices.append((header.start, first_end, text[header.start : first_end]))
+
     while row_idx < len(rows):
         avail = body_budget - len(header_prefix) - 1 if repeat_header else body_budget
         batch_start = rows[row_idx].start
@@ -489,9 +497,19 @@ def _split_table(
             row_idx = last_fit + 1
         else:
             row = rows[row_idx]
-            slices.extend(
-                _split_span(text, row.start, row.content_end, body_budget, effective_overlap)
-            )
+            if repeat_header:
+                row_overlap = min(effective_overlap, max(0, avail // 2))
+                row_slices = _split_span(
+                    text, row.start, row.content_end, avail, row_overlap
+                )
+                slices.extend(
+                    (sub_start, sub_end, f"{header_prefix}\n{sub_text}")
+                    for sub_start, sub_end, sub_text in row_slices
+                )
+            else:
+                slices.extend(
+                    _split_span(text, row.start, row.content_end, body_budget, effective_overlap)
+                )
             row_idx += 1
 
     return slices
@@ -500,32 +518,41 @@ def _split_table(
 def _compute_overlap_start(
     text: str,
     *,
-    prev_start: int,
+    overlap_floor: int,
     prev_end: int,
     next_block: _Block,
+    prev_block_kind: str,
     body_budget: int,
     effective_overlap: int,
 ) -> int:
     """Compute overlapped start for *next_block* or fall back to ``next_block.start``."""
-    if effective_overlap <= 0 or next_block.kind in {"table", "code"}:
+    if (
+        effective_overlap <= 0
+        or prev_block_kind in {"code", "table", "image"}
+        or next_block.kind in {"table", "code"}
+    ):
         return next_block.start
 
     block_len = next_block.end - next_block.start
     if block_len <= body_budget:
         min_lookback = max(
-            prev_start + 1,
+            overlap_floor,
             prev_end - effective_overlap,
             next_block.end - body_budget,
         )
     else:
         if next_block.kind != "text":
             return next_block.start
-        min_lookback = max(prev_start + 1, prev_end - effective_overlap)
+        min_lookback = max(overlap_floor, prev_end - effective_overlap)
 
     if min_lookback >= prev_end:
         return next_block.start
 
-    snapped = _snap_overlap_start(text, min_lookback, prev_end)
+    snapped = _snap_overlap_start(
+        text, min_lookback, prev_end, allow_raw_fallback=False
+    )
+    if snapped is None:
+        return next_block.start
     if block_len > body_budget or next_block.end - snapped <= body_budget:
         return snapped
     return next_block.start
@@ -551,6 +578,7 @@ def _pack_and_split_section(
     while idx < total_blocks:
         block = blocks[idx]
         if block.end - chunk_start <= body_budget:
+            chunk_first_idx = idx
             chunk_end = block.end
             idx += 1
             while idx < total_blocks and blocks[idx].end - chunk_start <= body_budget:
@@ -559,11 +587,29 @@ def _pack_and_split_section(
             slices.append((chunk_start, chunk_end, text[chunk_start:chunk_end]))
             if idx >= total_blocks:
                 break
+
+            first_trailing_text_idx = idx - 1
+            while (
+                first_trailing_text_idx > chunk_first_idx
+                and blocks[first_trailing_text_idx - 1].kind == "text"
+            ):
+                first_trailing_text_idx -= 1
+            has_structural_before_trailing_text = any(
+                packed_block.kind in {"code", "table", "image"}
+                and packed_block.end > chunk_start
+                for packed_block in blocks[chunk_first_idx:first_trailing_text_idx]
+            )
+            overlap_floor = chunk_start + 1
+            if has_structural_before_trailing_text:
+                overlap_floor = max(
+                    overlap_floor, blocks[first_trailing_text_idx].start
+                )
             chunk_start = _compute_overlap_start(
                 text,
-                prev_start=chunk_start,
+                overlap_floor=overlap_floor,
                 prev_end=chunk_end,
                 next_block=blocks[idx],
+                prev_block_kind=blocks[idx - 1].kind,
                 body_budget=body_budget,
                 effective_overlap=effective_overlap,
             )
@@ -586,9 +632,10 @@ def _pack_and_split_section(
         if block.kind != "table" and last_end == block.end:
             chunk_start = _compute_overlap_start(
                 text,
-                prev_start=last_start,
+                overlap_floor=last_start + 1,
                 prev_end=last_end,
                 next_block=blocks[idx],
+                prev_block_kind=block.kind,
                 body_budget=body_budget,
                 effective_overlap=effective_overlap,
             )

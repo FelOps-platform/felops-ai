@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Tasks 3.2 [#164], 3.4 [#166], 3.5 [#163], 3.6 [#135], 3.8 [#165], 3.10 [#168](https://github.com/FelOps-platform/felops-ai/pull/168), 3.11 [#167], and Task 3.12 offline + live verification, 18 December 2026)
+## Verified technical state (updated for Tasks 3.2 [#164], 3.4 [#166], 3.5 [#163], 3.6 [#135], 3.8 [#165], 3.10 [#168](https://github.com/FelOps-platform/felops-ai/pull/168), 3.11 [#167], and Task 3.12 [#169](https://github.com/FelOps-platform/felops-ai/pull/169) offline + live verification, 18 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -251,7 +251,10 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   runs the production `IngestionPipeline` → `HeadingAwareChunker(1000, 100)` (`heading-v1`,
   `--chunker fixed` for `FixedSizeChunker`) → `DenseRetriever` path, and scores document- and
   section-level `Recall@{1,3,5}` and `MRR` across six atomic slices plus six roll-ups through
-  `run_suite`, while `compare` diffs a candidate against a saved report. The committed live
+  `run_suite`, while `compare` diffs a candidate against a saved report. The CLI and
+  `run_live_eval` resolve the chunker from `Settings.ingestion.chunking` (`--chunker` overrides only
+  the strategy), and `EvalProvenance` records `include_heading_context` and `chunker_identity`
+  alongside `chunk_size` and `chunk_overlap`. The committed live
   `BAAI/bge-m3` + Qdrant P2 `fixed-v0` baseline
   ([`retrieval_dense_v0.json`](../evals/baselines/retrieval_dense_v0.json)) shows doc
   `Recall@1`/`MRR` of `0.938`/`0.969` overall, `0.925`/`0.963` same-language, `0.950`/`0.975`
@@ -272,7 +275,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   config check on pushes and pull requests to `dev` and `main`. CI sets no `LLM__API_KEY`, so the
   `live` tests skip ([`test_litellm_live.py`](../tests/unit/adapters/test_litellm_live.py)).
 
-## Execution Plan progress (local git and GitHub, 17 December 2026)
+## Execution Plan progress (local git and GitHub, 18 December 2026)
 
 Task names follow the Execution Plan at `ffa6fa3`. States come from GitHub issues and pull requests:
 Done is a closed issue with a merged PR; In review is an open PR; Not started is an open issue with
@@ -329,7 +332,7 @@ was not read.
 | 2.9 | Retrieval eval seed | Done ([brief](work/2.9-retrieval-eval-seed/brief.md), [plan](work/2.9-retrieval-eval-seed/plan.md)) | [#31](https://github.com/FelOps-platform/felops-ai/issues/31) | [#160](https://github.com/FelOps-platform/felops-ai/pull/160) |
 | 2.10 | Catalog sync | Done ([brief](work/2.10-catalog-sync/brief.md), [plan](work/2.10-catalog-sync/plan.md)) | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | [#158](https://github.com/FelOps-platform/felops-ai/pull/158) |
 
-**P3, Approval and resume:** ten done (Task 3.1 [#162](https://github.com/FelOps-platform/felops-ai/pull/162), Task 3.2 [#164](https://github.com/FelOps-platform/felops-ai/pull/164), Task 3.3 [#133](https://github.com/FelOps-platform/felops-ai/pull/133), Task 3.4 [#166](https://github.com/FelOps-platform/felops-ai/pull/166), Task 3.5 [#163](https://github.com/FelOps-platform/felops-ai/pull/163), Task 3.6 [#135](https://github.com/FelOps-platform/felops-ai/pull/135), Task 3.8 [#165](https://github.com/FelOps-platform/felops-ai/pull/165), Task 3.10 [#168](https://github.com/FelOps-platform/felops-ai/pull/168), Task 3.11 [#167](https://github.com/FelOps-platform/felops-ai/pull/167), and Task 3.12), one not started, one superseded.
+**P3, Approval and resume:** nine done, one in review (Task 3.1 [#162](https://github.com/FelOps-platform/felops-ai/pull/162), Task 3.2 [#164](https://github.com/FelOps-platform/felops-ai/pull/164), Task 3.3 [#133](https://github.com/FelOps-platform/felops-ai/pull/133), Task 3.4 [#166](https://github.com/FelOps-platform/felops-ai/pull/166), Task 3.5 [#163](https://github.com/FelOps-platform/felops-ai/pull/163), Task 3.6 [#135](https://github.com/FelOps-platform/felops-ai/pull/135), Task 3.8 [#165](https://github.com/FelOps-platform/felops-ai/pull/165), Task 3.10 [#168](https://github.com/FelOps-platform/felops-ai/pull/168), Task 3.11 [#167](https://github.com/FelOps-platform/felops-ai/pull/167), and Task 3.12 [#169](https://github.com/FelOps-platform/felops-ai/pull/169)), one not started, one superseded.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
@@ -344,7 +347,7 @@ was not read.
 | 3.9 | Tool failure path (post-approval end-to-end verified in 3.4 [#166]) | Not started | [#40](https://github.com/FelOps-platform/felops-ai/issues/40) | – |
 | 3.10 | Webhook sender | Done ([brief](work/3.10-backend-webhook-sender/brief.md), [plan](work/3.10-backend-webhook-sender/plan.md)) | [#41](https://github.com/FelOps-platform/felops-ai/issues/41) | [#168](https://github.com/FelOps-platform/felops-ai/pull/168) |
 | 3.11 | Ingestion status machine | Done ([brief](work/3.11-ingestion-status/brief.md), [plan](work/3.11-ingestion-status/plan.md)) | [#42](https://github.com/FelOps-platform/felops-ai/issues/42) | [#167](https://github.com/FelOps-platform/felops-ai/pull/167) |
-| 3.12 | Heading-aware chunking | Done ([brief](work/3.12-heading-aware-chunking/brief.md), [plan](work/3.12-heading-aware-chunking/plan.md); offline, live, and fresh-eye review verified) | [#43](https://github.com/FelOps-platform/felops-ai/issues/43) | – |
+| 3.12 | Heading-aware chunking | In review ([brief](work/3.12-heading-aware-chunking/brief.md), [plan](work/3.12-heading-aware-chunking/plan.md), [review](work/3.12-heading-aware-chunking/review-pr-169.md)) | [#43](https://github.com/FelOps-platform/felops-ai/issues/43) | [#169](https://github.com/FelOps-platform/felops-ai/pull/169) |
 
 **P4 and later:** not started; every issue from [#44](https://github.com/FelOps-platform/felops-ai/issues/44)
 to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with no PR

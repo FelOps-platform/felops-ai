@@ -1,13 +1,21 @@
 # Retrieval eval harness (Task 2.9)
 
 Offline-friendly harness that measures the dense retrieval stack
-(`IngestionPipeline` → `HeadingAwareChunker(1000, 100)` (`heading-v1`) →
-`BGE-M3` embeddings → Qdrant → `DenseRetriever`) on the bilingual 20-question
-seed (`fixtures/qa/qa_seed.jsonl`) and the 5 EN + 5 AR documents in
-`fixtures/kb/manifest.json`. It produces `Recall@{1,3,5}` and `MRR` at both the
-document and section level, and compares a run against a saved baseline.
-The runner defaults to `HeadingAwareChunker`; `--chunker fixed` selects
-`FixedSizeChunker(1000, 100)` (`fixed-v0`).
+(`IngestionPipeline` → configured `Chunker` (default `HeadingAwareChunker(1000, 100)`,
+`heading-v1`) → `BGE-M3` embeddings → Qdrant → `DenseRetriever`) on the
+bilingual 20-question seed (`fixtures/qa/qa_seed.jsonl`) and the 5 EN + 5 AR
+documents in `fixtures/kb/manifest.json`. It produces `Recall@{1,3,5}` and
+`MRR` at both the document and section level, and compares a run against a
+saved baseline.
+
+The CLI and `run_live_eval` resolve the chunker from
+`Settings.ingestion.chunking` (`strategy`, `chunk_size`, `chunk_overlap`, and
+`include_heading_context`), so `INGESTION__CHUNKING__*` overrides match
+production. `--chunker heading|fixed` overrides only the strategy while keeping
+the configured size, overlap, and context flag. `EvalProvenance` records
+`include_heading_context` and `chunker_identity` so reports make those settings
+auditable; the pure `run_retrieval_eval(...)` helper still defaults to
+`HeadingAwareChunker()` when no `chunker` is injected.
 
 ## Dual-namespace layout
 
@@ -127,11 +135,14 @@ the live stack is absent.
 
 ## Downstream upgrade seams
 
-- **3.12** — heading-aware chunking is complete: `HeadingAwareChunker` (`heading-v1`)
-  is the default chunker (`--chunker fixed` keeps `FixedSizeChunker` selectable),
-  `IngestionPipeline` + `DenseRetriever` forward `heading` and `heading_path`
-  end to end, `evals/retrieval/metrics.py` honours `chunk.metadata["heading"]`,
-  and `evals/baselines/retrieval_heading_v1.json` records the live `BAAI/bge-m3`
+- **3.12** — heading-aware chunking ([PR #169](https://github.com/FelOps-platform/felops-ai/pull/169),
+  in review): `HeadingAwareChunker` (`heading-v1`) is selected from
+  `Settings.ingestion.chunking` (`--chunker fixed` keeps `FixedSizeChunker`
+  selectable while preserving configured bounds), `IngestionPipeline` +
+  `DenseRetriever` forward `heading` and `heading_path` end to end,
+  `EvalProvenance` records `include_heading_context` and `chunker_identity`,
+  `evals/retrieval/metrics.py` honours `chunk.metadata["heading"]`, and
+  `evals/baselines/retrieval_heading_v1.json` records the live `BAAI/bge-m3`
   + Qdrant baseline.
 - **4.9** — Arabic normalization: compare against the `ar_variants` roll-up, and
   normalize heading text before comparison alongside query and document text.

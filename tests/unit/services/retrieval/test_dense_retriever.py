@@ -194,6 +194,48 @@ async def test_citation_metadata_omits_heading_path_when_absent() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("heading", "heading_path", "expected_heading"),
+    [
+        (42, None, None),
+        ("", None, None),
+        ("Rates", "not-a-list", "Rates"),
+        ("Rates", ["", 1], "Rates"),
+        ("Rates", [], "Rates"),
+    ],
+)
+async def test_citation_metadata_drops_malformed_heading_payload_values(
+    heading: object, heading_path: object, expected_heading: str | None
+) -> None:
+    payload: dict[str, object] = {}
+    if heading is not None:
+        payload["heading"] = heading
+    if heading_path is not None:
+        payload["heading_path"] = heading_path
+    retriever, _, _ = _retriever(hits=[_hit(**payload)])
+
+    chunks = await retriever.retrieve(Query(text="delivery", agent_id="ag-1"), _CTX)
+
+    assert len(chunks) == 1
+    if expected_heading is None:
+        assert "heading" not in chunks[0].metadata
+    else:
+        assert chunks[0].metadata["heading"] == expected_heading
+    assert "heading_path" not in chunks[0].metadata
+
+
+@pytest.mark.asyncio
+async def test_citation_metadata_normalizes_tuple_heading_path_to_list() -> None:
+    retriever, _, _ = _retriever(
+        hits=[_hit(heading="Rates", heading_path=("Shipping", "Rates"))]
+    )
+
+    chunks = await retriever.retrieve(Query(text="delivery", agent_id="ag-1"), _CTX)
+
+    assert chunks[0].metadata["heading_path"] == ["Shipping", "Rates"]
+
+
+@pytest.mark.asyncio
 async def test_citation_metadata_excludes_internal_and_content_fields() -> None:
     hit = Hit(
         id="chunk-1",

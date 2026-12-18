@@ -316,6 +316,68 @@ def test_fenced_code_and_image_caption_blocks_stay_intact_when_fitting() -> None
     assert all(len(c.text) <= 180 for c in chunks)
 
 
+@pytest.mark.parametrize(
+    ("block", "forbidden_fragment"),
+    [
+        ("```json\n{\n  \"ok\": true\n}\n```", "```"),
+        ("| A | B |\n| --- | --- |\n| 1 | two |", "| 1 | two |"),
+        ("![x](i)\n> caption tail", "> caption tail"),
+    ],
+)
+def test_structural_block_overlap_does_not_leak_into_following_prose(
+    block: str, forbidden_fragment: str
+) -> None:
+    prose = (
+        "Following prose should start cleanly after the structural block. "
+        "Additional words make this paragraph exceed the chunk budget."
+    )
+    text = f"{block}\n\n{prose}"
+    chunks = HeadingAwareChunker(
+        ChunkingConfig(chunk_size=60, chunk_overlap=15), include_heading_context=False
+    ).chunk(text, source=_source(), content_hash="h")
+
+    assert len(chunks) >= 2
+    assert block in chunks[0].text
+    prose_chunks = chunks[1:]
+    assert prose_chunks[0].text.startswith("Following prose")
+    assert all(forbidden_fragment not in chunk.text for chunk in prose_chunks)
+    assert all(len(chunk.text) <= 60 for chunk in chunks)
+    assert all(0 <= chunk.char_start < chunk.char_end <= len(text) for chunk in chunks)
+
+
+@pytest.mark.parametrize(
+    ("block", "forbidden_fragment"),
+    [
+        ("```python\nprint(123456)\n```", "```"),
+        ("| A | B |\n|---|---|\n|1|two|", "|1|two|"),
+    ],
+)
+def test_compound_structural_and_short_text_overlap_starts_after_structure(
+    block: str, forbidden_fragment: str
+) -> None:
+    text = f"{block}\n\nShort.\n\nNext paragraph that is long enough to force a second chunk here."
+    chunks = HeadingAwareChunker(
+        ChunkingConfig(chunk_size=50, chunk_overlap=25), include_heading_context=False
+    ).chunk(text, source=_source(), content_hash="h")
+
+    assert len(chunks) >= 2
+    assert "Short." in chunks[0].text
+    assert chunks[1].text.startswith("Short.")
+    assert all(forbidden_fragment not in chunk.text for chunk in chunks[1:])
+    assert all(len(chunk.text) <= 50 for chunk in chunks)
+    assert all(0 <= chunk.char_start < chunk.char_end <= len(text) for chunk in chunks)
+
+
+def test_image_caption_overlap_does_not_start_mid_word() -> None:
+    text = "Intro text sentence.\n\n![x](i)\n> cap"
+    chunks = HeadingAwareChunker(
+        ChunkingConfig(chunk_size=30, chunk_overlap=6), include_heading_context=False
+    ).chunk(text, source=_source(), content_hash="h")
+
+    assert all("tence.\n\n![x](i)\n> cap" not in chunk.text for chunk in chunks)
+    assert [chunk.text for chunk in chunks] == ["Intro text sentence.", "![x](i)\n> cap"]
+
+
 def test_oversized_block_splits_by_lines_en_ar_sentences_words_and_chars() -> None:
     # English + Arabic sentence boundaries (.!? and ؟؛) without destroying decimals
     en_ar = (
@@ -496,6 +558,58 @@ def test_oversized_table_fallbacks_when_header_large_or_row_exceeds_budget() -> 
     )
     assert len(row_chunks) >= 2
     assert all(len(c.text) <= 70 for c in row_chunks)
+
+
+@pytest.mark.parametrize("chunk_size", [40, 32])
+def test_oversized_table_row_slices_all_repeat_headers_within_budget(chunk_size: int) -> None:
+    table = "|A|B|\n|---|---|\n|1|abcdefghijklmnopqrstuvwxyzabcdef|"
+    chunks = HeadingAwareChunker(
+        ChunkingConfig(chunk_size=chunk_size, chunk_overlap=6), include_heading_context=False
+    ).chunk(table, source=_source(), content_hash="h")
+
+    header = "|A|B|\n|---|---|\n"
+    assert len(chunks) == (2 if chunk_size == 40 else 3)
+    assert all(chunk.text.startswith(header) for chunk in chunks)
+    assert all(len(chunk.text) <= chunk_size for chunk in chunks)
+    assert all(0 <= chunk.char_start < chunk.char_end <= len(table) for chunk in chunks)
+    assert all(chunk.text != header.rstrip() for chunk in chunks)
+
+
+def test_oversized_first_table_row_keeps_repeated_header_before_later_rows() -> None:
+    table = (
+        "|A|B|\n|---|---|\n"
+        "|1|abcdefghijklmnopqrstuvwxyzabcdef|\n"
+        "|2|later row|"
+    )
+    chunks = HeadingAwareChunker(
+        ChunkingConfig(chunk_size=40, chunk_overlap=6), include_heading_context=False
+    ).chunk(table, source=_source(), content_hash="h")
+
+    header = "|A|B|\n|---|---|\n"
+    assert all(chunk.text.startswith(header) for chunk in chunks)
+    assert all(len(chunk.text) <= 40 for chunk in chunks)
+    assert any("|2|later row|" in chunk.text for chunk in chunks)
+    assert all(chunk.text[len(header) :].strip() for chunk in chunks)
+    assert all(0 <= chunk.char_start < chunk.char_end <= len(table) for chunk in chunks)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 5, 10, 20])
+def test_tiny_oversized_table_fallback_makes_bounded_forward_progress(chunk_size: int) -> None:
+    table = "|A|B|\n|---|---|\n|1|abcdefghijklmnopqrstuvwxyzabcdef|"
+    chunks = HeadingAwareChunker(
+        ChunkingConfig(chunk_size=chunk_size, chunk_overlap=min(6, chunk_size - 1)),
+        include_heading_context=False,
+    ).chunk(table, source=_source(), content_hash="h")
+
+    assert chunks
+    for idx, chunk in enumerate(chunks):
+        assert len(chunk.text) <= chunk_size
+        assert 0 <= chunk.char_start < chunk.char_end <= len(table)
+        if idx:
+            assert (chunk.char_start, chunk.char_end) > (
+                chunks[idx - 1].char_start,
+                chunks[idx - 1].char_end,
+            )
 
 
 def test_oversized_code_image_and_heading_only_split_within_budget() -> None:

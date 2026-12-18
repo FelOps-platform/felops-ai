@@ -112,8 +112,18 @@ def test_text_chunk_creation_and_optional_heading() -> None:
     with_path = chunk(heading="Fees", heading_path=("Shipping Policy", "Fees"))
     assert with_path.heading_path == ("Shipping Policy", "Fees")
     # Backward compatibility: legacy heading values without heading_path remain valid.
-    assert chunk(heading="").heading == ""
-    assert chunk(heading="   ").heading == "   "
+    assert chunk(heading="Title").heading == "Title"
+
+
+@pytest.mark.parametrize("heading", ["", "   ", "\t\n"])
+def test_text_chunk_rejects_blank_heading(heading: str) -> None:
+    with pytest.raises(ValidationError, match="heading must not be blank"):
+        chunk(heading=heading)
+
+
+def test_text_chunk_rejects_heading_that_disagrees_with_heading_path() -> None:
+    with pytest.raises(ValidationError, match="heading must match the last entry of heading_path"):
+        chunk(heading="Rates", heading_path=("Shipping", "Fees"))
 
 
 @pytest.mark.parametrize(

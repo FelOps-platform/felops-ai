@@ -136,8 +136,12 @@ class TextChunk(BaseModel, frozen=True):
             raise ValueError("char_end must be greater than char_start")
         if self.chunk_index >= self.total_chunks:
             raise ValueError("chunk_index must be less than total_chunks")
+        if self.heading is not None and not self.heading.strip():
+            raise ValueError("heading must not be blank")
         if any(not entry.strip() for entry in self.heading_path):
             raise ValueError("heading_path entries must not be blank")
+        if self.heading_path and self.heading != self.heading_path[-1]:
+            raise ValueError("heading must match the last entry of heading_path")
         return self
 
 
