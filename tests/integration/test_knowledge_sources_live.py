@@ -642,12 +642,10 @@ async def test_knowledge_sources_full_stack_http_qdrant_tei_restart_live(
                         == 1
                     )
 
-            # 3. Real restart with changed ChunkingConfig invalidates fingerprint & updates Qdrant.
-            monkeypatch.setattr(
-                container_module,
-                "FixedSizeChunker",
-                lambda: FixedSizeChunker(ChunkingConfig(chunk_size=40, chunk_overlap=0)),
-            )
+            # 3. Real restart with changed chunking settings invalidates the
+            # fingerprint and re-indexes through the configured HeadingAwareChunker.
+            monkeypatch.setenv("INGESTION__CHUNKING__CHUNK_SIZE", "40")
+            monkeypatch.setenv("INGESTION__CHUNKING__CHUNK_OVERLAP", "0")
             async with main_module.lifespan(main_module.app):
                 transport = httpx.ASGITransport(app=main_module.app)
                 async with httpx.AsyncClient(
@@ -668,7 +666,11 @@ async def test_knowledge_sources_full_stack_http_qdrant_tei_restart_live(
                     rechunked = await _poll_http_final(client, workspace_id, 101, headers)
                     assert rechunked["status"] == "ready"
                     assert rechunked["error"] is None
-                    assert isinstance(rechunked["chunks"], int) and rechunked["chunks"] > 1
+                    assert (
+                        isinstance(rechunked["chunks"], int)
+                        and rechunked["chunks"] > 1
+                    )
+                    assert rechunked["chunks"] != ready1["chunks"]
                     assert (
                         await _count_qdrant_points(
                             qdrant,

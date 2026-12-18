@@ -40,6 +40,11 @@ backend:
   webhook_retry_interval: 0.25
 
 ingestion:
+  chunking:
+    strategy: heading
+    chunk_size: 1000
+    chunk_overlap: 100
+    include_heading_context: true
   fetch:
     timeout_seconds: 15.0
     max_bytes: 1048576

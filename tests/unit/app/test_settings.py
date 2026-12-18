@@ -23,6 +23,7 @@ from felops.app.settings import (
     VisionConfig,
     redact_dsn,
 )
+from felops.domain.ingestion import ChunkingConfig
 from felops.ports.llm import ProviderCaps
 
 _ENV_PREFIXES = (
@@ -1103,3 +1104,79 @@ def test_database_yaml_overrides_are_loaded(
     assert settings.database.max_lifetime == 1800.0
     assert settings.database.run_migrations_on_startup is False
     assert settings.database.setup_checkpointer_on_startup is False
+
+
+def test_ingestion_chunking_defaults_and_config_conversion() -> None:
+    settings = Settings(_env_file=None)
+
+    chunking = settings.ingestion.chunking
+    assert chunking.strategy == "heading"
+    assert chunking.chunk_size == 1000
+    assert chunking.chunk_overlap == 100
+    assert chunking.include_heading_context is True
+    assert chunking.to_chunking_config() == ChunkingConfig(
+        chunk_size=1000, chunk_overlap=100
+    )
+
+
+def test_ingestion_chunking_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INGESTION__CHUNKING__STRATEGY", "fixed")
+    monkeypatch.setenv("INGESTION__CHUNKING__CHUNK_SIZE", "600")
+    monkeypatch.setenv("INGESTION__CHUNKING__CHUNK_OVERLAP", "50")
+    monkeypatch.setenv("INGESTION__CHUNKING__INCLUDE_HEADING_CONTEXT", "false")
+
+    settings = Settings(_env_file=None)
+
+    chunking = settings.ingestion.chunking
+    assert chunking.strategy == "fixed"
+    assert chunking.chunk_size == 600
+    assert chunking.chunk_overlap == 50
+    assert chunking.include_heading_context is False
+    assert chunking.to_chunking_config() == ChunkingConfig(
+        chunk_size=600, chunk_overlap=50
+    )
+
+
+@pytest.mark.parametrize("field", ["chunk_size", "chunk_overlap"])
+def test_ingestion_chunking_rejects_bool_sizes(field: str) -> None:
+    with pytest.raises(ValidationError, match=field):
+        Settings(_env_file=None, ingestion={"chunking": {field: True}})
+
+
+@pytest.mark.parametrize(
+    ("chunk_size", "chunk_overlap"),
+    [(100, 100), (100, 101), (1, 1)],
+)
+def test_ingestion_chunking_rejects_overlap_not_less_than_size(
+    chunk_size: int, chunk_overlap: int
+) -> None:
+    with pytest.raises(
+        ValidationError,
+        match=(
+            "ingestion.chunking.chunk_overlap must be less than "
+            "ingestion.chunking.chunk_size"
+        ),
+    ):
+        Settings(
+            _env_file=None,
+            ingestion={
+                "chunking": {
+                    "chunk_size": chunk_size,
+                    "chunk_overlap": chunk_overlap,
+                }
+            },
+        )
+
+
+@pytest.mark.parametrize("chunk_size", [0, -1])
+def test_ingestion_chunking_rejects_non_positive_chunk_size(chunk_size: int) -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            ingestion={"chunking": {"chunk_size": chunk_size, "chunk_overlap": 0}},
+        )
+
+
+def test_ingestion_chunking_rejects_unknown_strategy() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, ingestion={"chunking": {"strategy": "semantic"}})

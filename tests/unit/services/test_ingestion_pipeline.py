@@ -5,6 +5,7 @@ import pytest
 
 from felops.adapters.ingestion.chunker import FixedSizeChunker
 from felops.adapters.ingestion.fetcher import HttpSourceFetcher, HttpTextFetcher
+from felops.adapters.ingestion.heading_chunker import HeadingAwareChunker
 from felops.domain.ingestion import (
     ChunkingConfig,
     IngestionError,
@@ -74,8 +75,7 @@ async def test_chunk_heading_is_written_to_payload():
     assert item.payload["heading"] == "Delivery Rates"
 
 
-@pytest.mark.parametrize("heading", [None, "", "   "])
-async def test_absent_chunk_heading_omits_payload_key(heading):
+async def test_absent_chunk_heading_omits_payload_key():
     class HeadingChunker:
         def chunk(self, text, *, source, content_hash):
             return [
@@ -86,7 +86,7 @@ async def test_absent_chunk_heading_omits_payload_key(heading):
                     total_chunks=1,
                     char_start=0,
                     char_end=len(text),
-                    heading=heading,
+                    heading=None,
                 )
             ]
 
@@ -98,6 +98,130 @@ async def test_absent_chunk_heading_omits_payload_key(heading):
     assert result.status is IngestionStatus.READY
     item = next(iter(store._data[("w", "a", "s")].values()))
     assert "heading" not in item.payload
+
+
+async def test_chunk_heading_path_is_written_to_payload_as_list():
+    class HeadingChunker:
+        def chunk(self, text, *, source, content_hash):
+            return [
+                TextChunk(
+                    id=f"{source.source_id}:0",
+                    text=text,
+                    chunk_index=0,
+                    total_chunks=1,
+                    char_start=0,
+                    char_end=len(text),
+                    heading="Delivery Tiers",
+                    heading_path=("Dar Nour Shipping Policy", "Delivery Tiers"),
+                )
+            ]
+
+    store = FakeVectorStore()
+    result = await IngestionPipeline(
+        FakeEmbeddingModel(), store, chunker=HeadingChunker()
+    ).ingest(source(ref="hello world"))
+
+    assert result.status is IngestionStatus.READY
+    item = next(iter(store._data[("w", "a", "s")].values()))
+    assert item.payload["heading"] == "Delivery Tiers"
+    assert item.payload["heading_path"] == ["Dar Nour Shipping Policy", "Delivery Tiers"]
+    assert isinstance(item.payload["heading_path"], list)
+
+
+async def test_absent_chunk_heading_path_omits_payload_key():
+    class HeadingChunker:
+        def chunk(self, text, *, source, content_hash):
+            return [
+                TextChunk(
+                    id=f"{source.source_id}:0",
+                    text=text,
+                    chunk_index=0,
+                    total_chunks=1,
+                    char_start=0,
+                    char_end=len(text),
+                )
+            ]
+
+    store = FakeVectorStore()
+    result = await IngestionPipeline(
+        FakeEmbeddingModel(), store, chunker=HeadingChunker()
+    ).ingest(source(ref="hello world"))
+
+    assert result.status is IngestionStatus.READY
+    item = next(iter(store._data[("w", "a", "s")].values()))
+    assert "heading_path" not in item.payload
+
+
+async def test_default_fingerprint_identity_reflects_heading_v1():
+    from felops.services.ingestion import CHUNKER_VERSION, INGESTION_INDEX_VERSION
+    from felops.services.ingestion.fingerprint import (
+        DEFAULT_CHUNKER_IDENTITY,
+        resolve_chunker_identity,
+    )
+
+    assert INGESTION_INDEX_VERSION == "heading-v1"
+    assert CHUNKER_VERSION == "heading-v1"
+    assert DEFAULT_CHUNKER_IDENTITY == "heading-v1:size=1000:overlap=100:ctx=1"
+    assert resolve_chunker_identity(None) == DEFAULT_CHUNKER_IDENTITY
+
+
+async def test_index_fingerprint_changes_with_heading_chunker_settings():
+    model = FakeEmbeddingModel()
+    store = FakeVectorStore()
+
+    def fingerprint(chunker):
+        return IngestionPipeline(model, store, chunker=chunker).index_fingerprint("hash-1")
+
+    base = fingerprint(HeadingAwareChunker())
+    assert base == fingerprint(HeadingAwareChunker())
+    assert base != fingerprint(FixedSizeChunker())
+    assert base != fingerprint(
+        HeadingAwareChunker(ChunkingConfig(chunk_size=500, chunk_overlap=100))
+    )
+    assert base != fingerprint(
+        HeadingAwareChunker(ChunkingConfig(chunk_size=1000, chunk_overlap=50))
+    )
+    assert base != fingerprint(HeadingAwareChunker(include_heading_context=False))
+
+
+async def test_chunker_upgrade_invalidates_reuse_fingerprint_and_reindexes():
+    embedding = FakeEmbeddingModel()
+    store = FakeVectorStore()
+    src = source(ref="# Policy\n\nBody text for indexing.")
+    fixed_pipe = IngestionPipeline(embedding, store, chunker=FixedSizeChunker())
+    first = await fixed_pipe.ingest(src)
+    assert first.status is IngestionStatus.READY
+    first_fingerprint = fixed_pipe.index_fingerprint(first.content_hash)
+    embeds_after_first = embedding.embed_documents_calls
+    upserts_after_first = store.upsert_calls
+
+    heading_pipe = IngestionPipeline(embedding, store, chunker=HeadingAwareChunker())
+    reindexed = await heading_pipe.ingest(
+        src,
+        reuse_if_fingerprint=first_fingerprint,
+        existing_chunks=first.chunks,
+    )
+    assert reindexed.status is IngestionStatus.READY
+    assert heading_pipe.index_fingerprint(reindexed.content_hash) != first_fingerprint
+    assert embedding.embed_documents_calls > embeds_after_first
+    assert store.upsert_calls > upserts_after_first
+    payloads = [
+        item.payload for item in store._data[("w", "a", "s")].values()
+    ]
+    assert any(
+        payload["heading"] == "Policy" and payload["heading_path"] == ["Policy"]
+        for payload in payloads
+    )
+
+    reuses = embedding.embed_documents_calls
+    reused = await heading_pipe.ingest(
+        src,
+        reuse_if_fingerprint=heading_pipe.index_fingerprint(first.content_hash),
+        existing_chunks=reindexed.chunks,
+    )
+    assert reused.status is IngestionStatus.READY
+    assert reused.chunks == reindexed.chunks
+    assert embedding.embed_documents_calls == reuses
 
 
 async def test_txt_happy_path_with_fetcher():

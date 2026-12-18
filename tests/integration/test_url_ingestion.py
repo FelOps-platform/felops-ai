@@ -14,11 +14,13 @@ from mocks.mock_backend.app import MockBackendConfig, create_app
 
 from felops.adapters.ingestion import (
     FixedSizeChunker,
+    HeadingAwareChunker,
     HttpSourceFetcher,
     TrafilaturaUrlParser,
 )
 from felops.api.knowledge_sources import router
 from felops.domain.ingestion import ChunkingConfig, SourceType
+from felops.ports.ingestion import Chunker
 from felops.services.ingestion import IngestionPipeline
 from felops.services.jobs import InMemoryJobRepository
 from felops.services.knowledge_sources import (
@@ -35,6 +37,7 @@ def _build_mock_backend_client(
     *,
     kb_dir: Path | None = None,
     max_url_bytes: int = 5 * 1024 * 1024,
+    chunker: Chunker | None = None,
 ) -> tuple[TestClient, FakeVectorStore]:
     mock_app = create_app(MockBackendConfig(kb_dir=kb_dir))
     fetcher = HttpSourceFetcher(
@@ -47,7 +50,9 @@ def _build_mock_backend_client(
         url_require_https=False,
         max_url_bytes=max_url_bytes,
     )
-    return _build_client_with_fetcher(fetcher, max_url_bytes=max_url_bytes)
+    return _build_client_with_fetcher(
+        fetcher, max_url_bytes=max_url_bytes, chunker=chunker
+    )
 
 
 def _build_transport_client(
@@ -68,12 +73,14 @@ def _build_client_with_fetcher(
     fetcher: HttpSourceFetcher,
     *,
     max_url_bytes: int = 5 * 1024 * 1024,
+    chunker: Chunker | None = None,
 ) -> tuple[TestClient, FakeVectorStore]:
     vector_store = FakeVectorStore()
     pipeline = IngestionPipeline(
         FakeEmbeddingModel(),
         vector_store,
-        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=1000, chunk_overlap=0)),
+        chunker=chunker
+        or FixedSizeChunker(ChunkingConfig(chunk_size=1000, chunk_overlap=0)),
         text_fetcher=fetcher,
         source_fetcher=fetcher,
         parsers={SourceType.URL: TrafilaturaUrlParser()},
@@ -167,6 +174,44 @@ def test_api_ingests_en_and_ar_html_fixtures_with_workspace_isolation(
     assert "| المنطقة | مدة التوصيل | الرسوم |" in ar_text
     assert "جميع الحقوق محفوظة" not in ar_text
     assert ("ws-2", "12", "301") not in vector_store._data
+
+
+def test_api_url_ingests_with_heading_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", _TOKEN)
+    chunker = HeadingAwareChunker(ChunkingConfig(chunk_size=1000, chunk_overlap=100))
+    client, vector_store = _build_mock_backend_client(chunker=chunker)
+
+    with client:
+        post_resp = client.post(
+            "/workspaces/ws-1/knowledge-sources",
+            json={
+                "source_id": 306,
+                "agent_id": 12,
+                "type": "url",
+                "ref": "http://mock-backend/files/en/sample-page.html",
+                "name": "returns-page",
+            },
+            headers=_HEADERS,
+        )
+        assert post_resp.status_code == 202
+        final = _wait_final(client, "ws-1", "306")
+        assert final["status"] == "ready"
+        assert final["chunks"] >= 1
+
+    bucket = vector_store._data[("ws-1", "12", "306")]
+    payloads = [item.payload for item in bucket.values()]
+    eligibility = next(
+        payload for payload in payloads if payload.get("heading") == "Eligibility Rules"
+    )
+    assert eligibility["heading_path"] == [
+        "Returns & Refunds Policy",
+        "Eligibility Rules",
+    ]
+    assert eligibility["text"].startswith(
+        "# Returns & Refunds Policy\n## Eligibility Rules\n\n"
+    )
 
 
 def test_api_url_same_page_across_workspaces_keeps_identical_content_hash(

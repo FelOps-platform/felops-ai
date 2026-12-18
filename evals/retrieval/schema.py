@@ -193,6 +193,8 @@ class EvalProvenance(BaseModel, frozen=True):
     chunker: str
     chunk_size: int | None = None
     chunk_overlap: int | None = None
+    include_heading_context: bool | None = None
+    chunker_identity: str | None = None
     ks: tuple[int, ...]
     section_overlap_threshold: float
     fixtures_root: str

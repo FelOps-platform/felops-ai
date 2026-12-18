@@ -14,6 +14,7 @@ from mocks.mock_backend.app import MockBackendConfig, create_app
 
 from felops.adapters.ingestion import (
     FixedSizeChunker,
+    HeadingAwareChunker,
     HttpSourceFetcher,
     LightweightPdfParser,
     LocalFileImageStore,
@@ -25,7 +26,7 @@ from felops.domain.ingestion import (
     IngestionErrorCode,
     SourceType,
 )
-from felops.ports.ingestion import VisionClient
+from felops.ports.ingestion import Chunker, VisionClient
 from felops.services.ingestion import IngestionPipeline
 from felops.services.jobs import InMemoryJobRepository
 from felops.services.knowledge_sources import (
@@ -129,6 +130,7 @@ def _build_test_client(
     vision_client: VisionClient | None,
     kb_dir: Path | None = None,
     max_pdf_bytes: int = 20 * 1024 * 1024,
+    chunker: Chunker | None = None,
 ) -> tuple[TestClient, FakeVectorStore]:
     mock_app = create_app(MockBackendConfig(kb_dir=kb_dir))
     fetcher = HttpSourceFetcher(
@@ -148,7 +150,8 @@ def _build_test_client(
     pipeline = IngestionPipeline(
         FakeEmbeddingModel(),
         vector_store,
-        chunker=FixedSizeChunker(ChunkingConfig(chunk_size=1000, chunk_overlap=0)),
+        chunker=chunker
+        or FixedSizeChunker(ChunkingConfig(chunk_size=1000, chunk_overlap=0)),
         text_fetcher=fetcher,
         source_fetcher=fetcher,
         parsers={SourceType.PDF: pdf_parser},
@@ -222,6 +225,43 @@ def test_api_ingests_digital_pdf_fixture_with_workspace_isolation(
     assert "## Delivery Tiers" in combined_text
     assert "| Tier | Cost |\n| --- | --- |\n| Express | 25 SAR |" in combined_text
     assert ("ws-2", "12", str(source_id)) not in vector_store._data
+
+
+def test_api_pdf_ingests_with_heading_metadata(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("AUTH__BACKEND_IDENTITY_TOKEN", _TOKEN)
+    chunker = HeadingAwareChunker(ChunkingConfig(chunk_size=1000, chunk_overlap=100))
+    client, vector_store = _build_test_client(
+        tmp_path, vision_client=None, chunker=chunker
+    )
+
+    with client:
+        post_resp = client.post(
+            "/workspaces/ws-1/knowledge-sources",
+            json={
+                "source_id": 108,
+                "agent_id": 12,
+                "type": "pdf",
+                "ref": "http://mock-backend/files/en/sample-policy.pdf",
+                "name": "sample-policy.pdf",
+            },
+            headers=_HEADERS,
+        )
+        assert post_resp.status_code == 202
+        final = _wait_final(client, "ws-1", "108")
+        assert final["status"] == "ready"
+        assert final["chunks"] >= 1
+
+    bucket = vector_store._data[("ws-1", "12", "108")]
+    payloads = [item.payload for item in bucket.values()]
+    delivery = next(
+        payload for payload in payloads if payload.get("heading") == "Delivery Tiers"
+    )
+    assert delivery["heading_path"] == ["Dar Nour Shipping Policy", "Delivery Tiers"]
+    assert delivery["text"].startswith(
+        "# Dar Nour Shipping Policy\n## Delivery Tiers\n\n"
+    )
 
 
 def test_api_routes_arabic_pdf_fixture_through_vision_ocr(

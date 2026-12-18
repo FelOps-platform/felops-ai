@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 
 # Bump when the chunker or indexed vector representation changes.
-INGESTION_INDEX_VERSION = "fixed-v0"
-DEFAULT_CHUNKER_IDENTITY = f"{INGESTION_INDEX_VERSION}:size=1000:overlap=100"
+INGESTION_INDEX_VERSION = "heading-v1"
+DEFAULT_CHUNKER_IDENTITY = f"{INGESTION_INDEX_VERSION}:size=1000:overlap=100:ctx=1"
 
 
 def resolve_chunker_identity(chunker: object) -> str:

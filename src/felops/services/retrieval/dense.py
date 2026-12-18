@@ -12,12 +12,20 @@ the same ``RetrievalStrategy`` port (P5, P8).
 
 from __future__ import annotations
 
+from typing import Any
+
 from felops.domain.retrieval_types import Hit, HybridQuery, Query, RetrievedChunk
 from felops.domain.workspace import NameSpace, WorkspaceContext
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.vector import VectorStore
 
-_CITATION_METADATA_FIELDS = ("source_name", "chunk_index", "total_chunks", "heading")
+_CITATION_METADATA_FIELDS = (
+    "source_name",
+    "chunk_index",
+    "total_chunks",
+    "heading",
+    "heading_path",
+)
 
 
 def _to_chunk(hit: Hit, ns: NameSpace) -> RetrievedChunk | None:
@@ -28,8 +36,8 @@ def _to_chunk(hit: Hit, ns: NameSpace) -> RetrievedChunk | None:
     the namespace source id is the fallback for stores that omit it.  A hit
     without either is dropped instead of producing an unciteable chunk.
     Citation metadata is restricted to the allowlisted source name, chunk
-    position and heading fields, with total chunk count included when
-    available.
+    position, heading and heading path fields, with total chunk count included
+    when available.
     """
     payload = hit.payload
     text = payload.get("text")
@@ -40,9 +48,21 @@ def _to_chunk(hit: Hit, ns: NameSpace) -> RetrievedChunk | None:
     if not isinstance(source_id, str) or not source_id.strip():
         return None
 
-    metadata = {
-        key: value for key, value in payload.items() if key in _CITATION_METADATA_FIELDS
+    metadata: dict[str, Any] = {
+        key: payload[key]
+        for key in _CITATION_METADATA_FIELDS
+        if key not in {"heading", "heading_path"} and key in payload
     }
+    heading = payload.get("heading")
+    if isinstance(heading, str) and heading.strip():
+        metadata["heading"] = heading
+    heading_path = payload.get("heading_path")
+    if (
+        isinstance(heading_path, (list, tuple))
+        and heading_path
+        and all(isinstance(item, str) and item.strip() for item in heading_path)
+    ):
+        metadata["heading_path"] = list(heading_path)
     return RetrievedChunk(
         chunk_id=hit.id,
         source_id=source_id,

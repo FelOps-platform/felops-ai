@@ -14,7 +14,7 @@ from felops.services.ingestion.text import (
 
 # The chunker version is an implementation identifier retained here for callers
 # that need to record the current ingestion format.
-CHUNKER_VERSION = "fixed-v0"
+CHUNKER_VERSION = "heading-v1"
 
 __all__ = [
     "CHUNKER_VERSION",

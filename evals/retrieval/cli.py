@@ -39,6 +39,8 @@ from evals.retrieval.metrics import ATOMIC_SLICES, ROLLUP_SLICES
 from evals.retrieval.runner import load_report, run_retrieval_eval, save_report
 from evals.retrieval.schema import EvalReport, RetrievalEvalConfig
 from felops.adapters.embedding.tei import TeiEmbeddingModel
+from felops.adapters.ingestion.chunker import FixedSizeChunker
+from felops.adapters.ingestion.heading_chunker import HeadingAwareChunker
 from felops.adapters.vector.qdrant import QdrantConfig, QdrantVectorStore
 from felops.app.settings import Settings
 from felops.ports.embedding import EmbeddingError, EmbeddingModel
@@ -112,11 +114,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use an in-memory Qdrant instance instead of VECTOR__URL.",
     )
     parser.add_argument(
+        "--chunker",
+        choices=("heading", "fixed"),
+        default=None,
+        help=(
+            "Chunker strategy override "
+            "(default: settings.ingestion.chunking.strategy)."
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print the report as JSON instead of a table.",
     )
     return parser
+
+
+def _resolve_eval_chunker(
+    settings: Settings,
+    strategy: str | None = None,
+) -> Chunker:
+    """Build the eval chunker from ``Settings.ingestion.chunking``.
+
+    ``strategy`` overrides only the configured strategy; chunk size, overlap,
+    and ``include_heading_context`` always come from settings.
+    """
+    chunking = settings.ingestion.chunking
+    config = chunking.to_chunking_config()
+    selected = strategy if strategy is not None else chunking.strategy
+    if selected == "fixed":
+        return FixedSizeChunker(config)
+    if selected == "heading":
+        return HeadingAwareChunker(
+            config,
+            include_heading_context=chunking.include_heading_context,
+        )
+    raise ValueError(f"Unknown eval chunker: {selected!r}")
 
 
 async def _probe_tei(url: str, *, timeout: float = 5.0) -> None:
@@ -147,8 +180,17 @@ async def run_live_eval(
         Callable[[EmbeddingModel, VectorStore], RetrievalStrategy] | None
     ) = None,
 ) -> EvalReport:
-    """Build live TEI + Qdrant adapters, run the eval, and clean up safely."""
+    """Build live TEI + Qdrant adapters, run the eval, and clean up safely.
+
+    When ``chunker`` is omitted, it is resolved from
+    ``Settings.ingestion.chunking`` so the eval matches production defaults.
+    """
     resolved_settings = settings if settings is not None else Settings()
+    active_chunker = (
+        chunker
+        if chunker is not None
+        else _resolve_eval_chunker(resolved_settings)
+    )
 
     embedding_url = resolved_settings.embedding.url
     if not embedding_url:
@@ -224,7 +266,7 @@ async def run_live_eval(
         return await run_retrieval_eval(
             embedding_model,
             vector_store,
-            chunker=chunker,
+            chunker=active_chunker,
             retriever_factory=retriever_factory,
             config=config,
             vector_store_mode=vector_store_mode,
@@ -328,8 +370,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
 
     try:
+        resolved_settings = Settings()
         report = asyncio.run(
-            run_live_eval(config, in_memory_qdrant=args.in_memory_qdrant)
+            run_live_eval(
+                config,
+                in_memory_qdrant=args.in_memory_qdrant,
+                settings=resolved_settings,
+                chunker=_resolve_eval_chunker(
+                    resolved_settings,
+                    args.chunker,
+                ),
+            )
         )
 
         if args.output is not None:

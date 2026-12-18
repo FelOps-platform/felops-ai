@@ -107,7 +107,32 @@ def test_document_creation_and_frozen() -> None:
 
 def test_text_chunk_creation_and_optional_heading() -> None:
     assert chunk().heading is None
+    assert chunk().heading_path == ()
     assert chunk(heading="Overview").heading == "Overview"
+    with_path = chunk(heading="Fees", heading_path=("Shipping Policy", "Fees"))
+    assert with_path.heading_path == ("Shipping Policy", "Fees")
+    # Backward compatibility: legacy heading values without heading_path remain valid.
+    assert chunk(heading="Title").heading == "Title"
+
+
+@pytest.mark.parametrize("heading", ["", "   ", "\t\n"])
+def test_text_chunk_rejects_blank_heading(heading: str) -> None:
+    with pytest.raises(ValidationError, match="heading must not be blank"):
+        chunk(heading=heading)
+
+
+def test_text_chunk_rejects_heading_that_disagrees_with_heading_path() -> None:
+    with pytest.raises(ValidationError, match="heading must match the last entry of heading_path"):
+        chunk(heading="Rates", heading_path=("Shipping", "Fees"))
+
+
+@pytest.mark.parametrize(
+    "heading_path",
+    [("",), ("   ",), ("\t\n",), ("Valid", ""), ("Valid", "  ", "Also Valid")],
+)
+def test_text_chunk_rejects_blank_heading_path_entries(heading_path: tuple[str, ...]) -> None:
+    with pytest.raises(ValidationError, match="heading_path entries must not be blank"):
+        chunk(heading_path=heading_path)
 
 
 @pytest.mark.parametrize("field", ["id", "text"])

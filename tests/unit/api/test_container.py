@@ -23,6 +23,7 @@ from felops.adapters.connector import (
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.ingestion import (
     FixedSizeChunker,
+    HeadingAwareChunker,
     LightweightDocxParser,
     LightweightPdfParser,
     LocalFileImageStore,
@@ -42,11 +43,13 @@ from felops.api.deps import (
 from felops.api.main import app
 from felops.app.container import (
     Container,
+    _resolve_chunker,
     _resolve_vision_client,
     init_container,
     startup_container,
 )
 from felops.app.settings import (
+    IngestionChunkingSettings,
     IngestionDocxSettings,
     IngestionFetchSettings,
     IngestionImageStoreSettings,
@@ -65,6 +68,7 @@ from felops.domain.ingestion import (
     SourceType,
 )
 from felops.orchestrator.graph import make_thread_config
+from felops.ports.ingestion import Chunker
 from felops.ports.prompts import PromptScope
 from felops.services.event_bus import EventBus
 from felops.services.executor import Executor
@@ -1894,6 +1898,95 @@ def test_init_container_uses_explicit_ledger_and_wires_executor(
     assert isinstance(container.executor, Executor)
     assert container.executor._ledger is custom_ledger
     assert captured["tool_executor"] is container.executor
+
+
+def test_resolve_chunker_selects_configured_strategy_and_respects_injection() -> None:
+    heading_settings = Settings(
+        _env_file=None,
+        ingestion=IngestionSettings(
+            chunking=IngestionChunkingSettings(
+                strategy="heading",
+                chunk_size=800,
+                chunk_overlap=80,
+                include_heading_context=False,
+            )
+        ),
+    )
+    heading = _resolve_chunker(heading_settings)
+    assert isinstance(heading, HeadingAwareChunker)
+    assert heading.config == ChunkingConfig(chunk_size=800, chunk_overlap=80)
+    assert heading.include_heading_context is False
+    assert heading.index_identity == "heading-v1:size=800:overlap=80:ctx=0"
+
+    fixed_settings = Settings(
+        _env_file=None,
+        ingestion=IngestionSettings(
+            chunking=IngestionChunkingSettings(
+                strategy="fixed",
+                chunk_size=500,
+                chunk_overlap=50,
+            )
+        ),
+    )
+    fixed = _resolve_chunker(fixed_settings)
+    assert isinstance(fixed, FixedSizeChunker)
+    assert fixed.config == ChunkingConfig(chunk_size=500, chunk_overlap=50)
+    assert fixed.index_identity == "fixed-v0:size=500:overlap=50"
+
+    injected: Chunker = FixedSizeChunker(ChunkingConfig(chunk_size=200, chunk_overlap=0))
+    assert _resolve_chunker(heading_settings, injected) is injected
+
+
+def test_init_container_wires_configured_heading_chunker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    monkeypatch.setenv("INGESTION__CHUNKING__STRATEGY", "heading")
+    monkeypatch.setenv("INGESTION__CHUNKING__CHUNK_SIZE", "750")
+    monkeypatch.setenv("INGESTION__CHUNKING__CHUNK_OVERLAP", "75")
+    monkeypatch.setenv("INGESTION__CHUNKING__INCLUDE_HEADING_CONTEXT", "false")
+
+    container = init_container(settings=Settings(_env_file=None))
+
+    assert container.ingestion is not None
+    chunker = container.ingestion.chunker
+    assert isinstance(chunker, HeadingAwareChunker)
+    assert chunker.config == ChunkingConfig(chunk_size=750, chunk_overlap=75)
+    assert chunker.include_heading_context is False
+
+
+def test_init_container_switches_to_fixed_chunker_via_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    monkeypatch.setenv("INGESTION__CHUNKING__STRATEGY", "fixed")
+    monkeypatch.setenv("INGESTION__CHUNKING__CHUNK_SIZE", "400")
+    monkeypatch.setenv("INGESTION__CHUNKING__CHUNK_OVERLAP", "40")
+
+    container = init_container(settings=Settings(_env_file=None))
+
+    assert container.ingestion is not None
+    chunker = container.ingestion.chunker
+    assert isinstance(chunker, FixedSizeChunker)
+    assert chunker.config == ChunkingConfig(chunk_size=400, chunk_overlap=40)
+
+
+def test_init_container_uses_injected_chunker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EMBEDDING__URL", "http://tei:80")
+    monkeypatch.setenv("VECTOR__URL", "http://qdrant:6333")
+    injected = HeadingAwareChunker(ChunkingConfig(chunk_size=300, chunk_overlap=30))
+
+    container = init_container(
+        settings=Settings(_env_file=None),
+        chunker=injected,
+    )
+
+    assert container.ingestion is not None
+    assert container.ingestion.chunker is injected
 
 
 def test_init_container_wires_backend_webhook_timeout_into_event_sender(

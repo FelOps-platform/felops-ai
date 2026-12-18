@@ -33,6 +33,10 @@ from evals.retrieval.schema import (
     RetrievalEvalConfig,
 )
 from felops.adapters.ingestion.chunker import CHUNKER_VERSION, FixedSizeChunker
+from felops.adapters.ingestion.heading_chunker import (
+    HEADING_CHUNKER_VERSION,
+    HeadingAwareChunker,
+)
 from felops.domain.ingestion import (
     IngestionSource,
     IngestionStatus,
@@ -45,6 +49,7 @@ from felops.ports.embedding import EmbeddingModel
 from felops.ports.ingestion import Chunker
 from felops.ports.retrieval import RetrievalStrategy
 from felops.ports.vector import VectorStore
+from felops.services.ingestion.fingerprint import resolve_chunker_identity
 from felops.services.ingestion.pipeline import IngestionPipeline
 from felops.services.retrieval.dense import DenseRetriever
 
@@ -156,8 +161,13 @@ def _source(
 
 
 def _chunker_name(chunker: Chunker) -> str:
+    if isinstance(chunker, HeadingAwareChunker):
+        return HEADING_CHUNKER_VERSION
     if isinstance(chunker, FixedSizeChunker):
         return CHUNKER_VERSION
+    version = getattr(chunker, "version", None)
+    if isinstance(version, str) and version.strip():
+        return version.strip()
     return type(chunker).__name__
 
 
@@ -167,6 +177,19 @@ def _chunk_config_value(chunker: Chunker, attribute: str) -> int | None:
         return None
     value = getattr(config, attribute)
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _include_heading_context_value(chunker: Chunker) -> bool | None:
+    value = getattr(chunker, "include_heading_context", None)
+    return value if isinstance(value, bool) else None
+
+
+def _chunker_identity_value(chunker: Chunker) -> str | None:
+    if not isinstance(chunker, (HeadingAwareChunker, FixedSizeChunker)):
+        identity = getattr(chunker, "index_identity", None)
+        if not (isinstance(identity, str) or callable(identity)):
+            return None
+    return resolve_chunker_identity(chunker)
 
 
 def _infer_vector_store_mode(vector_store: VectorStore) -> str:
@@ -211,9 +234,14 @@ async def run_retrieval_eval(
     config: RetrievalEvalConfig | None = None,
     vector_store_mode: str | None = None,
 ) -> EvalReport:
-    """Run the full dual-namespace retrieval eval and return its report."""
+    """Run the full dual-namespace retrieval eval and return its report.
+
+    ``chunker`` defaults to ``HeadingAwareChunker()``. Callers that run the
+    live CLI path (``run_live_eval`` / ``python -m evals.retrieval``) resolve
+    the chunker from ``Settings.ingestion.chunking`` before calling here.
+    """
     cfg = config if config is not None else RetrievalEvalConfig()
-    active_chunker: Chunker = chunker if chunker is not None else FixedSizeChunker()
+    active_chunker: Chunker = chunker if chunker is not None else HeadingAwareChunker()
     active_retriever_factory = (
         retriever_factory if retriever_factory is not None else DenseRetriever
     )
@@ -306,6 +334,8 @@ async def run_retrieval_eval(
         chunker=_chunker_name(active_chunker),
         chunk_size=_chunk_config_value(active_chunker, "chunk_size"),
         chunk_overlap=_chunk_config_value(active_chunker, "chunk_overlap"),
+        include_heading_context=_include_heading_context_value(active_chunker),
+        chunker_identity=_chunker_identity_value(active_chunker),
         ks=cfg.ks,
         section_overlap_threshold=cfg.section_overlap_threshold,
         fixtures_root=cfg.fixtures_root,
