@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING, Any
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 
-from felops.adapters.connector import BackendCatalogClient, BackendConnector
+from felops.adapters.connector import (
+    BackendCatalogClient,
+    BackendConnector,
+    BackendWebhookSender,
+)
 from felops.adapters.embedding import TeiEmbeddingModel
 from felops.adapters.ingestion.chunker import FixedSizeChunker
 from felops.adapters.ingestion.fetcher import HttpSourceFetcher
@@ -67,6 +71,7 @@ class Container:
     vector_store: VectorStore | None = None
     connector: Connector | None = None
     catalog_source: CatalogSource | None = None
+    event_sender: EventSender | None = None
     ingestion: IngestionPipeline | None = None
     knowledge_sources: KnowledgeSourceService | None = None
     tool_registry: ToolRegistryPort | None = None
@@ -225,7 +230,7 @@ def init_container(
         resolved_settings.backend.to_backend_connector_config(
             ai_identity_token=resolved_settings.auth.ai_identity_token,
         )
-        if (connector is None or catalog_source is None)
+        if (connector is None or catalog_source is None or event_sender is None)
         and resolved_settings.backend.url is not None
         else None
     )
@@ -316,6 +321,20 @@ def init_container(
         catalog_source
         if catalog_source is not None
         else (BackendCatalogClient(connector_config) if connector_config else None)
+    )
+    resolved_event_sender = (
+        event_sender
+        if event_sender is not None
+        else (
+            BackendWebhookSender(
+                connector_config,
+                timeout=resolved_settings.backend.webhook_timeout,
+                max_attempts=resolved_settings.backend.webhook_max_attempts,
+                retry_interval=resolved_settings.backend.webhook_retry_interval,
+            )
+            if connector_config
+            else None
+        )
     )
 
     resolved_policy = policy_evaluator
@@ -485,7 +504,7 @@ def init_container(
             jobs=resolved_jobs,
             vector_store=resolved_vector_store,
             image_store=resolved_image_store,
-            sender=event_sender,
+            sender=resolved_event_sender,
         )
 
     return Container(
@@ -500,12 +519,14 @@ def init_container(
             # checkpointed effective_tools stay empty in RAG-only mode.
             tool_registry=resolved_tool_registry if tools_wired else None,
             jobs=resolved_jobs,
+            event_sender=resolved_event_sender,
         ),
         event_bus=resolved_event_bus,
         embedding=resolved_embedding,
         vector_store=resolved_vector_store,
         connector=resolved_connector,
         catalog_source=resolved_catalog_source,
+        event_sender=resolved_event_sender,
         ingestion=ingestion,
         knowledge_sources=knowledge_sources,
         tool_registry=resolved_tool_registry,

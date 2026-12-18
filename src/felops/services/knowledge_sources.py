@@ -478,7 +478,6 @@ class KnowledgeSourceService:
                 raise SourceNotFound(source.workspace_id, source.source_id)
             record = updated
 
-        await self._emit_status(record)
         self._spawn_task(
             record=record,
             source=source,
@@ -538,7 +537,6 @@ class KnowledgeSourceService:
         if updated is None:
             await self._fail_job_best_effort(ctx, job_id, error=CANCELLED_ERROR)
             raise SourceNotFound(source.workspace_id, source.source_id)
-        await self._emit_status(updated)
         self._spawn_task(
             record=updated,
             source=source,
@@ -722,6 +720,9 @@ class KnowledgeSourceService:
                         job_id,
                     )
                     return
+                latest = await self._repository.get(record.workspace_id, record.source_id)
+                if latest is not None and latest.job_id == job_id:
+                    await self._emit_status(latest)
                 try:
                     result = await self._pipeline.ingest(
                         source,

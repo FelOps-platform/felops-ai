@@ -47,6 +47,7 @@ from felops.services.policy import PolicyEngine
 from felops.services.tool_registry import ToolRegistry, load_subagent_specs
 from tests.fakes.jobs import InMemoryJobRepository
 from tests.fakes.scripted_llm import ScriptedLLM, answer_step, tool_step
+from tests.fakes.webhooks import FakeWebhookSender
 
 _ROOT = Path(__file__).resolve().parents[3]
 _CATALOG = _ROOT / "fixtures" / "catalog" / "catalog.json"
@@ -193,12 +194,14 @@ def _service(
     reg: ToolRegistry | None = None,
     jobs: InMemoryJobRepository | None = None,
     event_bus: EventBus | None = None,
+    event_sender: Any = None,
 ) -> MessageService:
     return MessageService(
         graph,
         event_bus=event_bus if event_bus is not None else EventBus(),
         tool_registry=reg,
         jobs=jobs if jobs is not None else InMemoryJobRepository(),
+        event_sender=event_sender,
     )
 
 
@@ -310,6 +313,40 @@ async def test_approved_resume_executes_once_with_approver_attribution_and_event
     finals = [e for e in events if e.type == EventType.MESSAGE_FINAL]
     assert finals[-1].job_id == resume_job.job_id
     assert "INV-2210" in finals[-1].data["text"]
+
+
+@pytest.mark.asyncio
+async def test_resume_sends_approval_required_once_and_completion_only_for_resume_job() -> None:
+    llm = ScriptedLLM(
+        [
+            tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-1"),
+            answer_step("Invoice INV-2210 has been sent."),
+        ]
+    )
+    graph, reg, _conn, _exec = _build_graph(llm, clock=_MutableClock())
+    sender = FakeWebhookSender()
+    service = _service(graph, reg=reg, event_sender=sender)
+    paused_job = await _submit_pause(service)
+    assert paused_job.status is JobStatus.WAITING_APPROVAL
+    assert paused_job.approval_id is not None
+    assert [e.type for e in sender.envelopes] == [EventType.APPROVAL_REQUIRED]
+    assert sender.envelopes[0].job_id == paused_job.job_id
+    assert sender.envelopes[0].data["approval_id"] == paused_job.approval_id
+
+    resume_job = await service.resume_approval(_command(paused_job.approval_id))
+    await _drain(service)
+
+    stored_paused = await service.get_job(
+        WorkspaceContext(workspace_id="ws-1"), paused_job.job_id
+    )
+    assert stored_paused is not None and stored_paused.status is JobStatus.DONE
+    completed = [e for e in sender.envelopes if e.type is EventType.JOB_COMPLETED]
+    assert len(completed) == 1
+    assert completed[0].job_id == resume_job.job_id
+    assert completed[0].data == {"status": "done"}
+    assert all(e.job_id != paused_job.job_id for e in completed)
+    approval_events = [e for e in sender.envelopes if e.type is EventType.APPROVAL_REQUIRED]
+    assert len(approval_events) == 1
 
 
 @pytest.mark.asyncio

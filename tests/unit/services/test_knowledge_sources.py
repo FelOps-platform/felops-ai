@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from itertools import count
 
 import pytest
@@ -145,6 +146,80 @@ async def test_text_source_becomes_ready_and_records_job():
         "chunks": 3,
         "error": None,
     }
+
+
+@pytest.mark.parametrize("operation", ["submit", "retry"])
+async def test_processing_webhook_does_not_block_submit_or_retry(operation: str):
+    class _SlowProcessingSender:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.events = []
+
+        async def send(self, event):
+            if event.data["status"] == "processing":
+                self.started.set()
+                await asyncio.sleep(1.55)
+            self.events.append(event)
+
+    pipeline = (
+        FakePipeline(error_code=IngestionErrorCode.FETCH_FAILED)
+        if operation == "retry"
+        else FakePipeline()
+    )
+    service = make_service(pipeline)
+    source_id = "901" if operation == "retry" else "900"
+    if operation == "retry":
+        failed = await submit(service, source_id=source_id)
+        assert (await finished(service, "w1", failed.source_id)).status is IngestionStatus.FAILED
+        service._pipeline = FakePipeline()
+
+    sender = _SlowProcessingSender()
+    service._sender = sender
+    started_at = time.monotonic()
+    if operation == "retry":
+        record = await service.retry(
+            workspace_id="w1", source_id=source_id, ref="updated content"
+        )
+    else:
+        record = await submit(service, source_id=source_id)
+    elapsed = time.monotonic() - started_at
+
+    assert elapsed < 0.5
+    assert record.status is IngestionStatus.PROCESSING
+    await asyncio.wait_for(sender.started.wait(), timeout=1)
+    ready = await finished(service, "w1", source_id)
+    assert ready.status is IngestionStatus.READY
+    assert [event.data["status"] for event in sender.events] == ["processing", "ready"]
+
+
+async def test_cancelling_submit_does_not_cancel_background_processing_webhook():
+    class _BlockingSender:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.events = []
+
+        async def send(self, event):
+            if event.data["status"] == "processing":
+                self.started.set()
+                await self.release.wait()
+            self.events.append(event)
+
+    sender = _BlockingSender()
+    service = make_service(FakePipeline(), sender=sender)
+    request = asyncio.create_task(submit(service, source_id="902"))
+
+    await asyncio.wait_for(sender.started.wait(), timeout=1)
+    assert request.done()
+    request.cancel()
+    record = await request
+    assert record.status is IngestionStatus.PROCESSING
+    assert service._tasks
+    sender.release.set()
+
+    ready = await finished(service, "w1", record.source_id)
+    assert ready.status is IngestionStatus.READY
+    assert [event.data["status"] for event in sender.events] == ["processing", "ready"]
 
 
 async def test_failed_pipeline_result_is_stored_with_its_code_and_job_error():
@@ -1302,3 +1377,45 @@ async def test_first_attempt_partial_upsert_rollback_and_service_cleanup_failure
     await service.delete(workspace_id="w1", source_id="102")
     assert await service.get("w1", "102") is None
     assert store._data.get(("w1", "12", "102"), {}) == {}
+
+
+async def test_mock_backend_sink_receives_ingestion_status_webhook():
+    import httpx
+    from mocks.mock_backend.app import MockBackendConfig, create_app
+
+    from felops.adapters.connector import BackendConnectorConfig, BackendWebhookSender
+
+    mock_app = create_app(MockBackendConfig(ai_identity_token="dev-ai-token"))
+    transport = httpx.ASGITransport(app=mock_app)
+    pipeline = FakePipeline(chunks=4)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://mock-backend"
+    ) as http_client:
+        sender = BackendWebhookSender(
+            BackendConnectorConfig(
+                url="http://mock-backend", ai_identity_token="dev-ai-token"
+            ),
+            client=http_client,
+        )
+        service = make_service(pipeline, sender=sender)
+        submitted = await submit(service, workspace_id="3", agent_id="12", source_id="99")
+        done = await finished(service, "3", "99")
+        if service._tasks:
+            await asyncio.gather(*list(service._tasks.values()))
+
+    assert done.status is IngestionStatus.READY
+    events = mock_app.state.mock_backend.list_webhooks("ingestion.status")
+    assert len(events) == 2
+    assert [event["data"]["status"] for event in events] == ["processing", "ready"]
+    ready = events[-1]
+    assert ready["workspace_id"] == 3
+    assert ready["agent_id"] == 12
+    assert ready["conversation_id"] is None
+    assert ready["job_id"] == submitted.job_id
+    assert ready["data"] == {
+        "source_id": 99,
+        "agent_id": 12,
+        "status": "ready",
+        "chunks": 4,
+        "error": None,
+    }
