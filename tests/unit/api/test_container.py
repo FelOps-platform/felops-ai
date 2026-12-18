@@ -1,5 +1,6 @@
 """Unit tests for app/container.py and api/deps.py dependencies."""
 
+import logging
 import os
 import subprocess
 import sys
@@ -1893,3 +1894,51 @@ def test_init_container_uses_explicit_ledger_and_wires_executor(
     assert isinstance(container.executor, Executor)
     assert container.executor._ledger is custom_ledger
     assert captured["tool_executor"] is container.executor
+
+
+def test_init_container_wires_backend_webhook_timeout_into_event_sender(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    container = init_container(
+        settings=Settings(
+            _env_file=None,
+            backend={"url": "http://mock-backend:8080", "webhook_timeout": 10.0},
+            auth={"ai_identity_token": "dev_ai_token"},
+        )
+    )
+
+    assert isinstance(container.event_sender, BackendWebhookSender)
+    assert container.event_sender._attempt_timeout == 10.0
+
+
+def test_configure_logging_sets_info_and_adds_handler_only_when_unconfigured() -> None:
+    import felops.api.main as main_module
+
+    felops_logger = logging.getLogger("felops")
+    root_logger = logging.getLogger()
+    orig_level = felops_logger.level
+    orig_felops_handlers = list(felops_logger.handlers)
+    orig_root_handlers = list(root_logger.handlers)
+    try:
+        felops_logger.setLevel(logging.NOTSET)
+        felops_logger.handlers.clear()
+        root_logger.handlers.clear()
+
+        main_module._configure_logging()
+
+        assert felops_logger.level == logging.INFO
+        assert len(felops_logger.handlers) == 1
+        assert isinstance(felops_logger.handlers[0], logging.StreamHandler)
+
+        # Calling again or when root already has handlers does not attach duplicate handlers.
+        main_module._configure_logging()
+        assert len(felops_logger.handlers) == 1
+
+        felops_logger.handlers.clear()
+        root_logger.addHandler(logging.NullHandler())
+        main_module._configure_logging()
+        assert felops_logger.handlers == []
+    finally:
+        felops_logger.setLevel(orig_level)
+        felops_logger.handlers[:] = orig_felops_handlers
+        root_logger.handlers[:] = orig_root_handlers

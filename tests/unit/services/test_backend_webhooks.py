@@ -179,7 +179,7 @@ async def test_silent_done_sends_job_completed_webhook_without_sse_event() -> No
     assert len(sender.envelopes) == 1
     envelope = sender.envelopes[0]
     assert envelope.type is EventType.JOB_COMPLETED
-    assert envelope.seq == 0
+    assert envelope.seq >= 1
     assert envelope.event_id
     assert envelope.workspace_id == "ws-1"
     assert envelope.agent_id == "agent-1"
@@ -187,6 +187,30 @@ async def test_silent_done_sends_job_completed_webhook_without_sse_event() -> No
     assert envelope.conversation_id == "conv-1"
     assert envelope.job_id == job.job_id
     assert envelope.data == {"status": "done"}
+
+
+async def test_silent_turn_after_active_turn_keeps_sequence_monotonic() -> None:
+    final = TraceEvent(event_type=EventType.MESSAGE_FINAL.value, data={"text": "Active."})
+    sender = FakeWebhookSender()
+    service = MessageService(
+        _make_graph(_stream_updates({"responder": {"execution_trace": [final]}})),
+        event_sender=sender,
+    )
+
+    active_job = await _submit(service, MagicMock(), idempotency_key="active-turn")
+    await _drain(service)
+    active_completion = sender.envelopes[-1]
+    assert active_completion.type is EventType.JOB_COMPLETED
+
+    service._graph = _make_graph()
+    silent_job = await _submit(service, MagicMock(), idempotency_key="silent-turn")
+    await _drain(service)
+
+    silent_completion = sender.envelopes[-1]
+    assert active_job.status is JobStatus.DONE
+    assert silent_job.status is JobStatus.DONE
+    assert active_completion.seq >= 1
+    assert silent_completion.seq > active_completion.seq
 
 
 async def test_failed_job_sends_failed_job_completed_webhook_after_transition() -> None:
@@ -213,7 +237,7 @@ async def test_failed_job_sends_failed_job_completed_webhook_after_transition() 
     assert len(sender.envelopes) == 1
     envelope = sender.envelopes[0]
     assert envelope.type is EventType.JOB_COMPLETED
-    assert envelope.seq == 0
+    assert envelope.seq >= 1
     assert envelope.job_id == job.job_id
     assert envelope.data == {"status": "failed", "error": "internal_error"}
 
@@ -286,6 +310,7 @@ async def test_cancelled_job_sends_failed_job_completed_webhook() -> None:
     assert len(sender.envelopes) == 1
     envelope = sender.envelopes[0]
     assert envelope.type is EventType.JOB_COMPLETED
+    assert envelope.seq >= 1
     assert envelope.job_id == job.job_id
     assert envelope.data == {"status": "failed", "error": "cancelled"}
 
@@ -417,8 +442,141 @@ async def test_done_webhook_falls_back_when_event_bus_publish_fails(
     assert job.status is JobStatus.DONE
     assert len(sender.envelopes) == 1
     assert sender.envelopes[0].type is EventType.JOB_COMPLETED
-    assert sender.envelopes[0].seq == 0
+    assert sender.envelopes[0].seq >= 1
     assert sender.envelopes[0].data == {"status": "done"}
+
+
+async def test_fallback_sequence_is_zero_when_next_seq_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = _make_graph()
+    sender = FakeWebhookSender()
+    service = MessageService(graph, event_sender=sender)
+
+    def _fail_next_seq(workspace_id: str, conversation_id: str) -> int:
+        raise RuntimeError("sequence allocator unavailable")
+
+    monkeypatch.setattr(service.event_bus, "next_seq", _fail_next_seq)
+    job = await _submit(service, graph, channel="whatsapp")
+    await _drain(service)
+
+    assert job.status is JobStatus.DONE
+    assert len(sender.envelopes) == 1
+    assert sender.envelopes[0].seq == 0
+
+
+async def test_approval_required_falls_back_when_event_bus_publish_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    approval_ev = TraceEvent(
+        event_type=EventType.APPROVAL_REQUIRED.value,
+        data={"approval_id": "apr_bus_down"},
+    )
+    graph = _make_graph(
+        _stream_updates(
+            {"approval_request": {"execution_trace": [approval_ev]}},
+            {"__interrupt__": (Interrupt(value={"approval_id": "apr_bus_down"}, id="int-1"),)},
+        )
+    )
+    sender = FakeWebhookSender()
+    service = MessageService(graph, event_sender=sender)
+    orig_publish = service.event_bus.publish
+
+    def _fail_approval_publish(**kwargs):
+        if kwargs["event_type"] is EventType.APPROVAL_REQUIRED:
+            raise RuntimeError("bus down")
+        return orig_publish(**kwargs)
+
+    monkeypatch.setattr(service.event_bus, "publish", _fail_approval_publish)
+    job = await _submit(service, graph)
+    await _drain(service)
+
+    assert job.status is JobStatus.WAITING_APPROVAL
+    assert len(sender.envelopes) == 1
+    assert sender.envelopes[0].type is EventType.APPROVAL_REQUIRED
+    assert sender.envelopes[0].seq >= 1
+    assert sender.envelopes[0].data == approval_ev.data
+
+
+async def test_cancelling_inflight_approval_webhook_retries_same_event_id() -> None:
+    approval_ev = TraceEvent(
+        event_type=EventType.APPROVAL_REQUIRED.value,
+        data={"approval_id": "apr_retry_webhook"},
+    )
+    graph = _make_graph(
+        _stream_updates(
+            {"approval_request": {"execution_trace": [approval_ev]}},
+            {
+                "__interrupt__": (
+                    Interrupt(value={"approval_id": "apr_retry_webhook"}, id="int-1"),
+                )
+            },
+        )
+    )
+
+    class _RetryAfterCancellationSender:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.attempts: list[EventEnvelope] = []
+            self.delivered: list[EventEnvelope] = []
+
+        async def send(self, envelope: EventEnvelope) -> bool:
+            self.attempts.append(envelope)
+            if len(self.attempts) == 1:
+                self.started.set()
+                await asyncio.Event().wait()
+            self.delivered.append(envelope)
+            return True
+
+    sender = _RetryAfterCancellationSender()
+    service = MessageService(graph, event_sender=sender)
+    job = await _submit(service, graph)
+    await asyncio.wait_for(sender.started.wait(), timeout=1)
+    task = service._tasks_by_job[("ws-1", job.job_id)]
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert job.status is JobStatus.WAITING_APPROVAL
+    assert len(sender.attempts) == 2
+    assert len(sender.delivered) == 1
+    assert sender.attempts[0].event_id == sender.attempts[1].event_id
+    assert sender.delivered[0].event_id == sender.attempts[0].event_id
+
+
+async def test_cancelling_inflight_done_webhook_retries_same_event_id_and_status() -> None:
+    final = TraceEvent(event_type=EventType.MESSAGE_FINAL.value, data={"text": "Done."})
+    graph = _make_graph(_stream_updates({"responder": {"execution_trace": [final]}}))
+
+    class _RetryAfterCancellationSender:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.attempts: list[EventEnvelope] = []
+            self.delivered: list[EventEnvelope] = []
+
+        async def send(self, envelope: EventEnvelope) -> bool:
+            self.attempts.append(envelope)
+            if len(self.attempts) == 1:
+                self.started.set()
+                await asyncio.Event().wait()
+            self.delivered.append(envelope)
+            return True
+
+    sender = _RetryAfterCancellationSender()
+    service = MessageService(graph, event_sender=sender)
+    job = await _submit(service, graph)
+    await asyncio.wait_for(sender.started.wait(), timeout=1)
+    task = service._tasks_by_job[("ws-1", job.job_id)]
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert job.status is JobStatus.DONE
+    assert len(sender.attempts) == 2
+    assert len(sender.delivered) == 1
+    assert sender.attempts[0].type is EventType.JOB_COMPLETED
+    assert sender.attempts[1].type is EventType.JOB_COMPLETED
+    assert sender.attempts[0].data == {"status": "done"}
+    assert sender.attempts[0].event_id == sender.attempts[1].event_id
+    assert sender.delivered[0].event_id == sender.attempts[0].event_id
 
 
 async def test_cancellation_approval_flush_is_bounded_when_sender_hangs() -> None:

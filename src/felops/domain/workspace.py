@@ -108,7 +108,10 @@ def to_wire_id(value: str) -> int | str:
         and stripped.isdigit()
         and (stripped == "0" or not stripped.startswith("0"))
     ):
-        return int(stripped)
+        try:
+            return int(stripped)
+        except ValueError:
+            return stripped
     return stripped
 
 

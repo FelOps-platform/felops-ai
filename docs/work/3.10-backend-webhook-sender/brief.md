@@ -60,20 +60,24 @@ validated envelopes the API and SSE surfaces already produce.
 
 - [x] **AC-1 (`job.completed` terminal outcomes):** Every job that transitions to a terminal status
   emits exactly one `job.completed` webhook after the transition persists: `data={"status": "done"}`
-  for `done` (including silent runs with no SSE `job.completed` event, using a `seq=0` fallback
-  envelope) and `data={"status": "failed", "error": "<sanitized code>"}` for `failed`
+  for `done` (including silent runs with no SSE `job.completed` event, allocating monotonic
+  sequence numbers via `EventBus.next_seq()` with `seq=0` fallback only when `EventBus` is
+  unavailable) and `data={"status": "failed", "error": "<sanitized code>"}` for `failed`
   (`internal_error` or `cancelled`). A failed/denied DB transition suppresses the webhook, and
   pausing for approval emits no `job.completed` webhook.
 - [x] **AC-2 (Approval pause webhook):** On a LangGraph approval interrupt, the `approval.required`
   webhook is sent only after `waiting_approval` and `approval_id` are stored and after the
-  `approval.required` SSE event is published, and its envelope matches the SSE envelope (or a
-  `seq=0` fallback when the bus publish fails) with data keys `approval_id`, `action`,
-  `integration`, `params`, `params_hash`, `effect_summary`, and `expires_at`.
+  `approval.required` SSE event is published, reusing its monotonic `EventBus` envelope (or
+  allocating via `EventBus.next_seq()`, falling back to `seq=0` only when `EventBus` is
+  unavailable) with data keys `approval_id`, `action`, `integration`, `params`, `params_hash`,
+  `effect_summary`, and `expires_at`.
 - [x] **AC-3 (Ingestion status webhook):** `KnowledgeSourceService` (Task `3.11`) emits
-  `ingestion.status` (`processing`, `ready`, `failed`) through `EventSender` with integer
-  `source_id` and `agent_id`, `status`, `chunks`, `error` (nullable error code), envelope `seq=0`,
-  default `sub_agent_id`, `conversation_id` serialized as `null`, and the ingest `job_id` (blank ->
-  `null`); cancellation or deleted/superseded source during ingestion sends none.
+  `ingestion.status` (`processing` asynchronously from the background ingestion task `_run()` so
+  `POST /knowledge-sources` (`202`) never blocks on webhook retries, plus terminal `ready` /
+  `failed`) through `EventSender` with integer `source_id` and `agent_id`, `status`, `chunks`,
+  `error` (nullable error code), monotonic/fallback envelope `seq`, default `sub_agent_id`,
+  `conversation_id` serialized as `null`, and the ingest `job_id` (blank -> `null`); cancellation
+  or deleted/superseded source during ingestion sends none.
 - [x] **AC-4 (Contract §2/§9 transport):** The Backend webhook sender posts to
   `{BACKEND__URL}/webhooks/ai` with `Authorization: Bearer <AUTH__AI_IDENTITY_TOKEN>`, treats any
   `2xx` as success, sends the Contract §9 envelope with numeric IDs coerced to integers and blank
@@ -91,9 +95,9 @@ validated envelopes the API and SSE surfaces already produce.
   webhooks produced through the sender, and sender exceptions or failures never change job status,
   SSE history, approval pause persistence, or stored ingestion results.
 - [x] **AC-7 (Interfaces, layers and docs):** The `EventSender` port lives in `ports/events.py`
-  using only `domain/` types, the adapter lives in `adapters/connector/`, all `import-linter`
-  contracts pass, and the work record, plan, and `docs/project-context.md` reflect the delivered
-  state and the Backend handler coordination note.
+  using only `domain/` types, the adapter lives in `adapters/connector/`, and the work record, plan,
+  and `docs/project-context.md` reflect the delivered state and the Backend handler coordination
+  note.
 
 ## References
 

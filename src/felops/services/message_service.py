@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 # Sanitized values stored in Job.error. Never store str(exc): it can leak secrets.
 ERROR_INTERNAL = "internal_error"
 ERROR_CANCELLED = "cancelled"
+_CANCELLATION_WEBHOOK_TIMEOUT_SECONDS = 1.5
 _TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (TimeoutError, ConnectionError)
 
 
@@ -182,9 +183,16 @@ def _fallback_envelope(
     event_type: EventType,
     data: dict[str, Any],
     sub_agent_id: str = DEFAULT_SUB_AGENT_ID,
+    event_bus: EventBus | None = None,
 ) -> EventEnvelope:
+    seq = 0
+    if event_bus is not None and job.conversation_id.strip():
+        try:
+            seq = event_bus.next_seq(job.workspace_id, job.conversation_id)
+        except Exception:
+            pass
     return EventEnvelope(
-        seq=0,
+        seq=seq,
         type=event_type,
         workspace_id=job.workspace_id,
         agent_id=job.agent_id,
@@ -309,9 +317,11 @@ async def run_graph_job(
     paused_approval_id: str | None = None
     pending_approval_id: str | None = None
     buffered_approval_events: list[TraceEvent] = []
+    pending_approval_webhook: EventEnvelope | None = None
+    pending_terminal_webhook: EventEnvelope | None = None
 
     async def _flush_buffered() -> None:
-        nonlocal final_published
+        nonlocal final_published, pending_approval_webhook
         if not buffered_approval_events:
             return
         approval_envelope: EventEnvelope | None = None
@@ -341,11 +351,14 @@ async def run_graph_job(
                         EventType.APPROVAL_REQUIRED,
                         dict(trace_event.data),
                         sub_agent_id,
+                        event_bus=event_bus,
                     )
                 )
         buffered_approval_events.clear()
         if approval_envelope is not None:
-            await _send_webhook(event_sender, approval_envelope)
+            pending_approval_webhook = approval_envelope
+            await _send_webhook(event_sender, pending_approval_webhook)
+            pending_approval_webhook = None
 
     async def _enter_waiting_approval(approval_id: str) -> None:
         nonlocal paused_approval_id, pending_approval_id
@@ -474,15 +487,34 @@ async def run_graph_job(
                 )
             else:
                 envelope = None
-            await _send_webhook(
-                event_sender,
-                envelope
-                or _fallback_envelope(
-                    job, EventType.JOB_COMPLETED, completion_data, sub_agent_id
-                ),
+            pending_terminal_webhook = envelope or _fallback_envelope(
+                job,
+                EventType.JOB_COMPLETED,
+                completion_data,
+                sub_agent_id,
+                event_bus=event_bus,
             )
+            await _send_webhook(event_sender, pending_terminal_webhook)
+            pending_terminal_webhook = None
         logger.info("Job %s completed with status=%s.", job.job_id, job.status.value)
     except asyncio.CancelledError:
+        if (
+            job.status in {JobStatus.DONE, JobStatus.FAILED}
+            and pending_terminal_webhook is not None
+        ):
+            try:
+                await asyncio.wait_for(
+                    _send_webhook(event_sender, pending_terminal_webhook),
+                    timeout=_CANCELLATION_WEBHOOK_TIMEOUT_SECONDS,
+                )
+                pending_terminal_webhook = None
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "Cancellation completion webhook for job %s failed.", job.job_id
+                )
+            raise
         target_approval_id = paused_approval_id or pending_approval_id
         if target_approval_id is None and job.status is not JobStatus.WAITING_APPROVAL:
             try:
@@ -522,7 +554,26 @@ async def run_graph_job(
                     )
             if job.status is JobStatus.WAITING_APPROVAL and buffered_approval_events:
                 try:
-                    await asyncio.wait_for(_flush_buffered(), timeout=1.0)
+                    await asyncio.wait_for(
+                        _flush_buffered(),
+                        timeout=_CANCELLATION_WEBHOOK_TIMEOUT_SECONDS,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Cancellation approval webhook for job %s failed.", job.job_id
+                    )
+            elif (
+                job.status is JobStatus.WAITING_APPROVAL
+                and pending_approval_webhook is not None
+            ):
+                try:
+                    await asyncio.wait_for(
+                        _send_webhook(event_sender, pending_approval_webhook),
+                        timeout=_CANCELLATION_WEBHOOK_TIMEOUT_SECONDS,
+                    )
+                    pending_approval_webhook = None
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -547,9 +598,10 @@ async def run_graph_job(
                             EventType.JOB_COMPLETED,
                             {"status": JobStatus.FAILED.value, "error": ERROR_CANCELLED},
                             sub_agent_id,
+                            event_bus=event_bus,
                         ),
                     ),
-                    timeout=1.0,
+                    timeout=_CANCELLATION_WEBHOOK_TIMEOUT_SECONDS,
                 )
             except asyncio.CancelledError:
                 raise
@@ -583,15 +635,31 @@ async def run_graph_job(
                 sub_agent_id,
             )
             if failed_transitioned:
-                await _send_webhook(
-                    event_sender,
-                    _fallback_envelope(
-                        job,
-                        EventType.JOB_COMPLETED,
-                        {"status": JobStatus.FAILED.value, "error": ERROR_INTERNAL},
-                        sub_agent_id,
-                    ),
+                pending_terminal_webhook = _fallback_envelope(
+                    job,
+                    EventType.JOB_COMPLETED,
+                    {"status": JobStatus.FAILED.value, "error": ERROR_INTERNAL},
+                    sub_agent_id,
+                    event_bus=event_bus,
                 )
+                try:
+                    await _send_webhook(event_sender, pending_terminal_webhook)
+                    pending_terminal_webhook = None
+                except asyncio.CancelledError:
+                    try:
+                        await asyncio.wait_for(
+                            _send_webhook(event_sender, pending_terminal_webhook),
+                            timeout=_CANCELLATION_WEBHOOK_TIMEOUT_SECONDS,
+                        )
+                        pending_terminal_webhook = None
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.warning(
+                            "Cancellation completion webhook for job %s failed.",
+                            job.job_id,
+                        )
+                    raise
 
 
 @dataclass(frozen=True)
@@ -1074,7 +1142,11 @@ class MessageService:
         *,
         error: str,
     ) -> None:
-        """Mark a resume job failed when it cannot reach ``run_graph_job``."""
+        """Mark an unstarted resume job failed without a completion webhook.
+
+        Pre-202 resume setup aborts intentionally emit no ``job.completed``
+        webhook because the resume ``job_id`` was not returned to the Backend.
+        """
         try:
             await asyncio.shield(
                 self._transition_job(ctx, job, JobStatus.FAILED, error=error)

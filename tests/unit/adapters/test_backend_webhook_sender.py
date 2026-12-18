@@ -89,16 +89,29 @@ def test_rejects_invalid_retry_interval(bad_interval: Any) -> None:
         BackendWebhookSender(_config(), retry_interval=bad_interval)
 
 
-@pytest.mark.parametrize("bad_timeout", [0, -1, math.nan, math.inf, True, False])
+@pytest.mark.parametrize("bad_timeout", [0, -1, 31.0, math.nan, math.inf, True, False])
 def test_rejects_invalid_timeout(bad_timeout: Any) -> None:
     with pytest.raises(ValueError, match="timeout"):
         BackendWebhookSender(_config(), timeout=bad_timeout)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://backend.example/api?env=1",
+        "https://backend.example/api#frag",
+    ],
+)
+def test_backend_connector_config_rejects_query_or_fragment(bad_url: str) -> None:
+    with pytest.raises(ValueError, match="query parameters or fragments"):
+        BackendConnectorConfig(url=bad_url, ai_identity_token=_AI_TOKEN)
 
 
 def test_default_attempt_timeout_matches_three_second_cap() -> None:
     assert BackendWebhookSender(_config(timeout=10.0))._attempt_timeout == 3.0
     assert BackendWebhookSender(_config(timeout=1.5))._attempt_timeout == 1.5
     assert BackendWebhookSender(_config(timeout=10.0), timeout=0.5)._attempt_timeout == 0.5
+    assert BackendWebhookSender(_config(timeout=10.0), timeout=30.0)._attempt_timeout == 30.0
 
 
 @pytest.mark.asyncio
@@ -215,6 +228,45 @@ async def test_retryable_statuses_return_false_after_exhausting_attempts() -> No
 
     assert attempts == 3
     assert delays == [0.1, 0.2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retry_after", "expected_delay"),
+    [
+        ("1", 1.0),
+        ("30", 5.0),
+        ("Wed, 21 Oct 2026 07:28:00 GMT", 0.25),
+        ("invalid", 0.25),
+        ("-2", 0.25),
+    ],
+)
+async def test_429_honors_bounded_retry_after_and_falls_back_to_backoff(
+    retry_after: str,
+    expected_delay: float,
+) -> None:
+    attempts = 0
+    delays, sleep = _recording_sleep()
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": retry_after})
+        return httpx.Response(202, json={"received": True, "duplicate": False})
+
+    async with _stub_client(handler) as http_client:
+        sender = BackendWebhookSender(
+            _config(),
+            client=http_client,
+            sleep=sleep,
+            max_attempts=2,
+            retry_interval=0.25,
+        )
+        assert await sender.send(_event()) is True
+
+    assert attempts == 2
+    assert delays == [expected_delay]
 
 
 @pytest.mark.asyncio

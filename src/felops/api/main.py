@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 
@@ -15,8 +16,19 @@ from felops.app.container import init_container, startup_container
 from felops.services.catalog_sync import sync_catalog_on_startup
 
 
+def _configure_logging() -> None:
+    felops_logger = logging.getLogger("felops")
+    if felops_logger.level == logging.NOTSET:
+        felops_logger.setLevel(logging.INFO)
+    if not felops_logger.handlers and not logging.getLogger().handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s: [%(name)s] %(message)s"))
+        felops_logger.addHandler(handler)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    _configure_logging()
     container = init_container()
     app.state.container = container
     app.state.graph = container.graph

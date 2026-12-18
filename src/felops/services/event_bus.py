@@ -81,6 +81,16 @@ class EventBus:
             self._evicted_seq_floor = max(self._evicted_seq_floor, self._seq.pop(key))
             self._history.pop(key, None)
 
+    def next_seq(self, workspace_id: str, conversation_id: str) -> int:
+        """Allocate the next sequence without publishing or retaining an event."""
+        key = (workspace_id, conversation_id)
+        seq = self._seq.get(key, self._evicted_seq_floor) + 1
+        self._seq[key] = seq
+        self._seq.move_to_end(key)
+        if len(self._seq) > self._max_conversations:
+            self._evict_idle_conversations(keep=key)
+        return seq
+
     def publish(
         self,
         *,
@@ -110,10 +120,19 @@ class EventBus:
         if self._closed:
             return envelope
 
-        self._seq[key] = seq
-        self._seq.move_to_end(key)
-        if len(self._seq) > self._max_conversations:
-            self._evict_idle_conversations(keep=key)
+        allocated_seq = self.next_seq(workspace_id, conversation_id)
+        if allocated_seq != seq:
+            envelope = EventEnvelope(
+                seq=allocated_seq,
+                type=event_type,
+                workspace_id=workspace_id,
+                agent_id=agent_id,
+                sub_agent_id=sub_agent_id,
+                conversation_id=conversation_id,
+                job_id=job_id,
+                data=copy.deepcopy(dict(data or {})),
+            )
+            envelope.model_dump_json()
 
         if event_type is not EventType.MESSAGE_DELTA:
             history = self._history.get(key)

@@ -485,7 +485,7 @@ class BackendSettings(BaseModel):
     timeout: float = Field(default=10.0, gt=0, allow_inf_nan=False)
     max_running_polls: int = Field(default=5, ge=0)
     running_poll_interval: float = Field(default=0.5, gt=0, allow_inf_nan=False)
-    webhook_timeout: float = Field(default=3.0, gt=0, allow_inf_nan=False)
+    webhook_timeout: float = Field(default=3.0, gt=0, le=30.0, allow_inf_nan=False)
     webhook_max_attempts: int = Field(default=3, ge=1)
     webhook_retry_interval: float = Field(default=0.25, ge=0, allow_inf_nan=False)
 

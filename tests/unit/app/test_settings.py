@@ -250,6 +250,8 @@ def test_backend_webhook_settings_accept_env_overrides_and_reject_invalid_values
     with pytest.raises(ValidationError):
         Settings(_env_file=None, backend={"webhook_timeout": 0})
     with pytest.raises(ValidationError):
+        Settings(_env_file=None, backend={"webhook_timeout": 31.0})
+    with pytest.raises(ValidationError):
         Settings(_env_file=None, backend={"webhook_max_attempts": 0})
     with pytest.raises(ValidationError):
         Settings(_env_file=None, backend={"webhook_retry_interval": -0.1})

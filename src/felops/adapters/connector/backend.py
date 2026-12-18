@@ -14,7 +14,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -38,6 +38,11 @@ class BackendConnectorConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.url, str) or not self.url.strip():
             raise ValueError("Backend connector url is required")
+        parsed = urlsplit(self.url.strip())
+        if parsed.query or parsed.fragment:
+            raise ValueError(
+                "Backend connector url must not contain query parameters or fragments"
+            )
         if not isinstance(self.ai_identity_token, str) or not self.ai_identity_token.strip():
             raise ValueError("Backend ai_identity_token is required")
         if self.timeout <= 0:

@@ -15,7 +15,9 @@ from felops.adapters.connector.backend import BackendConnectorConfig
 from felops.domain.events import EventEnvelope, serialize_webhook_payload
 
 logger = logging.getLogger(__name__)
-_MAX_ATTEMPT_TIMEOUT_SECONDS = 3.0
+_DEFAULT_ATTEMPT_TIMEOUT_SECONDS = 3.0
+_MAX_WEBHOOK_TIMEOUT_SECONDS = 30.0
+_MAX_RETRY_AFTER_SECONDS = 5.0
 
 
 class BackendWebhookSender:
@@ -42,15 +44,18 @@ class BackendWebhookSender:
             raise ValueError("retry_interval must be a finite number >= 0")
 
         if timeout is None:
-            resolved_timeout = min(config.timeout, _MAX_ATTEMPT_TIMEOUT_SECONDS)
+            resolved_timeout = min(config.timeout, _DEFAULT_ATTEMPT_TIMEOUT_SECONDS)
         else:
             if (
                 isinstance(timeout, bool)
                 or not isinstance(timeout, (int, float))
                 or not math.isfinite(timeout)
                 or timeout <= 0
+                or timeout > _MAX_WEBHOOK_TIMEOUT_SECONDS
             ):
-                raise ValueError("timeout must be a finite number > 0")
+                raise ValueError(
+                    f"timeout must be a finite number in (0, {_MAX_WEBHOOK_TIMEOUT_SECONDS}]"
+                )
             resolved_timeout = float(timeout)
 
         self._config = config
@@ -97,7 +102,7 @@ class BackendWebhookSender:
 
             if status in (408, 429) or status >= 500:
                 if attempt < self._max_attempts:
-                    await self._sleep(self._retry_interval * (2 ** (attempt - 1)))
+                    await self._sleep(_retry_delay(response, attempt, self._retry_interval))
                     continue
                 elapsed_ms = round((time.monotonic() - started) * 1000, 1)
                 _log_failure(
@@ -151,6 +156,22 @@ class BackendWebhookSender:
             json=payload,
             headers=self._headers(),
         )
+
+
+def _retry_delay(response: httpx.Response, attempt: int, retry_interval: float) -> float:
+    backoff = retry_interval * (2 ** (attempt - 1))
+    if response.status_code != 429:
+        return backoff
+    raw_retry_after = response.headers.get("Retry-After")
+    if raw_retry_after is None:
+        return backoff
+    try:
+        retry_after = float(raw_retry_after.strip())
+    except ValueError:
+        return backoff
+    if not math.isfinite(retry_after) or retry_after < 0:
+        return backoff
+    return max(backoff, min(retry_after, _MAX_RETRY_AFTER_SECONDS))
 
 
 def _log_success(

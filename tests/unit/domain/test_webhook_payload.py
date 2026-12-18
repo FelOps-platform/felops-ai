@@ -150,3 +150,33 @@ def test_serialize_webhook_payload_rejects_non_webhook_event_types() -> None:
     )
     with pytest.raises(ValueError, match="not a webhook event"):
         serialize_webhook_payload(envelope)
+
+
+def test_to_wire_id_and_serialize_webhook_payload_preserve_overlong_numeric_strings() -> None:
+    huge_id = "9" * 5000
+    assert to_wire_id(huge_id) == huge_id
+
+    envelope = EventEnvelope(
+        seq=1,
+        type=EventType.INGESTION_STATUS,
+        workspace_id=huge_id,
+        agent_id=huge_id,
+        conversation_id=huge_id,
+        job_id=huge_id,
+        data={
+            "source_id": huge_id,
+            "agent_id": huge_id,
+            "status": "ready",
+            "chunks": 1,
+            "error": None,
+        },
+    )
+
+    payload = serialize_webhook_payload(envelope)
+
+    assert payload["workspace_id"] == huge_id
+    assert payload["agent_id"] == huge_id
+    assert payload["conversation_id"] == huge_id
+    assert payload["job_id"] == huge_id
+    assert payload["data"]["source_id"] == huge_id
+    assert payload["data"]["agent_id"] == huge_id
