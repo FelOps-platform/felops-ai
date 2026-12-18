@@ -79,6 +79,9 @@ def test_loads_defaults_from_default_yaml() -> None:
     assert settings.backend.timeout == 10.0
     assert settings.backend.max_running_polls == 5
     assert settings.backend.running_poll_interval == 0.5
+    assert settings.backend.webhook_timeout == 3.0
+    assert settings.backend.webhook_max_attempts == 3
+    assert settings.backend.webhook_retry_interval == 0.25
     assert settings.tools.approval_ttl_seconds == 86_400.0
 
     assert settings.ingestion.fetch.max_pdf_bytes == 20_971_520
@@ -229,6 +232,29 @@ def test_litellm_config_rejects_missing_or_placeholder_provider(
 
     with pytest.raises(ValueError, match="llm.provider"):
         settings.llm.to_litellm_config()
+
+
+def test_backend_webhook_settings_accept_env_overrides_and_reject_invalid_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BACKEND__WEBHOOK_TIMEOUT", "1.5")
+    monkeypatch.setenv("BACKEND__WEBHOOK_MAX_ATTEMPTS", "4")
+    monkeypatch.setenv("BACKEND__WEBHOOK_RETRY_INTERVAL", "0")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.backend.webhook_timeout == 1.5
+    assert settings.backend.webhook_max_attempts == 4
+    assert settings.backend.webhook_retry_interval == 0.0
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, backend={"webhook_timeout": 0})
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, backend={"webhook_timeout": 31.0})
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, backend={"webhook_max_attempts": 0})
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, backend={"webhook_retry_interval": -0.1})
 
 
 def test_empty_env_preserves_yaml_defaults_and_whitespace_normalizes_to_none(

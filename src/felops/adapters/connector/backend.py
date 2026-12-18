@@ -14,12 +14,12 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
 from felops.domain.tools import SideEffectClass, ToolCallRequest, ToolError, ToolResult
-from felops.domain.workspace import WorkspaceContext
+from felops.domain.workspace import WorkspaceContext, to_wire_id
 
 logger = logging.getLogger(__name__)
 Sleeper = Callable[[float], Awaitable[None]]
@@ -38,6 +38,11 @@ class BackendConnectorConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.url, str) or not self.url.strip():
             raise ValueError("Backend connector url is required")
+        parsed = urlsplit(self.url.strip())
+        if parsed.query or parsed.fragment:
+            raise ValueError(
+                "Backend connector url must not contain query parameters or fragments"
+            )
         if not isinstance(self.ai_identity_token, str) or not self.ai_identity_token.strip():
             raise ValueError("Backend ai_identity_token is required")
         if self.timeout <= 0:
@@ -209,17 +214,6 @@ def _validate_call(request: ToolCallRequest, ctx: WorkspaceContext) -> None:
         raise ValueError("conversation_id is required for non-preview tool calls")
 
 
-def _to_wire_id(value: str) -> int | str:
-    stripped = value.strip()
-    if (
-        stripped.isascii()
-        and stripped.isdigit()
-        and (stripped == "0" or not stripped.startswith("0"))
-    ):
-        return int(stripped)
-    return stripped
-
-
 def _endpoint_url(base_url: str, workspace_id: str) -> str:
     encoded = quote(workspace_id, safe="")
     return f"{base_url}/internal/workspaces/{encoded}/tools/call"
@@ -227,7 +221,7 @@ def _endpoint_url(base_url: str, workspace_id: str) -> str:
 
 def _build_payload(request: ToolCallRequest) -> dict[str, Any]:
     payload: dict[str, Any] = {
-        "agentId": _to_wire_id(request.agent_id),
+        "agentId": to_wire_id(request.agent_id),
         "callId": request.call_id,
         "connectorId": request.connector_id,
         "toolId": request.tool_id,
@@ -235,7 +229,7 @@ def _build_payload(request: ToolCallRequest) -> dict[str, Any]:
         "idempotencyKey": request.idem_key,
     }
     if not request.preview and request.conversation_id is not None:
-        payload["conversationId"] = _to_wire_id(request.conversation_id)
+        payload["conversationId"] = to_wire_id(request.conversation_id)
     return payload
 
 

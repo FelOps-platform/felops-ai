@@ -1,4 +1,4 @@
-"""Outbound event sender seam (Task 3.10 owns transport and retry)."""
+"""Outbound event sender port (Contract §2, §9)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from felops.domain.events import EventEnvelope
 
 @runtime_checkable
 class EventSender(Protocol):
-    """Enqueue one already-persisted event for webhook delivery."""
+    """Deliver Contract §9 webhook envelopes to the Backend ``POST /webhooks/ai``."""
 
-    async def send(self, event: EventEnvelope) -> None: ...
+    async def send(self, event: EventEnvelope) -> bool | None: ...
 
