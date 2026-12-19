@@ -3,13 +3,15 @@
 - **PR:** [#169](https://github.com/FelOps-platform/felops-ai/pull/169) (`feat(ingestion): add context-enriched heading-aware chunking (task 3.12)`)
 - **Task & Issue:** Execution Plan Phase 3, Task `3.12` · GitHub Issue [#43](https://github.com/FelOps-platform/felops-ai/issues/43)
 - **Branch & Commit:** `ahmedhasan/task-3.12/heading-aware-chunking` (`c97811b` merged with `origin/dev`) → base `dev`
-- **Brief & Plan:** [brief.md](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/work/3.12-heading-aware-chunking/brief.md) · [plan.md](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/work/3.12-heading-aware-chunking/plan.md)
+- **Brief & Plan:** [brief.md](../../../docs/work/3.12-heading-aware-chunking/brief.md) · [plan.md](../../../docs/work/3.12-heading-aware-chunking/plan.md)
 - **Review Status:** `Resolved & Approved for Merge (run_5152dcf87529)`
 - **Review Date:** 2026-12-18
 
 ---
 
 ## 1. Executive Summary & Review Verdict
+
+> **Update (resolved before merge):** The initial review verdict below (`Changes Requested`) was fully addressed in commits `95194c0`–`9b43975` and superseded by the final Phase 3 fresh-eyes approval (`Resolved & Approved for Merge`) recorded in [Section 8](#8-fix--resolution-log-run_5152dcf87529).
 
 **Verdict: Changes Requested (do not merge to `dev` until the Major items are fixed).**
 
@@ -61,7 +63,7 @@ This review followed the repository's Spec-Driven Development (SDD) workflow and
 
 ## 3. Acceptance Criteria Scorecard (AC-1 through AC-7)
 
-Measured against [brief.md](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/work/3.12-heading-aware-chunking/brief.md#L34-L43):
+Measured against [brief.md](../../../docs/work/3.12-heading-aware-chunking/brief.md#L34-L43):
 
 | Criterion | Status | Summary of Proof & Gaps |
 | --- | --- | --- |
@@ -154,8 +156,8 @@ Three live customer conversations ran through `POST /workspaces/ws_review_169/co
 ### F-1 [Major] — Cross-block overlap leaks broken code fences, headerless table rows, and image captions into prose
 
 - **Where:**
-  - [heading_chunker.py#L500-L531](file:///home/gamal/orca/workspaces/felops/review-pr-169/src/felops/adapters/ingestion/heading_chunker.py#L500-L531) (`_compute_overlap_start`)
-  - [heading_chunker.py#L562-L569](file:///home/gamal/orca/workspaces/felops/review-pr-169/src/felops/adapters/ingestion/heading_chunker.py#L562-L569) and [heading_chunker.py#L585-L597](file:///home/gamal/orca/workspaces/felops/review-pr-169/src/felops/adapters/ingestion/heading_chunker.py#L585-L597) (`_pack_and_split_section`)
+  - [heading_chunker.py#L500-L531](../../../src/felops/adapters/ingestion/heading_chunker.py#L500-L531) (`_compute_overlap_start`)
+  - [heading_chunker.py#L562-L569](../../../src/felops/adapters/ingestion/heading_chunker.py#L562-L569) and [heading_chunker.py#L585-L597](../../../src/felops/adapters/ingestion/heading_chunker.py#L585-L597) (`_pack_and_split_section`)
 
 - **What is happening (in simple words):**
   When packing blocks inside one section, `_compute_overlap_start` checks the type of the **next** block (`next_block.kind in {"table", "code"}`) so it won't overlap into a table or code block. However, it **forgets to check the previous block** that just ended! So when a code block, table, or image-caption block finishes and the *next* block is a normal paragraph (`"text"`), the chunker rewinds up to `effective_overlap` characters back into the tail of that code block, table, or image caption and glues those leftover lines onto the start of the paragraph chunk.
@@ -213,7 +215,7 @@ Three live customer conversations ran through `POST /workspaces/ws_review_169/co
 ### F-2 [Major] — Oversized GFM table fallback drops repeated column headers
 
 - **Where:**
-  - [heading_chunker.py#L445-L497](file:///home/gamal/orca/workspaces/felops/review-pr-169/src/felops/adapters/ingestion/heading_chunker.py#L445-L497) (`_split_table`), specifically [L466-L468](file:///home/gamal/orca/workspaces/felops/review-pr-169/src/felops/adapters/ingestion/heading_chunker.py#L466-L468) and [L490-L495](file:///home/gamal/orca/workspaces/felops/review-pr-169/src/felops/adapters/ingestion/heading_chunker.py#L490-L495)
+  - [heading_chunker.py#L445-L497](../../../src/felops/adapters/ingestion/heading_chunker.py#L445-L497) (`_split_table`), specifically [L466-L468](../../../src/felops/adapters/ingestion/heading_chunker.py#L466-L468) and [L490-L495](../../../src/felops/adapters/ingestion/heading_chunker.py#L490-L495)
 
 - **What is happening (in simple words):**
   `_split_table` is supposed to repeat the 2-line table header (`| Col A | Col B |\n| --- | --- |`) on continuation chunks whenever the header fits comfortably (`<= body_budget // 2`). However:
@@ -241,8 +243,8 @@ Three live customer conversations ran through `POST /workspaces/ws_review_169/co
 ### F-3 [Major] — Eval CLI and runner ignore production chunking settings
 
 - **Where:**
-  - [evals/retrieval/cli.py#L116-L136](file:///home/gamal/orca/workspaces/felops/review-pr-169/evals/retrieval/cli.py#L116-L136), [L157-L168](file:///home/gamal/orca/workspaces/felops/review-pr-169/evals/retrieval/cli.py#L157-L168), [L347-L354](file:///home/gamal/orca/workspaces/felops/review-pr-169/evals/retrieval/cli.py#L347-L354)
-  - [evals/retrieval/runner.py#L222-L228](file:///home/gamal/orca/workspaces/felops/review-pr-169/evals/retrieval/runner.py#L222-L228)
+  - [evals/retrieval/cli.py#L116-L136](../../../evals/retrieval/cli.py#L116-L136), [L157-L168](../../../evals/retrieval/cli.py#L157-L168), [L347-L354](../../../evals/retrieval/cli.py#L347-L354)
+  - [evals/retrieval/runner.py#L222-L228](../../../evals/retrieval/runner.py#L222-L228)
 
 - **What is happening (in simple words):**
   Production (`Container` via `_resolve_chunker` in `src/felops/app/container.py#L86-L100`) reads `Settings.ingestion.chunking` (`strategy`, `chunk_size`, `chunk_overlap`, `include_heading_context`). By contrast, `evals/retrieval/cli.py` loads `Settings()` for TEI and Qdrant URLs, **ignores `resolved_settings.ingestion.chunking`**, hardcodes `--chunker` default to `"heading"`, and builds `HeadingAwareChunker()` or `FixedSizeChunker()` with hardcoded `1000/100/True` defaults.
@@ -274,10 +276,10 @@ Three live customer conversations ran through `POST /workspaces/ws_review_169/co
 ### F-4 [Minor / SDD] — Living SDD docs mark Task 3.12 `Done` prematurely and carry stale verification counts
 
 - **Where:**
-  - [docs/project-context.md#L14](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/project-context.md#L14), [L275-L279](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/project-context.md#L275-L279), [L332](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/project-context.md#L332), [L347](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/project-context.md#L347)
-  - [docs/work/3.12-heading-aware-chunking/brief.md#L3](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/work/3.12-heading-aware-chunking/brief.md#L3)
-  - [docs/work/3.12-heading-aware-chunking/plan.md#L3](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/work/3.12-heading-aware-chunking/plan.md#L3), [L99](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/work/3.12-heading-aware-chunking/plan.md#L99), [L103](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/work/3.12-heading-aware-chunking/plan.md#L103), [L107](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/work/3.12-heading-aware-chunking/plan.md#L107)
-  - [evals/README.md#L130](file:///home/gamal/orca/workspaces/felops/review-pr-169/evals/README.md#L130)
+  - [docs/project-context.md#L14](../../../docs/project-context.md#L14), [L275-L279](../../../docs/project-context.md#L275-L279), [L332](../../../docs/project-context.md#L332), [L347](../../../docs/project-context.md#L347)
+  - [docs/work/3.12-heading-aware-chunking/brief.md#L3](../../../docs/work/3.12-heading-aware-chunking/brief.md#L3)
+  - [docs/work/3.12-heading-aware-chunking/plan.md#L3](../../../docs/work/3.12-heading-aware-chunking/plan.md#L3), [L99](../../../docs/work/3.12-heading-aware-chunking/plan.md#L99), [L103](../../../docs/work/3.12-heading-aware-chunking/plan.md#L103), [L107](../../../docs/work/3.12-heading-aware-chunking/plan.md#L107)
+  - [evals/README.md#L130](../../../evals/README.md#L130)
 
 - **What is happening (in simple words):**
   1. `docs/project-context.md` explicitly states at lines `277–279`: *"Done is a closed issue with a merged PR; In review is an open PR."* Yet line `347` marks Task 3.12 `Done` with PR `–` (missing `[#169]`), and line `332` counts `ten done`, even though PR `#169` and Issue `#43` are still open.
@@ -293,7 +295,7 @@ Three live customer conversations ran through `POST /workspaces/ws_review_169/co
 ### F-5 [Minor / SDD] — Design §8.5 claims unimplemented Arabic normalization and BM25
 
 - **Where:**
-  - [docs/new_version/ai_system_design_and_architecture.md#L579](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/new_version/ai_system_design_and_architecture.md#L579)
+  - [docs/new_version/ai_system_design_and_architecture.md#L579](../../../docs/new_version/ai_system_design_and_architecture.md#L579)
 
 - **What is happening (in simple words):**
   PR #169 updated line `579` of the architecture doc to describe `HeadingAwareChunker`, but left this sentence inside the paragraph as if it already exists today: *"Arabic text is normalized (diacritics, alef/yā variants) before the BM25 leg."* In reality, Arabic normalization is Task `4.9` and BM25 is Task `5.1` — neither is built yet, and `brief.md#L21-L23` explicitly lists both as non-goals for Task 3.12.
@@ -306,7 +308,7 @@ Three live customer conversations ran through `POST /workspaces/ws_review_169/co
 ### F-6 [Minor] — Overlap snapping can start mid-word before an image-caption block
 
 - **Where:**
-  - [heading_chunker.py#L382-L406](file:///home/gamal/orca/workspaces/felops/review-pr-169/src/felops/adapters/ingestion/heading_chunker.py#L382-L406) (`_snap_overlap_start`), specifically line [406](file:///home/gamal/orca/workspaces/felops/review-pr-169/src/felops/adapters/ingestion/heading_chunker.py#L406), called from [L528-L531](file:///home/gamal/orca/workspaces/felops/review-pr-169/src/felops/adapters/ingestion/heading_chunker.py#L528-L531)
+  - [heading_chunker.py#L382-L406](../../../src/felops/adapters/ingestion/heading_chunker.py#L382-L406) (`_snap_overlap_start`), specifically line [406](../../../src/felops/adapters/ingestion/heading_chunker.py#L406), called from [L528-L531](../../../src/felops/adapters/ingestion/heading_chunker.py#L528-L531)
 
 - **What is happening (in simple words):**
   When `_snap_overlap_start` looks for a clean newline or space between the overlap target and the end of the previous chunk and finds none (because it landed inside the final word), line `406` falls back to returning `raw_next` directly. That cuts a word in half and sticks the word tail onto the next chunk.
@@ -324,9 +326,9 @@ Three live customer conversations ran through `POST /workspaces/ws_review_169/co
 ### F-7 [Minor] — `TextChunk` allows contradictory heading metadata and retriever skips payload checks
 
 - **Where:**
-  - [src/felops/domain/ingestion.py#L126-L141](file:///home/gamal/orca/workspaces/felops/review-pr-169/src/felops/domain/ingestion.py#L126-L141) (`TextChunk.validate_bounds`)
-  - [src/felops/services/ingestion/pipeline.py#L96-L100](file:///home/gamal/orca/workspaces/felops/review-pr-169/src/felops/services/ingestion/pipeline.py#L96-L100) (`_chunk_payload`)
-  - [src/felops/services/retrieval/dense.py#L49-L51](file:///home/gamal/orca/workspaces/felops/review-pr-169/src/felops/services/retrieval/dense.py#L49-L51) (`_to_chunk`)
+  - [src/felops/domain/ingestion.py#L126-L141](../../../src/felops/domain/ingestion.py#L126-L141) (`TextChunk.validate_bounds`)
+  - [src/felops/services/ingestion/pipeline.py#L96-L100](../../../src/felops/services/ingestion/pipeline.py#L96-L100) (`_chunk_payload`)
+  - [src/felops/services/retrieval/dense.py#L49-L51](../../../src/felops/services/retrieval/dense.py#L49-L51) (`_to_chunk`)
 
 - **What is happening (in simple words):**
   1. `TextChunk` rejects blank items inside `heading_path`, but never checks that `heading` matches `heading_path[-1]` when `heading_path` is non-empty, and also accepts empty string `heading=""`.
@@ -344,9 +346,9 @@ Three live customer conversations ran through `POST /workspaces/ws_review_169/co
 ### F-8 [Minor / Tests & Provenance] — Eval provenance omits `ctx`/identity, baseline tests skip fixture parity, and live test hardcodes `== 4`
 
 - **Where:**
-  - [evals/retrieval/schema.py#L186-L199](file:///home/gamal/orca/workspaces/felops/review-pr-169/evals/retrieval/schema.py#L186-L199) (`EvalProvenance`)
-  - [tests/unit/evals/test_baseline.py#L169-L187](file:///home/gamal/orca/workspaces/felops/review-pr-169/tests/unit/evals/test_baseline.py#L169-L187) (`test_baseline_hit_headings_match_chunker`)
-  - [tests/integration/test_knowledge_sources_live.py#L669](file:///home/gamal/orca/workspaces/felops/review-pr-169/tests/integration/test_knowledge_sources_live.py#L669)
+  - [evals/retrieval/schema.py#L186-L199](../../../evals/retrieval/schema.py#L186-L199) (`EvalProvenance`)
+  - [tests/unit/evals/test_baseline.py#L169-L187](../../../tests/unit/evals/test_baseline.py#L169-L187) (`test_baseline_hit_headings_match_chunker`)
+  - [tests/integration/test_knowledge_sources_live.py#L669](../../../tests/integration/test_knowledge_sources_live.py#L669)
 
 - **What is happening (in simple words):**
   1. `EvalProvenance` records `chunker`, `chunk_size`, and `chunk_overlap`, but not `include_heading_context` or `chunker_identity`. So a `ctx=0` eval report looks identical in provenance metadata to a `ctx=1` report.
@@ -367,15 +369,15 @@ Three live customer conversations ran through `POST /workspaces/ws_review_169/co
      - Under `heading-v1`, the exact gold section (`chk_3eb1...`, `المنتجات غير القابلة للإرجاع`) ranked **#4** (`0.5438`) behind three other `returns-refunds` chunks (`0.5602`, `0.5521`, `0.5490`)—a tiny `0.0052` score gap behind rank #3, while rank #1 mentioned *"لا تجمّع الأثاث التالف قبل التواصل معنا"*.
    - Separately, in `ar_variants` (not part of `overall`): `qa-005#var-1` (heavily diacritized Arabic, rank `2 -> 4` on AR / `1 -> 3` on EN) and `qa-006#var-1` (rank `2 -> 5` on AR) dipped because raw diacritics without Arabic normalization (Task `4.9`) hurt tiny single-section embeddings, partly offset by `qa-003#var-1` improving (`2 -> 1` AR, `4 -> 3` EN) and `qa-007#var-1` (`2 -> 1`).
 2. **Trailing / middle empty leaf headings in mixed documents:**
-   - In `# A\nBody\n# B` or `# A\nBody A\n## Empty\n## Live\nBody Live`, `# B` and `## Empty` emit no chunks because fallback heading-only chunks are emitted only when the *entire* document has no body text. This matches the explicit design choice in [plan.md#L22](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/work/3.12-heading-aware-chunking/plan.md#L22) and `#L50` (`"do not emit empty parent-heading chunks... fallback to heading chunks only if the entire doc has zero body text"`). No action required unless product wants empty leaf headings indexed.
+   - In `# A\nBody\n# B` or `# A\nBody A\n## Empty\n## Live\nBody Live`, `# B` and `## Empty` emit no chunks because fallback heading-only chunks are emitted only when the *entire* document has no body text. This matches the explicit design choice in [plan.md#L22](../../../docs/work/3.12-heading-aware-chunking/plan.md#L22) and `#L50` (`"do not emit empty parent-heading chunks... fallback to heading chunks only if the entire doc has zero body text"`). No action required unless product wants empty leaf headings indexed.
 
 ---
 
 ## 6. SDD & Documentation Sync Checklist (Before Merging PR #169)
 
-- [x] Update [docs/project-context.md#L347](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/project-context.md#L347) and `#L332` / `#L14` / `#L275` so Task `3.12` cites `[#169](https://github.com/FelOps-platform/felops-ai/pull/169)` and follows the table's `In review` vs `Done` rule.
-- [x] Update [brief.md#L3](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/work/3.12-heading-aware-chunking/brief.md#L3), [plan.md#L3](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/work/3.12-heading-aware-chunking/plan.md#L3), `#L99`, `#L103`, `#L107`, and [evals/README.md#L130](file:///home/gamal/orca/workspaces/felops/review-pr-169/evals/README.md#L130) with PR `#169`, accurate post-merge verification counts (`183` files, `2738 passed` → `2768 passed`), and exact `qa-006::ar_on_ar` / `ar_variants` notes (refreshed after fixing `F-1`–`F-8`).
-- [x] Update [ai_system_design_and_architecture.md#L579](file:///home/gamal/orca/workspaces/felops/review-pr-169/docs/new_version/ai_system_design_and_architecture.md#L579) so Task `4.9` (Arabic normalization) and Task `5.1` (BM25) are marked as planned rather than active.
+- [x] Update [docs/project-context.md#L347](../../../docs/project-context.md#L347) and `#L332` / `#L14` / `#L275` so Task `3.12` cites `[#169](https://github.com/FelOps-platform/felops-ai/pull/169)` and follows the table's `In review` vs `Done` rule.
+- [x] Update [brief.md#L3](../../../docs/work/3.12-heading-aware-chunking/brief.md#L3), [plan.md#L3](../../../docs/work/3.12-heading-aware-chunking/plan.md#L3), `#L99`, `#L103`, `#L107`, and [evals/README.md#L130](../../../evals/README.md#L130) with PR `#169`, accurate post-merge verification counts (`183` files, `2738 passed` → `2768 passed`), and exact `qa-006::ar_on_ar` / `ar_variants` notes (refreshed after fixing `F-1`–`F-8`).
+- [x] Update [ai_system_design_and_architecture.md#L579](../../../docs/new_version/ai_system_design_and_architecture.md#L579) so Task `4.9` (Arabic normalization) and Task `5.1` (BM25) are marked as planned rather than active.
 
 ---
 
