@@ -175,6 +175,61 @@ class TestTask:
         assert router(_state("hello, cancel my order")) == {"route": "task"}
 
 
+class TestStatusLookup:
+    """Customer-specific live lookups are tasks even when phrased as questions."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Where is my order #1042?",
+            "Where is my order?",
+            "Where is order #1042?",
+            "Where's my order?",
+            "What is the status of my order #1042?",
+            "What is my order status?",
+            "What is the status of invoice INV-2210?",
+            "What is the status of my case CASE-5512?",
+            "What's the status of order 1042?",
+            "Where is my invoice INV-2210?",
+            "What is the status of my ticket TKT-9?",
+            "أين طلبي رقم #1042؟",
+            "اين طلبي رقم 1042؟",
+            "أين طلبي؟",
+            "وين طلبي؟",
+            "ما حالة طلبي؟",
+            "ما هي حالة طلبي رقم 1042؟",
+            "حالة الطلب #1042",
+            "ما حالة فاتورتي؟",
+            "ما حالة الفاتورة INV-2210؟",
+            "ما حالة قضيتي؟",
+            "ما حالة تذكرتي؟",
+        ],
+    )
+    def test_explicit_status_lookups_route_task(self, text):
+        assert router(_state(text)) == {"route": "task"}
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "How can I track my order?",
+            "كيف أتتبع طلبي؟",
+            "Where do you ship?",
+            "What is your refund policy?",
+            "What is the refund order policy?",
+            "Can I cancel my order?",
+            "When will I receive my refund after returning an item?",
+            "What is the warranty status policy?",
+            "What is the status policy for orders?",
+            "Where is your refund policy?",
+            "How do I check the status of my order?",
+            "ما هي سياسة حالة الطلب؟",
+            "كيف أتحقق من حالة طلبي؟",
+        ],
+    )
+    def test_status_words_in_policy_or_how_to_questions_stay_question(self, text):
+        assert router(_state(text)) == {"route": "question"}
+
+
 class TestPoliteActionRequests:
     """Second-person requests are actions, not capability questions."""
 

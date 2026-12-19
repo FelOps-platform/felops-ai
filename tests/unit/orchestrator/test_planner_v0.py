@@ -961,14 +961,22 @@ class _RaisingLLM(ScriptedLLM):
         if self._steps and self._steps[0].get("kind") == "error":
             self.requests.append(req)
             step = self._next()
-            raise LLMError(step["message"], code=step.get("code"))
+            raise LLMError(
+                step["message"],
+                retryable=bool(step.get("retryable", False)),
+                code=step.get("code"),
+            )
         return await super().complete(req)
 
     async def stream(self, req: LLMRequest) -> AsyncIterator[LLMChunk]:
         if self._steps and self._steps[0].get("kind") == "error":
             self.requests.append(req)
             step = self._next()
-            raise LLMError(step["message"], code=step.get("code"))
+            raise LLMError(
+                step["message"],
+                retryable=bool(step.get("retryable", False)),
+                code=step.get("code"),
+            )
         async for chunk in super().stream(req):
             yield chunk
 
@@ -996,8 +1004,15 @@ class _AdvancingPolicy:
         return self._inner.evaluate(call, agent_ref, agent_config)
 
 
-def _error_step(message: str, *, code: str) -> dict[str, Any]:
-    return {"kind": "error", "message": message, "code": code}
+def _error_step(
+    message: str, *, code: str, retryable: bool = False
+) -> dict[str, Any]:
+    return {
+        "kind": "error",
+        "message": message,
+        "code": code,
+        "retryable": retryable,
+    }
 
 
 @pytest.mark.asyncio
@@ -1516,6 +1531,66 @@ async def test_planner_service_direct_validation_matrix(caplog: pytest.LogCaptur
     assert retry_out.step_arguments == {
         "step_1": {"flag": False, "count": 0, "note": ""},
     }
+
+
+def _plan_request() -> PlanRequest:
+    return PlanRequest(
+        workspace_id="ws-1",
+        agent_id="agent-1",
+        user_message="Look up order #1042",
+        agent_config=_config(
+            ("lookup_order", False), ("get_invoice", False), ("create_case", False)
+        ),
+        has_retriever=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_planner_retries_once_after_retryable_llm_error() -> None:
+    registry = _registry()
+    llm = _RaisingLLM(
+        [
+            _error_step("transient upstream error", code="provider_error", retryable=True),
+            _plan(_step("step_1", "lookup_order", arguments={"order_number": "#1042"})),
+        ]
+    )
+
+    out = await _planner(llm, registry).plan(_plan_request())
+
+    assert out.rejection_reason is None
+    assert out.plan is not None
+    assert [step.tool_id for step in out.plan.steps] == ["lookup_order"]
+    assert out.step_arguments == {"step_1": {"order_number": "#1042"}}
+    assert len(llm.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_planner_does_not_retry_non_retryable_llm_error() -> None:
+    registry = _registry()
+    llm = _RaisingLLM(
+        [_error_step("permanent provider failure", code="provider_error", retryable=False)]
+    )
+
+    out = await _planner(llm, registry).plan(_plan_request())
+
+    assert out.rejection_reason == "planner_error"
+    assert len(llm.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_planner_retries_retryable_llm_error_only_once() -> None:
+    registry = _registry()
+    llm = _RaisingLLM(
+        [
+            _error_step("transient error 1", code="provider_error", retryable=True),
+            _error_step("transient error 2", code="provider_error", retryable=True),
+        ]
+    )
+
+    out = await _planner(llm, registry).plan(_plan_request())
+
+    assert out.rejection_reason == "planner_error"
+    assert len(llm.requests) == 2
 
 
 @pytest.mark.asyncio
