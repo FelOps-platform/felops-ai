@@ -210,25 +210,34 @@ _LEADING_QUESTION_TERMS: tuple[str, ...] = (
 _ARABIC_LOOKUP_NOUN = (
     r"[وفبكل]{0,3}(?:ال)?"
     r"(?:طلب(?:ي|ك|ه|ها)?"
-    r"|فاتور(?:ة|تي|تك|ته|تها)?"
-    r"|قضي(?:ة|تي|تك|ته|تها)?"
-    r"|تذكر(?:ة|تي|تك|ته|تها)?)"
+    r"|فاتور(?:ة|تي|تك|ته|تها)"
+    r"|قضي(?:ة|تي|تك|ته|تها)"
+    r"|تذكر(?:ة|تي|تك|ته|تها))"
+)
+
+_EN_ENTITY_META_EXCLUSION = (
+    r"(?!\s+(?:number|id|confirmation|policy|lifecycle|meaning|processing|cancellation|shipped)\b)"
+)
+
+_ARABIC_GREETING_LEAD = (
+    r"(?:(?:مرحبا|مرحباً|أهلا|اهلا|أهلاً|السلام\s+عليكم|صباح\s+الخير|مساء\s+الخير)"
+    r"[\s،,!]+)*"
 )
 
 _STATUS_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"(?<!\w)where(?:['’]s|\s+is)\s+(?:(?:my|the)\s+)?"
-        r"(?:order|invoice|case|ticket)(?!\w)",
+        rf"(?:order|invoice|case|ticket)(?!\w){_EN_ENTITY_META_EXCLUSION}",
         re.IGNORECASE,
     ),
     re.compile(
         r"(?<!\w)what(?:['’]s|\s+is)\s+(?:the\s+)?status\s+of\s+"
-        r"(?:(?:my|the)\s+)?(?:order|invoice|case|ticket)(?!\w)",
+        rf"(?:(?:my|the)\s+)?(?:order|invoice|case|ticket)(?!\w){_EN_ENTITY_META_EXCLUSION}",
         re.IGNORECASE,
     ),
     re.compile(
         r"(?<!\w)what(?:['’]s|\s+is)\s+(?:(?:my|the)\s+)?"
-        r"(?:order|invoice|case|ticket)\s+status(?!\w)",
+        r"(?:order|invoice|case|ticket)\s+status(?!\w)(?!\s+(?:policy|lifecycle|meaning)\b)",
         re.IGNORECASE,
     ),
     re.compile(
@@ -236,7 +245,7 @@ _STATUS_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        rf"^\s*(?:(?:من\s+فضلك|لو\s+سمحت)\s+)?"
+        rf"^\s*{_ARABIC_GREETING_LEAD}(?:(?:من\s+فضلك|لو\s+سمحت)\s+)?"
         rf"(?:ما\s+(?:هي\s+)?)?حالة\s+{_ARABIC_LOOKUP_NOUN}(?!\w)",
         re.IGNORECASE,
     ),

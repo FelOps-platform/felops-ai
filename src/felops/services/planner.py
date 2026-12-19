@@ -337,41 +337,44 @@ class Planner:
             },
         )
 
-    async def _complete_once_with_json_fallback(self, llm_req: LLMRequest) -> LLMResponse:
-        try:
-            return await self._llm.complete(llm_req)
-        except LLMError as exc:
-            if not (llm_req.json_mode and getattr(exc, "code", None) == "json_validate_failed"):
-                raise
-            logger.warning(
-                "planner retrying completion without json_mode after %s",
-                type(exc).__name__,
-            )
-            return await self._llm.complete(
-                LLMRequest(
-                    messages=llm_req.messages,
-                    model=llm_req.model,
-                    temperature=llm_req.temperature,
-                    max_tokens=llm_req.max_tokens,
-                    json_mode=False,
-                    tools=llm_req.tools,
-                    stop=llm_req.stop,
-                    metadata=llm_req.metadata,
-                )
-            )
-
     async def _complete_with_json_fallback(self, llm_req: LLMRequest) -> LLMResponse:
-        try:
-            return await self._complete_once_with_json_fallback(llm_req)
-        except LLMError as exc:
-            if not getattr(exc, "retryable", False):
+        active_req = llm_req
+        downgraded_json = False
+        retried_transient = False
+        while True:
+            try:
+                return await self._llm.complete(active_req)
+            except LLMError as exc:
+                if (
+                    active_req.json_mode
+                    and not downgraded_json
+                    and getattr(exc, "code", None) == "json_validate_failed"
+                ):
+                    logger.warning(
+                        "planner retrying completion without json_mode after %s",
+                        type(exc).__name__,
+                    )
+                    downgraded_json = True
+                    active_req = LLMRequest(
+                        messages=active_req.messages,
+                        model=active_req.model,
+                        temperature=active_req.temperature,
+                        max_tokens=active_req.max_tokens,
+                        json_mode=False,
+                        tools=active_req.tools,
+                        stop=active_req.stop,
+                        metadata=active_req.metadata,
+                    )
+                    continue
+                if getattr(exc, "retryable", False) and not retried_transient:
+                    logger.warning(
+                        "planner retrying completion once after retryable %s",
+                        type(exc).__name__,
+                    )
+                    retried_transient = True
+                    await asyncio.sleep(_RETRY_BACKOFF_SECONDS)
+                    continue
                 raise
-            logger.warning(
-                "planner retrying completion once after retryable %s",
-                type(exc).__name__,
-            )
-            await asyncio.sleep(_RETRY_BACKOFF_SECONDS)
-            return await self._complete_once_with_json_fallback(llm_req)
 
     def _extract_and_check_tool_id(
         self,

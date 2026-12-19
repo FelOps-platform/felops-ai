@@ -203,6 +203,8 @@ class TestStatusLookup:
             "ما حالة الفاتورة INV-2210؟",
             "ما حالة قضيتي؟",
             "ما حالة تذكرتي؟",
+            "مرحبا، ما حالة طلبي #1042؟",
+            "السلام عليكم حالة الطلب #1042",
         ],
     )
     def test_explicit_status_lookups_route_task(self, text):
@@ -221,6 +223,12 @@ class TestStatusLookup:
             "What is the warranty status policy?",
             "What is the status policy for orders?",
             "Where is your refund policy?",
+            "Where is the order policy?",
+            "Where is the order number located?",
+            "Where is the order confirmation email?",
+            "Where is the order shipped from?",
+            "What is the order status lifecycle?",
+            "What is the status of the order cancellation policy?",
             "How do I check the status of my order?",
             "ما هي سياسة حالة الطلب؟",
             "كيف أتحقق من حالة طلبي؟",

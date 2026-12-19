@@ -1594,6 +1594,25 @@ async def test_planner_retries_retryable_llm_error_only_once() -> None:
 
 
 @pytest.mark.asyncio
+async def test_planner_transient_retry_reuses_downgraded_json_mode() -> None:
+    registry = _registry()
+    llm = _RaisingLLM(
+        [
+            _error_step("json schema rejected", code="json_validate_failed", retryable=False),
+            _error_step("transient error", code="provider_error", retryable=True),
+            _plan(_step("step_1", "lookup_order", arguments={"order_number": "#1042"})),
+        ]
+    )
+
+    out = await _planner(llm, registry).plan(_plan_request())
+
+    assert out.rejection_reason is None
+    assert out.plan is not None
+    assert [step.tool_id for step in out.plan.steps] == ["lookup_order"]
+    assert [req.json_mode for req in llm.requests] == [True, False, False]
+
+
+@pytest.mark.asyncio
 async def test_connector_not_connected_arabic_reply_and_workspace_isolation() -> None:
     registry = _registry()
 
