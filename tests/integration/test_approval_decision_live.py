@@ -30,7 +30,7 @@ from felops.domain.state import ApprovalStatus
 from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.graph import make_thread_config
 from felops.services.event_bus import EventBus
-from tests.fakes.scripted_llm import ScriptedLLM, answer_step, tool_step
+from tests.fakes.scripted_llm import ScriptedLLM, answer_step, raw_step
 from tests.integration.test_jobs_live import (
     _TEST_AI_TOKEN,
     _TEST_BACKEND_TOKEN,
@@ -54,6 +54,24 @@ _SEND_INVOICE_ARGS: dict[str, Any] = {
     "recipient_email": "sara.ali@example.com",
     "order_number": "#1042",
 }
+
+
+def _send_invoice_plan_step() -> dict[str, Any]:
+    return raw_step(
+        json.dumps(
+            {
+                "steps": [
+                    {
+                        "step_id": "step_1",
+                        "description": "Send invoice INV-2210",
+                        "tool_id": "send_invoice",
+                        "depends_on": [],
+                        "arguments": _SEND_INVOICE_ARGS,
+                    }
+                ]
+            }
+        )
+    )
 
 
 def _build_settings(
@@ -151,6 +169,24 @@ async def _pause_turn(
     assert job is not None
     assert job.status is JobStatus.WAITING_APPROVAL
     assert job.approval_id is not None
+    paused_events = list(
+        container.event_bus._history.get((workspace_id, conversation_id), ())
+    )
+    plan_events = [
+        env
+        for env in paused_events
+        if env.type is EventType.PLAN_CREATED and env.job_id == paused_job_id
+    ]
+    assert len(plan_events) == 1
+    assert plan_events[0].data["steps"] == [
+        {
+            "step_id": "step_1",
+            "description": "Send invoice INV-2210",
+            "tool_id": "send_invoice",
+            "depends_on": [],
+            "status": "pending",
+        }
+    ]
     return paused_job_id, job.approval_id
 
 
@@ -240,9 +276,8 @@ async def test_live_http_approval_decision_pause_restart_execute_and_unlock() ->
             settings = _build_settings(dsn, backend_url)
             llm = ScriptedLLM(
                 [
-                    tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-live-1"),
+                    _send_invoice_plan_step(),
                     answer_step("Invoice INV-2210 has been sent to sara.ali@example.com."),
-                    answer_step("You're welcome."),
                 ]
             )
 
@@ -250,6 +285,7 @@ async def test_live_http_approval_decision_pause_restart_execute_and_unlock() ->
             await startup_container(container_1)
             assert isinstance(container_1.checkpointer, AsyncPostgresSaver)
             assert container_1.jobs is not None
+            assert container_1.planner is not None
             app_1 = _build_test_app(container_1)
 
             async with httpx.AsyncClient(
@@ -342,6 +378,7 @@ async def test_live_http_approval_decision_pause_restart_execute_and_unlock() ->
             await startup_container(container_2)
             assert isinstance(container_2.checkpointer, AsyncPostgresSaver)
             assert container_2.jobs is not None
+            assert container_2.planner is not None
             app_2 = _build_test_app(container_2)
 
             async with httpx.AsyncClient(
@@ -366,6 +403,9 @@ async def test_live_http_approval_decision_pause_restart_execute_and_unlock() ->
 
                 assert not any(
                     env.type is EventType.APPROVAL_REQUIRED for env in events
+                )
+                assert not any(
+                    env.type is EventType.PLAN_CREATED for env in events
                 )
                 resolved = [
                     env for env in events if env.type is EventType.APPROVAL_RESOLVED
@@ -447,6 +487,8 @@ async def test_live_http_approval_decision_pause_restart_execute_and_unlock() ->
                 assert next_resp.status_code == 202, next_resp.text
                 await _wait_done(client_2, ws, next_resp.json()["job_id"])
                 assert len(mock_app.state.mock_backend.tool_calls) == 1
+                assert len(llm.requests) == 2
+                assert llm._steps == []
 
                 # Confirm the HTTP SSE endpoint replays the resume events cleanly.
                 async def _read_sse_replay() -> list[dict[str, Any]]:
@@ -508,14 +550,15 @@ async def test_live_http_approval_decision_rejected_revoked_expired_and_tool_fai
             settings = _build_settings(dsn, backend_url)
             llm = ScriptedLLM(
                 [
-                    tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-rej"),
-                    tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-rev"),
-                    tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-fail"),
+                    _send_invoice_plan_step(),
+                    _send_invoice_plan_step(),
+                    _send_invoice_plan_step(),
                 ]
             )
             container = init_container(settings, llm=llm)
             await startup_container(container)
             assert container.jobs is not None
+            assert container.planner is not None
             app = _build_test_app(container)
 
             async with httpx.AsyncClient(
@@ -644,6 +687,9 @@ async def test_live_http_approval_decision_rejected_revoked_expired_and_tool_fai
                 calls = mock_app.state.mock_backend.tool_calls
                 assert len(calls) == calls_before + 1
                 assert calls[-1]["workspace_id"] == ws_failure
+                assert not any(
+                    env.type is EventType.PLAN_CREATED for env in events
+                )
                 completed = [
                     env for env in events if env.type is EventType.TOOL_COMPLETED
                 ]
@@ -665,11 +711,15 @@ async def test_live_http_approval_decision_rejected_revoked_expired_and_tool_fai
                     HandoffReason(state_fail.values["handoff"])
                     is HandoffReason.CONNECTOR_NOT_CONNECTED
                 )
+                assert state_fail.values["plan"] is not None
+                assert state_fail.values["plan"].has_failed_step()
 
                 row_fail = await _fetch_job_row(dsn, ws_failure, resume_job_id)
                 assert row_fail is not None
                 assert row_fail["status"] == "done"
 
+            assert len(llm.requests) == 3
+            assert llm._steps == []
             await _shutdown_container(container)
             container = None
 
@@ -677,12 +727,11 @@ async def test_live_http_approval_decision_rejected_revoked_expired_and_tool_fai
             expired_settings = _build_settings(
                 dsn, backend_url, approval_ttl_seconds=0.2
             )
-            expired_llm = ScriptedLLM(
-                [tool_step("send_invoice", _SEND_INVOICE_ARGS, call_id="call-exp")]
-            )
+            expired_llm = ScriptedLLM([_send_invoice_plan_step()])
             expired_container = init_container(expired_settings, llm=expired_llm)
             await startup_container(expired_container)
             assert expired_container.jobs is not None
+            assert expired_container.planner is not None
             expired_app = _build_test_app(expired_container)
 
             async with httpx.AsyncClient(
@@ -740,3 +789,144 @@ async def test_live_http_approval_decision_rejected_revoked_expired_and_tool_fai
         await _cleanup_workspaces(
             dsn, [ws_rejected, ws_revoked, ws_expired, ws_failure]
         )
+
+
+@pytest.mark.asyncio
+async def test_live_http_approval_decision_post_approval_provider_error_handoff() -> None:
+    dsn = _resolve_postgres_dsn()
+    await _probe_postgres(dsn)
+
+    ws_provider = f"ws-live-provider-fail-{uuid.uuid4().hex[:8]}"
+    conv = "conv-provider-fail"
+    agent_id = "agent-provider-fail"
+    tools = [{"tool_id": "send_invoice", "requires_approval": True}]
+
+    container: Container | None = None
+    try:
+        async with _run_mock_backend_server(
+            failures={
+                "send_invoice": {
+                    "code": "provider_error",
+                    "message": "QuickBooks did not respond after retries.",
+                    "retryable": False,
+                }
+            },
+        ) as (mock_app, backend_url):
+            settings = _build_settings(dsn, backend_url)
+            llm = ScriptedLLM([_send_invoice_plan_step()])
+            container = init_container(settings, llm=llm)
+            await startup_container(container)
+            assert isinstance(container.checkpointer, AsyncPostgresSaver)
+            assert container.jobs is not None
+            assert container.planner is not None
+            app = _build_test_app(container)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client:
+                paused_job_id, approval_id = await _pause_turn(
+                    container,
+                    client,
+                    workspace_id=ws_provider,
+                    conversation_id=conv,
+                    agent_id=agent_id,
+                    idempotency_key=f"idem-provider-fail-{uuid.uuid4().hex[:8]}",
+                    tools=tools,
+                )
+                assert mock_app.state.mock_backend.tool_calls == []
+
+                async with _event_watcher(
+                    container.event_bus,
+                    ws_provider,
+                    conv,
+                    after_seq=_current_seq(container.event_bus, ws_provider, conv),
+                ) as events_task:
+                    resp = await _post_decision(
+                        client, ws_provider, approval_id, _decision_body(tools)
+                    )
+                    assert resp.status_code == 202, resp.text
+                    resume_job_id = resp.json()["job_id"]
+                    await _wait_done(client, ws_provider, resume_job_id)
+                    events = await asyncio.wait_for(events_task, timeout=30.0)
+
+                calls = mock_app.state.mock_backend.tool_calls
+                assert len(calls) == 1
+                assert calls[0]["workspace_id"] == ws_provider
+                assert calls[0]["toolId"] == "send_invoice"
+
+                resolved = [
+                    env
+                    for env in events
+                    if env.type is EventType.APPROVAL_RESOLVED
+                    and env.job_id == resume_job_id
+                ]
+                assert len(resolved) == 1
+                assert resolved[0].data["decision"] == "approved"
+
+                completed = [
+                    env
+                    for env in events
+                    if env.type is EventType.TOOL_COMPLETED
+                    and env.job_id == resume_job_id
+                ]
+                assert len(completed) == 1
+                assert completed[0].data["status"] == "failed"
+
+                handoffs = [
+                    env
+                    for env in events
+                    if env.type is EventType.HANDOFF_REQUESTED
+                    and env.job_id == resume_job_id
+                ]
+                assert len(handoffs) == 1
+                assert handoffs[0].data["reason"] == "tool_failed"
+
+                assert not any(
+                    env.type is EventType.PLAN_CREATED for env in events
+                )
+
+                finals = [
+                    env
+                    for env in events
+                    if env.type is EventType.MESSAGE_FINAL
+                    and env.job_id == resume_job_id
+                ]
+                assert finals
+                final_text = finals[-1].data["text"]
+                assert final_text
+                assert "has been sent" not in final_text.casefold()
+                assert "invoice inv-2210" not in final_text.casefold()
+
+                job_completed = [
+                    env
+                    for env in events
+                    if env.type is EventType.JOB_COMPLETED
+                    and env.job_id == resume_job_id
+                ]
+                assert len(job_completed) == 1
+
+                state = await container.graph.aget_state(
+                    make_thread_config(ws_provider, conv)
+                )
+                assert HandoffReason(state.values["handoff"]) is HandoffReason.TOOL_FAILED
+                assert state.values["plan"] is not None
+                assert state.values["plan"].has_failed_step()
+                assert state.values["plan"].steps[0].status == "failed"
+                assert state.values["pending_approvals"][0].status is (
+                    ApprovalStatus.APPROVED
+                )
+                assert len(llm.requests) == 1
+                assert llm._steps == []
+
+                paused_row = await _fetch_job_row(dsn, ws_provider, paused_job_id)
+                assert paused_row is not None
+                assert paused_row["status"] == "done"
+                assert paused_row["finished_at"] is not None
+                resume_row = await _fetch_job_row(dsn, ws_provider, resume_job_id)
+                assert resume_row is not None
+                assert resume_row["status"] == "done"
+                assert resume_row["finished_at"] is not None
+    finally:
+        await _shutdown_container(container)
+        await _cleanup_workspaces(dsn, [ws_provider])

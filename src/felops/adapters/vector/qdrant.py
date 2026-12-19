@@ -64,6 +64,11 @@ async def _remote_call(operation: Awaitable[_T]) -> _T:
     except (ApiException, httpx.HTTPError) as exc:
         raise VectorStoreError(str(exc) or "Qdrant request failed", retryable=True) from exc
 
+
+def _is_conflict_error(exc: VectorStoreError) -> bool:
+    cause = exc.__cause__
+    return isinstance(cause, UnexpectedResponse) and cause.status_code == 409
+
 # Namespace fields are written after the caller payload, so a payload key with
 # the same name can never spoof another workspace.
 _NAMESPACE_FIELDS = ("workspace_id", "agent_id", "source_id")
@@ -336,13 +341,23 @@ class QdrantVectorStore:
                     self._client.collection_exists(self.collection_name)
                 )
                 if not exists:
-                    await _remote_call(self._client.create_collection(
-                            collection_name=self.collection_name,
-                            vectors_config=models.VectorParams(
-                                size=dim,
-                                distance=self._distance,
-                            ),
-                        ))
+                    try:
+                        await _remote_call(
+                            self._client.create_collection(
+                                collection_name=self.collection_name,
+                                vectors_config=models.VectorParams(
+                                    size=dim,
+                                    distance=self._distance,
+                                ),
+                            )
+                        )
+                    except VectorStoreError as exc:
+                        if not _is_conflict_error(exc):
+                            raise
+                        if not await _remote_call(
+                            self._client.collection_exists(self.collection_name)
+                        ):
+                            raise
                 self._exists = True
             await self._create_namespace_indexes()
             self._indexes_ensured = True
