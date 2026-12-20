@@ -41,10 +41,12 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from felops.domain.agent import DEFAULT_AUDIENCE, DEFAULT_SUB_AGENT_ID
+from felops.domain.conversation import MessageRole
 from felops.domain.events import EventEnvelope, EventType
 from felops.domain.job import ActiveJobExists, Job, JobSender, JobStatus, JobType
 from felops.domain.state import AgentConfig, ApprovalStatus, TraceEvent
 from felops.domain.workspace import WorkspaceContext, make_thread_id, workspace_ctx_var
+from felops.ports.conversations import ConversationManagerPort
 from felops.ports.events import EventSender
 from felops.ports.jobs import JobRepository
 from felops.ports.tools import ToolRegistryPort
@@ -306,6 +308,7 @@ async def run_graph_job(
     channel: str = "",
     sub_agent_id: str = DEFAULT_SUB_AGENT_ID,
     event_sender: EventSender | None = None,
+    conversation_manager: ConversationManagerPort | None = None,
 ) -> None:
     """Run one graph invocation, stream SSE events, and record the job outcome.
 
@@ -320,12 +323,63 @@ async def run_graph_job(
     pending_approval_webhook: EventEnvelope | None = None
     pending_terminal_webhook: EventEnvelope | None = None
 
+    async def _record_trace_side_effects(trace_event: TraceEvent) -> None:
+        if conversation_manager is None or not job.conversation_id.strip():
+            return
+        if trace_event.event_type == EventType.HANDOFF_REQUESTED.value:
+            try:
+                await conversation_manager.request_assistance(
+                    ctx,
+                    job.conversation_id,
+                    actor="system",
+                    agent_id=job.agent_id,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Conversation request_assistance failed for job %s (error=%s).",
+                    job.job_id,
+                    type(exc).__name__,
+                )
+        elif trace_event.event_type == EventType.MESSAGE_FINAL.value:
+            text = trace_event.data.get("text")
+            if not isinstance(text, str):
+                return
+            raw_msg_id = trace_event.data.get("message_id")
+            message_id = (
+                raw_msg_id.strip()
+                if isinstance(raw_msg_id, str) and raw_msg_id.strip()
+                else None
+            )
+            try:
+                await conversation_manager.append(
+                    ctx,
+                    job.conversation_id,
+                    role=MessageRole.ASSISTANT,
+                    content=text,
+                    message_id=message_id,
+                    job_id=job.job_id,
+                    channel=channel,
+                    locale=job.locale,
+                    agent_id=job.agent_id,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Conversation assistant append failed for job %s (error=%s).",
+                    job.job_id,
+                    type(exc).__name__,
+                )
+
     async def _flush_buffered() -> None:
         nonlocal final_published, pending_approval_webhook
         if not buffered_approval_events:
             return
         approval_envelope: EventEnvelope | None = None
         for trace_event in buffered_approval_events:
+            await _record_trace_side_effects(trace_event)
             captured: list[EventEnvelope] = []
             final_published = (
                 _emit_trace_event_to_bus(
@@ -387,6 +441,27 @@ async def run_graph_job(
             logger.warning("Job %s could not transition to running; skipping.", job.job_id)
             return
 
+        if (
+            conversation_manager is not None
+            and isinstance(graph_input, dict)
+            and job.conversation_id.strip()
+        ):
+            try:
+                thread = await conversation_manager.get_thread(ctx, job.conversation_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Conversation mode refresh failed for job %s (error=%s).",
+                    job.job_id,
+                    type(exc).__name__,
+                )
+            else:
+                if thread is not None:
+                    graph_input["conversation_mode"] = thread.mode.value
+                    graph_input["sub_agent_id"] = thread.active_sub_agent_id
+                    sub_agent_id = thread.active_sub_agent_id
+
         async for mode, payload in graph.astream(
             graph_input,
             config=config,
@@ -410,6 +485,7 @@ async def run_graph_job(
                     buffered_approval_events.extend(trace_events)
                 else:
                     for trace_event in trace_events:
+                        await _record_trace_side_effects(trace_event)
                         final_published = (
                             _emit_trace_event_to_bus(
                                 event_bus,
@@ -424,6 +500,7 @@ async def run_graph_job(
             elif mode == "custom":
                 if isinstance(payload, TraceEvent):
                     # Live node events (tool.*) take the same path as trace events.
+                    await _record_trace_side_effects(payload)
                     final_published = (
                         _emit_trace_event_to_bus(
                             event_bus,
@@ -759,12 +836,14 @@ class MessageService:
         tool_registry: ToolRegistryPort | None = None,
         jobs: JobRepository | None = None,
         event_sender: EventSender | None = None,
+        conversation_manager: ConversationManagerPort | None = None,
     ) -> None:
         self._graph = graph
         self._event_bus = event_bus if event_bus is not None else EventBus()
         self._tool_registry = tool_registry
         self._jobs: JobRepository = jobs if jobs is not None else InMemoryJobRepository()
         self._event_sender = event_sender
+        self._conversation_manager = conversation_manager
         self._in_flight_jobs: dict[tuple[str, str], tuple[WorkspaceContext, Job]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._tasks_by_job: dict[tuple[str, str], asyncio.Task[None]] = {}
@@ -927,6 +1006,33 @@ class MessageService:
 
         job_key = (job.workspace_id, job.job_id)
         try:
+            if self._conversation_manager is not None:
+                thread = await self._conversation_manager.get_or_create_thread(
+                    command.workspace,
+                    command.conversation_id,
+                    agent_id=command.agent_id,
+                )
+                await self._conversation_manager.bind_job(
+                    command.workspace,
+                    command.conversation_id,
+                    job.job_id,
+                    agent_id=command.agent_id,
+                )
+                await self._conversation_manager.append(
+                    command.workspace,
+                    command.conversation_id,
+                    role=MessageRole.USER,
+                    content=command.content,
+                    sender_id=command.sender.id if command.sender else None,
+                    sender_name=command.sender.name if command.sender else None,
+                    job_id=job.job_id,
+                    channel=command.channel,
+                    locale=command.locale,
+                    agent_id=command.agent_id,
+                )
+                turn_input["conversation_mode"] = thread.mode.value
+                turn_input["sub_agent_id"] = thread.active_sub_agent_id
+
             thread_config["configurable"]["job_id"] = job.job_id
 
             # The background task gets its own context with the workspace bound.
@@ -1065,6 +1171,13 @@ class MessageService:
             refreshed_approval_id, _ = await self._checkpoint_pause_state(thread_config)
             if refreshed_approval_id != approval_id:
                 raise ApprovalNotFound(approval_id)
+            if self._conversation_manager is not None and paused_job.conversation_id.strip():
+                await self._conversation_manager.bind_job(
+                    command.workspace,
+                    paused_job.conversation_id,
+                    job.job_id,
+                    agent_id=paused_job.agent_id,
+                )
             thread_config["configurable"]["job_id"] = job.job_id
             task_context = contextvars.copy_context()
             task_context.run(workspace_ctx_var.set, command.workspace)
@@ -1263,6 +1376,7 @@ class MessageService:
                 channel=channel,
                 sub_agent_id=sub_agent_id,
                 event_sender=self._event_sender,
+                conversation_manager=self._conversation_manager,
             )
         except asyncio.CancelledError:
             if not started:
@@ -1307,6 +1421,7 @@ class MessageService:
                 channel=channel,
                 sub_agent_id=sub_agent_id,
                 event_sender=self._event_sender,
+                conversation_manager=self._conversation_manager,
             )
         finally:
             self._in_flight_jobs.pop(job_key, None)

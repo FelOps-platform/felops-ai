@@ -7,8 +7,8 @@ optional ``handoff`` for explicit human-assistance requests.
 
 Rule precedence:
 
-1. ``conversation_mode == "human_control"`` → ``human_control`` (graph ends
-   without an AI reply).
+1. ``conversation_mode`` in ``("human_control", "closed")`` → ``human_control``
+   (graph ends without an AI reply).
 2. Empty/whitespace input → ``greeting`` (clarification path).
 3. Explicit human-assistance request → ``greeting`` with
    ``HandoffReason.ASSISTANCE_REQUESTED`` so the responder can give a
@@ -30,12 +30,21 @@ Import rule: only felops.domain and felops.ports are imported here.
 from __future__ import annotations
 
 import re
+from collections.abc import Awaitable, Callable
 from functools import lru_cache
 from typing import Any
 
 from felops.domain.agent import HandoffReason
+from felops.domain.conversation import ConversationMode
 from felops.domain.state import AgentState
+from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.nodes._message_utils import latest_human_text
+from felops.ports.conversations import ConversationManagerPort
+
+_SILENT_MODES: tuple[str, ...] = (
+    ConversationMode.HUMAN_CONTROL.value,
+    ConversationMode.CLOSED.value,
+)
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
@@ -347,7 +356,7 @@ def _looks_like_question(text: str) -> bool:
 
 def router(state: AgentState) -> dict[str, Any]:
     """Classify the latest human turn into a graph route."""
-    if state.conversation_mode == "human_control":
+    if state.conversation_mode in _SILENT_MODES:
         return {"route": "human_control"}
 
     text = _latest_human_text(state)
@@ -375,3 +384,38 @@ def router(state: AgentState) -> dict[str, Any]:
         return {"route": "greeting"}
 
     return {"route": "question"}
+
+
+def make_router_node(
+    conversation_manager: ConversationManagerPort | None = None,
+) -> Callable[[AgentState], dict[str, Any] | Awaitable[dict[str, Any]]]:
+    """Return the sync router or an async router that refreshes live mode."""
+    if conversation_manager is None:
+        return router
+
+    async def router_node(state: AgentState) -> dict[str, Any]:
+        thread = None
+        if state.conversation_id.strip():
+            thread = await conversation_manager.get_thread(
+                WorkspaceContext(workspace_id=state.workspace_id),
+                state.conversation_id,
+            )
+        effective_mode = (
+            thread.mode.value if thread is not None else state.conversation_mode
+        )
+        if effective_mode in _SILENT_MODES:
+            if thread is not None:
+                return {
+                    "route": "human_control",
+                    "conversation_mode": effective_mode,
+                    "sub_agent_id": thread.active_sub_agent_id,
+                }
+            return {"route": "human_control"}
+
+        result = router(state.model_copy(update={"conversation_mode": effective_mode}))
+        if thread is not None:
+            result["conversation_mode"] = effective_mode
+            result["sub_agent_id"] = thread.active_sub_agent_id
+        return result
+
+    return router_node

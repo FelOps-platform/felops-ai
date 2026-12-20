@@ -1945,3 +1945,567 @@ async def test_checkpointerless_compiled_graph_completes_without_aget_state_cras
 
     assert job.status is JobStatus.DONE
     assert [e.type for e in events] == [EventType.MESSAGE_FINAL, EventType.JOB_COMPLETED]
+
+
+# ---------------------------------------------------------------------------
+# ConversationManager integration (Task 4.2)
+# ---------------------------------------------------------------------------
+
+
+class _RecordingWebhookSender:
+    def __init__(self) -> None:
+        self.events: list[EventEnvelope] = []
+
+    async def send(self, envelope: EventEnvelope) -> bool:
+        self.events.append(envelope)
+        return True
+
+
+class _RecordingLLM(StubLLMProvider):
+    def __init__(self, answer: str = "Standard delivery costs AED 25.") -> None:
+        super().__init__()
+        self.answer = answer
+        self.requests: list[object] = []
+
+    async def complete(self, req):  # noqa: ANN001
+        self.requests.append(req)
+        return await super().complete(req)
+
+    async def stream(self, req):  # noqa: ANN001
+        import json
+
+        self.requests.append(req)
+        yield LLMChunk(
+            delta=json.dumps(
+                {
+                    "answer": self.answer,
+                    "confidence": 0.95,
+                    "citations": [1],
+                }
+            )
+        )
+        yield LLMChunk(finish_reason="stop")
+
+
+@pytest.mark.asyncio
+async def test_human_control_silence_preserves_history_and_resume_restores_context() -> None:
+    from langchain_core.messages import AIMessage
+
+    from felops.domain.conversation import ConversationMode, MessageRole
+    from felops.orchestrator.graph import make_thread_config
+    from felops.services.conversation_manager import ConversationManager
+
+    ctx = WorkspaceContext(workspace_id="ws-1")
+    cm = ConversationManager()
+    sender = _RecordingWebhookSender()
+    retriever = FakeRetriever(
+        [
+            RetrievedChunk(
+                chunk_id="c1",
+                source_id="s1",
+                content="Standard delivery costs AED 25.",
+                score=0.95,
+                metadata={"source_name": "Shipping"},
+            )
+        ]
+    )
+    llm = _RecordingLLM()
+    tool_calls: list[str] = []
+
+    class _CountingToolExecutor:
+        async def execute(self, *args, **kwargs):  # noqa: ANN002, ANN003
+            tool_calls.append("called")
+            raise AssertionError("tool executor must not be called during human_control")
+
+    graph = build_graph(
+        llm=llm,
+        retriever=retriever,
+        tool_executor=_CountingToolExecutor(),  # type: ignore[arg-type]
+        guardrails_block_predicate=lambda _text: True,
+        conversation_manager=cm,
+    )
+    service = MessageService(graph, event_sender=sender, conversation_manager=cm)
+
+    await cm.set_mode(ctx, "conv-hc", ConversationMode.HUMAN_CONTROL, actor="operator-1")
+    job1 = await service.submit_message(
+        _make_command(
+            conversation_id="conv-hc",
+            idempotency_key="hc-1",
+            content="My order #1042 arrived damaged",
+            sender=JobSender(id="cus-1", name="Sara"),
+        )
+    )
+    await _drain_tasks(service)
+
+    assert job1.status is JobStatus.DONE
+    assert llm.requests == []
+    assert retriever.calls == []
+    assert tool_calls == []
+
+    history = service.event_bus._history.get(("ws-1", "conv-hc"), ())
+    assert not any(
+        e.type in {EventType.MESSAGE_DELTA, EventType.MESSAGE_FINAL, EventType.HANDOFF_REQUESTED}
+        for e in history
+    )
+    assert [e.type for e in sender.events] == [EventType.JOB_COMPLETED]
+    assert sender.events[0].data == {"status": "done"}
+    assert sender.events[0].job_id == job1.job_id
+
+    thread_cfg = make_thread_config("ws-1", "conv-hc")
+    snapshot = await graph.aget_state(thread_cfg)
+    assert not any(isinstance(m, AIMessage) for m in snapshot.values["messages"])
+    assert [m.content for m in snapshot.values["messages"] if isinstance(m, HumanMessage)] == [
+        "My order #1042 arrived damaged"
+    ]
+
+    messages_after_hc = await cm.list_messages(ctx, "conv-hc")
+    assert [(m.seq, m.role, m.content) for m in messages_after_hc] == [
+        (1, MessageRole.USER, "My order #1042 arrived damaged")
+    ]
+    assert messages_after_hc[0].sender_id == "cus-1"
+    assert messages_after_hc[0].sender_name == "Sara"
+    assert messages_after_hc[0].job_id == job1.job_id
+    bound_thread = await cm.get_thread_for_job(ctx, job1.job_id)
+    assert bound_thread is not None
+    assert bound_thread.conversation_id == "conv-hc"
+
+    # Switch back to active on a graph without block_predicate; verify prior takeover
+    # message is present in LLM request context and assistant reply is stored.
+    resumed_graph = build_graph(
+        checkpointer=graph.checkpointer,
+        llm=llm,
+        retriever=retriever,
+        conversation_manager=cm,
+    )
+    resumed_service = MessageService(
+        resumed_graph, event_sender=sender, conversation_manager=cm
+    )
+    await cm.set_mode(ctx, "conv-hc", ConversationMode.ACTIVE, actor="operator-1")
+    job2 = await resumed_service.submit_message(
+        _make_command(
+            conversation_id="conv-hc",
+            idempotency_key="hc-2",
+            content="How much does standard delivery cost?",
+        )
+    )
+    await _drain_tasks(resumed_service)
+
+    assert job2.status is JobStatus.DONE
+    assert len(llm.requests) == 1
+    llm_messages = llm.requests[0].messages  # type: ignore[attr-defined]
+    assert any("My order #1042 arrived damaged" in m.content for m in llm_messages)
+    assert any("How much does standard delivery cost?" in m.content for m in llm_messages)
+
+    messages_after_resume = await cm.list_messages(ctx, "conv-hc")
+    assert [(m.seq, m.role) for m in messages_after_resume] == [
+        (1, MessageRole.USER),
+        (2, MessageRole.USER),
+        (3, MessageRole.ASSISTANT),
+    ]
+    assert messages_after_resume[2].content == "Standard delivery costs AED 25."
+    assert messages_after_resume[2].job_id == job2.job_id
+
+
+@pytest.mark.asyncio
+async def test_handoff_requested_persists_assistance_before_sse_publish_and_respects_takeover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from felops.domain.conversation import ConversationMode
+    from felops.services.conversation_manager import ConversationManager
+
+    ctx = WorkspaceContext(workspace_id="ws-1")
+    cm = ConversationManager()
+    handoff_ev = TraceEvent(
+        event_type=EventType.HANDOFF_REQUESTED.value,
+        data={"reason": "assistance_requested"},
+    )
+    final_ev = TraceEvent(
+        event_type=EventType.MESSAGE_FINAL.value,
+        data={"message_id": "msg-handoff-1", "text": "Connecting you.", "citations": []},
+    )
+    graph = _make_graph(
+        _stream_updates({"responder": {"execution_trace": [handoff_ev, final_ev]}})
+    )
+    service = MessageService(graph, conversation_manager=cm)
+    observed: dict[str, object] = {}
+    orig_publish = service.event_bus.publish
+
+    def _capture_publish(**kwargs):
+        if kwargs["event_type"] is EventType.HANDOFF_REQUESTED:
+            conv_id = kwargs["conversation_id"]
+            thread = cm.repository._threads.get((kwargs["workspace_id"], conv_id))
+            observed[conv_id] = thread.mode if thread is not None else None
+        return orig_publish(**kwargs)
+
+    monkeypatch.setattr(service.event_bus, "publish", _capture_publish)
+
+    # Active -> assistance_requested strictly before SSE publish.
+    await service.submit_message(
+        _make_command(conversation_id="conv-ho-active", idempotency_key="ho-1")
+    )
+    await _drain_tasks(service)
+    assert observed["conv-ho-active"] is ConversationMode.ASSISTANCE_REQUESTED
+
+    # Never overwrite human_control or closed.
+    for conv_id, initial_mode, key in (
+        ("conv-ho-hc", ConversationMode.HUMAN_CONTROL, "ho-2"),
+        ("conv-ho-closed", ConversationMode.CLOSED, "ho-3"),
+    ):
+        await cm.set_mode(ctx, conv_id, initial_mode, actor="operator-1")
+        await service.submit_message(
+            _make_command(conversation_id=conv_id, idempotency_key=key)
+        )
+        await _drain_tasks(service)
+        assert observed[conv_id] is initial_mode
+        stored = await cm.get_thread(ctx, conv_id)
+        assert stored is not None
+        assert stored.mode is initial_mode
+
+
+@pytest.mark.asyncio
+async def test_closed_mode_silences_and_reopens_cleanly() -> None:
+    from felops.domain.conversation import ConversationMode, MessageRole
+    from felops.services.conversation_manager import ConversationManager
+
+    ctx = WorkspaceContext(workspace_id="ws-1")
+    cm = ConversationManager()
+    sender = _RecordingWebhookSender()
+    llm = _RecordingLLM()
+    retriever = FakeRetriever(
+        [
+            RetrievedChunk(
+                chunk_id="c1",
+                source_id="s1",
+                content="Returns are accepted within 14 days.",
+                score=0.95,
+                metadata={"source_name": "Returns"},
+            )
+        ]
+    )
+    graph = build_graph(llm=llm, retriever=retriever, conversation_manager=cm)
+    service = MessageService(graph, event_sender=sender, conversation_manager=cm)
+
+    await cm.set_mode(ctx, "conv-closed", ConversationMode.CLOSED, actor="operator-1")
+    job1 = await service.submit_message(
+        _make_command(
+            conversation_id="conv-closed",
+            idempotency_key="closed-1",
+            content="Is my return still valid?",
+        )
+    )
+    await _drain_tasks(service)
+
+    assert job1.status is JobStatus.DONE
+    assert llm.requests == []
+    assert retriever.calls == []
+    assert [e.type for e in sender.events] == [EventType.JOB_COMPLETED]
+    assert sender.events[0].data == {"status": "done"}
+    msgs_closed = await cm.list_messages(ctx, "conv-closed")
+    assert [(m.role, m.content) for m in msgs_closed] == [
+        (MessageRole.USER, "Is my return still valid?")
+    ]
+
+    await cm.set_mode(ctx, "conv-closed", ConversationMode.ACTIVE, actor="operator-1")
+    job2 = await service.submit_message(
+        _make_command(
+            conversation_id="conv-closed",
+            idempotency_key="closed-2",
+            content="What is your return policy?",
+        )
+    )
+    await _drain_tasks(service)
+
+    assert job2.status is JobStatus.DONE
+    assert len(llm.requests) == 1
+    msgs_reopened = await cm.list_messages(ctx, "conv-closed")
+    assert [m.role for m in msgs_reopened] == [
+        MessageRole.USER,
+        MessageRole.USER,
+        MessageRole.ASSISTANT,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_key_and_busy_do_not_append_duplicate_or_orphan_messages() -> None:
+    from felops.domain.conversation import MessageRole
+    from felops.services.conversation_manager import ConversationManager
+
+    ctx = WorkspaceContext(workspace_id="ws-1")
+    cm = ConversationManager()
+    gate = asyncio.Event()
+
+    async def _slow(*_args, **_kwargs):
+        await gate.wait()
+
+    graph = _make_graph(_slow)
+    service = MessageService(graph, conversation_manager=cm)
+
+    job1 = await service.submit_message(
+        _make_command(
+            conversation_id="conv-idem",
+            idempotency_key="idem-first",
+            content="First message",
+        )
+    )
+    with pytest.raises(ConversationBusy):
+        await service.submit_message(
+            _make_command(
+                conversation_id="conv-idem",
+                idempotency_key="idem-busy",
+                content="Busy rejected message",
+            )
+        )
+    with pytest.raises(DuplicateIdempotencyKey):
+        await service.submit_message(
+            _make_command(
+                conversation_id="conv-idem",
+                idempotency_key="idem-first",
+                content="Duplicate key message",
+            )
+        )
+    gate.set()
+    await _drain_tasks(service)
+
+    msgs = await cm.list_messages(ctx, "conv-idem")
+    assert [(m.seq, m.role, m.content, m.job_id) for m in msgs] == [
+        (1, MessageRole.USER, "First message", job1.job_id)
+    ]
+    thread = await cm.get_thread(ctx, "conv-idem")
+    assert thread is not None
+    assert thread.last_job_id == job1.job_id
+    assert thread.message_count == 1
+
+
+@pytest.mark.asyncio
+async def test_approval_holding_reply_and_resume_job_binding_persist_in_conversation() -> None:
+    from pathlib import Path
+
+    from felops.domain.conversation import MessageRole
+    from felops.domain.tools import ToolResult
+    from felops.services.conversation_manager import ConversationManager
+    from felops.services.executor import Executor
+    from felops.services.message_service import ResumeApprovalCommand
+    from felops.services.policy import PolicyEngine
+    from tests.fakes.scripted_llm import ScriptedLLM, answer_step, tool_step
+
+    class _OkConnector:
+        async def call(self, _request, _ctx):  # noqa: ANN001
+            return ToolResult(status="succeeded", data={"invoice_id": "INV-2210", "status": "sent"})
+
+    root = Path(__file__).resolve().parents[3]
+    registry = ToolRegistry.from_files(
+        root / "fixtures" / "catalog" / "catalog.json",
+        root / "config" / "subagents",
+    )
+    llm = ScriptedLLM(
+        [
+            tool_step(
+                "send_invoice",
+                {
+                    "invoice_number": "INV-2210",
+                    "amount": 349.0,
+                    "recipient_email": "sara.ali@example.com",
+                    "order_number": "#1042",
+                },
+                call_id="call_cm_apr",
+            ),
+            answer_step("Invoice INV-2210 has been sent."),
+        ]
+    )
+    cm = ConversationManager()
+    graph = build_graph(
+        llm=llm,
+        tool_registry=registry,
+        policy_evaluator=PolicyEngine(registry),
+        tool_executor=Executor(registry, _OkConnector()),  # type: ignore[arg-type]
+        conversation_manager=cm,
+    )
+    service = MessageService(graph, tool_registry=registry, conversation_manager=cm)
+    cfg = AgentConfig(
+        name="Support",
+        instructions=AgentInstructions(role="Help customers."),
+        tools=[AgentToolConfig(tool_id="send_invoice", requires_approval=True)],
+    )
+    ctx = WorkspaceContext(workspace_id="ws-1")
+
+    job1 = await service.submit_message(
+        _make_command(
+            conversation_id="conv-cm-apr",
+            idempotency_key="idem-cm-apr-1",
+            content="Send invoice INV-2210",
+            agent_config=cfg,
+        )
+    )
+    await _drain_tasks(service)
+    assert job1.status is JobStatus.WAITING_APPROVAL
+    assert job1.approval_id is not None
+
+    thread_after_pause = await cm.get_thread_for_job(ctx, job1.job_id)
+    assert thread_after_pause is not None
+    assert thread_after_pause.conversation_id == "conv-cm-apr"
+
+    msgs_after_pause = await cm.list_messages(ctx, "conv-cm-apr")
+    assert len(msgs_after_pause) == 2
+    assert msgs_after_pause[0].role is MessageRole.USER
+    assert msgs_after_pause[1].role is MessageRole.ASSISTANT
+    assert msgs_after_pause[1].job_id == job1.job_id
+    assert "approval" in msgs_after_pause[1].content.lower()
+
+    resume_job = await service.resume_approval(
+        ResumeApprovalCommand(
+            workspace=ctx,
+            approval_id=job1.approval_id,
+            decision="approved",
+            approver_id="usr_mgr_1",
+            agent_config=cfg,
+        )
+    )
+    await _drain_tasks(service)
+    assert resume_job.status is JobStatus.DONE
+
+    thread_after_resume = await cm.get_thread_for_job(ctx, resume_job.job_id)
+    assert thread_after_resume is not None
+    assert thread_after_resume.conversation_id == "conv-cm-apr"
+    assert thread_after_resume.last_job_id == resume_job.job_id
+
+    msgs_after_resume = await cm.list_messages(ctx, "conv-cm-apr")
+    assert [m.role for m in msgs_after_resume] == [
+        MessageRole.USER,
+        MessageRole.ASSISTANT,
+        MessageRole.ASSISTANT,
+    ]
+    assert msgs_after_resume[2].job_id == resume_job.job_id
+    assert "INV-2210" in msgs_after_resume[2].content
+
+
+@pytest.mark.asyncio
+async def test_run_graph_job_refreshes_live_mode_after_202_before_streaming() -> None:
+    from felops.domain.conversation import ConversationMode
+    from felops.services.conversation_manager import ConversationManager
+    from felops.services.jobs import InMemoryJobRepository
+
+    cm = ConversationManager()
+
+    class _SwitchToTakeoverOnRunningRepo(InMemoryJobRepository):
+        async def transition(
+            self,
+            ctx: WorkspaceContext,
+            job_id,
+            to: JobStatus,
+            *,
+            error: str | None = None,
+            approval_id: str | None = None,
+        ) -> bool:
+            ok = await super().transition(
+                ctx, job_id, to, error=error, approval_id=approval_id
+            )
+            if ok and to is JobStatus.RUNNING:
+                await cm.set_mode(
+                    ctx, "conv-race", ConversationMode.HUMAN_CONTROL, actor="op-race"
+                )
+            return ok
+
+    llm = _RecordingLLM()
+    retriever = FakeRetriever()
+    graph = build_graph(llm=llm, retriever=retriever, conversation_manager=cm)
+    service = MessageService(
+        graph,
+        jobs=_SwitchToTakeoverOnRunningRepo(),
+        conversation_manager=cm,
+    )
+    job = await service.submit_message(
+        _make_command(
+            conversation_id="conv-race",
+            idempotency_key="race-1",
+            content="Where is my package?",
+        )
+    )
+    await _drain_tasks(service)
+
+    assert job.status is JobStatus.DONE
+    assert llm.requests == []
+    assert retriever.calls == []
+    history = service.event_bus._history.get(("ws-1", "conv-race"), ())
+    assert not any(e.type is EventType.MESSAGE_FINAL for e in history)
+
+
+@pytest.mark.asyncio
+async def test_conversation_manager_failures_in_run_graph_job_are_fail_soft(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from felops.services.conversation_manager import ConversationManager
+
+    class _FailingCM(ConversationManager):
+        async def get_thread(self, ctx, conversation_id):  # noqa: ANN001
+            raise RuntimeError("secret-get-thread-detail")
+
+        async def request_assistance(  # noqa: ANN001
+            self, ctx, conversation_id, *, actor="system", agent_id=None
+        ):
+            raise RuntimeError("secret-assistance-detail")
+
+        async def append(  # noqa: ANN001
+            self,
+            ctx,
+            conversation_id,
+            *,
+            role,
+            content,
+            message_id=None,
+            sender_id=None,
+            sender_name=None,
+            job_id=None,
+            channel="",
+            locale="en",
+            agent_id=None,
+        ):
+            if role.value == "assistant":
+                raise RuntimeError("secret-append-detail")
+            return await super().append(
+                ctx,
+                conversation_id,
+                role=role,
+                content=content,
+                message_id=message_id,
+                sender_id=sender_id,
+                sender_name=sender_name,
+                job_id=job_id,
+                channel=channel,
+                locale=locale,
+                agent_id=agent_id,
+            )
+
+    handoff_ev = TraceEvent(
+        event_type=EventType.HANDOFF_REQUESTED.value,
+        data={"reason": "low_confidence"},
+    )
+    final_ev = TraceEvent(
+        event_type=EventType.MESSAGE_FINAL.value,
+        data={"message_id": "msg-fs-1", "text": "Fallback reply.", "citations": []},
+    )
+    graph = _make_graph(
+        _stream_updates({"responder": {"execution_trace": [handoff_ev, final_ev]}})
+    )
+    service = MessageService(graph, conversation_manager=_FailingCM())
+    caplog.set_level(logging.WARNING)
+
+    job = await service.submit_message(
+        _make_command(
+            conversation_id="conv-failsoft",
+            idempotency_key="fs-1",
+            channel="whatsapp",
+        )
+    )
+    await _drain_tasks(service)
+
+    assert job.status is JobStatus.DONE
+    history = service.event_bus._history.get(("ws-1", "conv-failsoft"), ())
+    assert [e.type for e in history] == [
+        EventType.HANDOFF_REQUESTED,
+        EventType.MESSAGE_FINAL,
+        EventType.JOB_COMPLETED,
+    ]
+    assert "RuntimeError" in caplog.text
+    assert "secret-get-thread-detail" not in caplog.text
+    assert "secret-assistance-detail" not in caplog.text
+    assert "secret-append-detail" not in caplog.text

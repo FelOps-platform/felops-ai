@@ -27,6 +27,7 @@ from typing import Any
 from langchain_core.messages import AIMessage
 
 from felops.domain.agent import HandoffReason
+from felops.domain.conversation import ConversationMode
 from felops.domain.events import EventType
 from felops.domain.policy import PolicyDecision
 from felops.domain.state import AgentState, TraceEvent
@@ -329,11 +330,17 @@ def make_responder_node(
             )
         )
 
-        return {
+        update: dict[str, Any] = {
             "messages": [reply],
             "execution_trace": trace_events,
             "handoff": handoff,
         }
+        if (
+            handoff is not None
+            and state.conversation_mode == ConversationMode.ACTIVE.value
+        ):
+            update["conversation_mode"] = ConversationMode.ASSISTANCE_REQUESTED.value
+        return update
 
     return responder_node
 

@@ -4,15 +4,19 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
-from felops.domain.agent import HandoffReason
+from felops.domain.agent import DEFAULT_SUB_AGENT_ID, HandoffReason
+from felops.domain.conversation import ConversationMode
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentState, Plan, PlanStep
+from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.nodes.guardrails import (
     guardrails_in,
     make_guardrails_in_node,
 )
+from felops.services.conversation_manager import ConversationManager
 
 _EXPECTED_RESET = {
     "guardrails_blocked": False,
@@ -175,3 +179,107 @@ class TestBlockPredicate:
         state = AgentState(workspace_id="ws-test", agent_id="agent-test")
         node = make_guardrails_in_node(block_predicate=lambda text: bool(text))
         assert node(state)["guardrails_blocked"] is False
+
+
+class TestSilentConversationModes:
+    @pytest.mark.parametrize("mode", ["human_control", "closed"])
+    def test_sync_silent_mode_bypasses_block_predicate(self, mode: str):
+        called = False
+
+        def predicate(_text: str) -> bool:
+            nonlocal called
+            called = True
+            return True
+
+        node = make_guardrails_in_node(block_predicate=predicate)
+        update = node(_state(text="forbidden text", conversation_mode=mode))
+        assert called is False
+        assert update["guardrails_blocked"] is False
+        assert update["route"] is None
+        assert "execution_trace" not in update
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED]
+    )
+    async def test_async_refreshes_silent_mode_and_bypasses_block_predicate(
+        self, mode: ConversationMode
+    ):
+        cm = ConversationManager()
+        ctx = WorkspaceContext(workspace_id="ws-test")
+        await cm.set_mode(ctx, "conv-silent", mode, actor="operator-1")
+        called = False
+
+        def predicate(_text: str) -> bool:
+            nonlocal called
+            called = True
+            return True
+
+        node = make_guardrails_in_node(
+            block_predicate=predicate,
+            conversation_manager=cm,
+        )
+        state = AgentState(
+            workspace_id="ws-test",
+            agent_id="agent-test",
+            conversation_id="conv-silent",
+            conversation_mode="active",
+            messages=[HumanMessage(content="forbidden text")],
+        )
+        update = await node(state)
+        assert called is False
+        assert update["guardrails_blocked"] is False
+        assert update["conversation_mode"] == mode.value
+        assert update["sub_agent_id"] == DEFAULT_SUB_AGENT_ID
+
+    @pytest.mark.asyncio
+    async def test_async_refreshes_active_mode_and_runs_block_predicate(self):
+        cm = ConversationManager()
+        ctx = WorkspaceContext(workspace_id="ws-test")
+        await cm.set_mode(ctx, "conv-resume", ConversationMode.HUMAN_CONTROL, actor="op-1")
+        await cm.set_mode(ctx, "conv-resume", ConversationMode.ACTIVE, actor="op-1")
+
+        node = make_guardrails_in_node(
+            block_predicate=lambda text: "forbidden" in text,
+            conversation_manager=cm,
+        )
+        state = AgentState(
+            workspace_id="ws-test",
+            agent_id="agent-test",
+            conversation_id="conv-resume",
+            conversation_mode="human_control",
+            messages=[HumanMessage(content="forbidden text")],
+        )
+        update = await node(state)
+        assert update["guardrails_blocked"] is True
+        assert update["conversation_mode"] == ConversationMode.ACTIVE.value
+        assert update["sub_agent_id"] == DEFAULT_SUB_AGENT_ID
+
+    @pytest.mark.asyncio
+    async def test_async_falls_back_to_state_mode_when_thread_missing_or_blank(self):
+        cm = ConversationManager()
+        node = make_guardrails_in_node(
+            block_predicate=lambda _text: True,
+            conversation_manager=cm,
+        )
+        missing_thread = AgentState(
+            workspace_id="ws-test",
+            agent_id="agent-test",
+            conversation_id="conv-missing",
+            conversation_mode="closed",
+            messages=[HumanMessage(content="hello")],
+        )
+        update_missing = await node(missing_thread)
+        assert update_missing["guardrails_blocked"] is False
+        assert "conversation_mode" not in update_missing
+
+        blank_conv = AgentState(
+            workspace_id="ws-test",
+            agent_id="agent-test",
+            conversation_id="   ",
+            conversation_mode="active",
+            messages=[HumanMessage(content="hello")],
+        )
+        update_blank = await node(blank_conv)
+        assert update_blank["guardrails_blocked"] is True
+        assert "conversation_mode" not in update_blank

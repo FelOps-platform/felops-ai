@@ -8,9 +8,13 @@ from pathlib import Path
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
-from felops.domain.agent import HandoffReason
+from felops.domain.agent import DEFAULT_SUB_AGENT_ID, HandoffReason
+from felops.domain.conversation import ConversationMode
 from felops.domain.state import AgentState
+from felops.domain.workspace import WorkspaceContext
+from felops.orchestrator.nodes import make_router_node
 from felops.orchestrator.nodes.router import _contains_any, router
+from felops.services.conversation_manager import ConversationManager
 
 _QA_SEED = Path(__file__).resolve().parents[3] / "fixtures" / "qa" / "qa_seed.jsonl"
 
@@ -48,6 +52,84 @@ class TestHumanControl:
     def test_human_control_mode_has_no_handoff(self):
         result = router(_state("hello", conversation_mode="human_control"))
         assert "handoff" not in result
+
+    @pytest.mark.parametrize("text", ["How much is delivery?", "I want to talk to a human"])
+    def test_closed_mode_routes_to_human_control_without_handoff(self, text: str):
+        result = router(_state(text, conversation_mode="closed"))
+        assert result == {"route": "human_control"}
+        assert "handoff" not in result
+
+
+class TestMakeRouterNode:
+    def test_returns_sync_router_when_no_conversation_manager(self):
+        assert make_router_node() is router
+        assert make_router_node(None) is router
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED]
+    )
+    async def test_async_refreshes_silent_mode_and_sub_agent_id(self, mode: ConversationMode):
+        cm = ConversationManager()
+        ctx = WorkspaceContext(workspace_id="ws-test")
+        await cm.set_mode(ctx, "conv-silent", mode, actor="op-1")
+        node = make_router_node(cm)
+        state = AgentState(
+            workspace_id="ws-test",
+            agent_id="agent-test",
+            conversation_id="conv-silent",
+            conversation_mode="active",
+            messages=[HumanMessage(content="I want to speak to a human")],
+        )
+        result = await node(state)
+        assert result == {
+            "route": "human_control",
+            "conversation_mode": mode.value,
+            "sub_agent_id": DEFAULT_SUB_AGENT_ID,
+        }
+
+    @pytest.mark.asyncio
+    async def test_async_refreshes_resumed_active_mode_and_classifies(self):
+        cm = ConversationManager()
+        ctx = WorkspaceContext(workspace_id="ws-test")
+        await cm.set_mode(ctx, "conv-active", ConversationMode.HUMAN_CONTROL, actor="op-1")
+        await cm.set_mode(ctx, "conv-active", ConversationMode.ACTIVE, actor="op-1")
+        node = make_router_node(cm)
+        state = AgentState(
+            workspace_id="ws-test",
+            agent_id="agent-test",
+            conversation_id="conv-active",
+            conversation_mode="human_control",
+            messages=[HumanMessage(content="What is your refund policy?")],
+        )
+        result = await node(state)
+        assert result == {
+            "route": "question",
+            "conversation_mode": ConversationMode.ACTIVE.value,
+            "sub_agent_id": DEFAULT_SUB_AGENT_ID,
+        }
+
+    @pytest.mark.asyncio
+    async def test_async_missing_thread_and_blank_conv_fall_back_to_state(self):
+        cm = ConversationManager()
+        node = make_router_node(cm)
+        missing = AgentState(
+            workspace_id="ws-test",
+            agent_id="agent-test",
+            conversation_id="conv-missing",
+            conversation_mode="closed",
+            messages=[HumanMessage(content="What is your refund policy?")],
+        )
+        assert await node(missing) == {"route": "human_control"}
+
+        blank = AgentState(
+            workspace_id="ws-test",
+            agent_id="agent-test",
+            conversation_id="  ",
+            conversation_mode="active",
+            messages=[HumanMessage(content="hello")],
+        )
+        assert await node(blank) == {"route": "greeting"}
 
 
 class TestEmptyInput:

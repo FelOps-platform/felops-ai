@@ -26,9 +26,10 @@ from felops.orchestrator.nodes import (
     make_reasoner_node,
     make_responder_node,
     make_retriever_node,
+    make_router_node,
     make_tool_selector_node,
-    router,
 )
+from felops.ports.conversations import ConversationManagerPort
 from felops.ports.llm import LLMProvider
 from felops.ports.planner import PlannerPort
 from felops.ports.policy import PolicyEvaluator
@@ -132,6 +133,7 @@ def build_graph(
     approval_ttl_seconds: float = 86_400.0,
     clock: Callable[[], datetime] | None = None,
     guardrails_block_predicate: Callable[[str], bool] | None = None,
+    conversation_manager: ConversationManagerPort | None = None,
 ) -> CompiledStateGraph:
     """Compile Graph v2 with optional application-provided adapters.
 
@@ -183,9 +185,15 @@ def build_graph(
     builder = StateGraph(AgentState)
     builder.add_node(
         "guardrails_in",
-        make_guardrails_in_node(block_predicate=guardrails_block_predicate),
+        make_guardrails_in_node(
+            block_predicate=guardrails_block_predicate,
+            conversation_manager=conversation_manager,
+        ),
     )
-    builder.add_node("router", router)
+    builder.add_node(
+        "router",
+        make_router_node(conversation_manager=conversation_manager),
+    )
     builder.add_node(
         "planner",
         make_planner_node(

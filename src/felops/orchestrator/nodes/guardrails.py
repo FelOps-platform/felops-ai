@@ -18,11 +18,22 @@ Import rule: only felops.domain and felops.ports are imported here.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
+from felops.domain.conversation import SILENT_CONVERSATION_MODES
 from felops.domain.state import AgentState
+from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.nodes._message_utils import latest_human_text
+from felops.ports.conversations import ConversationManagerPort
+
+_SILENT_MODE_VALUES: frozenset[str] = frozenset(
+    mode.value for mode in SILENT_CONVERSATION_MODES
+)
+
+
+def _is_silent_mode(mode: str) -> bool:
+    return mode in _SILENT_MODE_VALUES
 
 
 def _reset_transient_state() -> dict[str, Any]:
@@ -53,8 +64,10 @@ def _reset_transient_state() -> dict[str, Any]:
 
 
 def make_guardrails_in_node(
-    *, block_predicate: Callable[[str], bool] | None = None
-) -> Callable[[AgentState], dict[str, Any]]:
+    *,
+    block_predicate: Callable[[str], bool] | None = None,
+    conversation_manager: ConversationManagerPort | None = None,
+) -> Callable[[AgentState], dict[str, Any] | Awaitable[dict[str, Any]]]:
     """Build the input guardrails node.
 
     Parameters
@@ -63,17 +76,47 @@ def make_guardrails_in_node(
         Optional callable receiving the latest human message text.  When it
         returns ``True`` the turn is blocked; ``None`` keeps the P1
         pass-through behavior.
+    conversation_manager:
+        Optional conversation manager port.  When supplied, the returned node
+        is async and refreshes ``conversation_mode`` and ``sub_agent_id`` from
+        the durable thread before deciding whether to run ``block_predicate``.
     """
 
-    def guardrails_in_node(state: AgentState) -> dict[str, Any]:
+    if conversation_manager is None:
+
+        def guardrails_in_node(state: AgentState) -> dict[str, Any]:
+            update = _reset_transient_state()
+            if _is_silent_mode(state.conversation_mode):
+                return update
+            if block_predicate is not None:
+                text = latest_human_text(state)
+                if block_predicate(text):
+                    update["guardrails_blocked"] = True
+            return update
+
+        return guardrails_in_node
+
+    async def async_guardrails_in_node(state: AgentState) -> dict[str, Any]:
         update = _reset_transient_state()
+        effective_mode = state.conversation_mode
+        if state.conversation_id.strip():
+            thread = await conversation_manager.get_thread(
+                WorkspaceContext(workspace_id=state.workspace_id),
+                state.conversation_id,
+            )
+            if thread is not None:
+                effective_mode = thread.mode.value
+                update["conversation_mode"] = effective_mode
+                update["sub_agent_id"] = thread.active_sub_agent_id
+        if _is_silent_mode(effective_mode):
+            return update
         if block_predicate is not None:
             text = latest_human_text(state)
             if block_predicate(text):
                 update["guardrails_blocked"] = True
         return update
 
-    return guardrails_in_node
+    return async_guardrails_in_node
 
 
 guardrails_in = make_guardrails_in_node()

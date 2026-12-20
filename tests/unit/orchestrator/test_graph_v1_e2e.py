@@ -10,10 +10,13 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.domain.agent import HandoffReason
+from felops.domain.conversation import ConversationMode
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentConfig, AgentInstructions, AgentState
+from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.graph import build_graph, make_thread_config
 from felops.ports.llm import LLMChunk, LLMRequest
+from felops.services.conversation_manager import ConversationManager
 from tests.fakes.llm import StubLLMProvider
 from tests.fakes.retriever import FakeRetriever
 
@@ -207,3 +210,102 @@ async def test_multi_turn_graph_resets_low_confidence_state_across_turns():
     assert second_result["confidence"] == 0.0
     assert second_result["guardrails_blocked"] is False
     assert second_result["messages"][-1].content == "Hello! How can I help you today?"
+
+
+@pytest.mark.asyncio
+async def test_closed_mode_exits_silently_without_llm_retrieval_or_guardrail_refusal():
+    retriever = FakeRetriever()
+    retriever.seed(
+        [
+            RetrievedChunk(
+                chunk_id="delivery-1",
+                source_id="shipping-delivery",
+                content="Standard delivery costs AED 25.",
+                score=0.95,
+                metadata={"source_name": "Shipping and delivery"},
+            )
+        ],
+        workspace_id="ws-e2e",
+        agent_id="agent-e2e",
+    )
+    llm = JsonAnswerLLM()
+    graph = build_graph(
+        llm=llm,
+        prompt_store=FilePromptStore(ROOT / "prompts"),
+        retriever=retriever,
+        guardrails_block_predicate=lambda _text: True,
+    )
+    state, config = _state("What is the return window?", thread="closed-mode")
+    state.conversation_mode = "closed"
+    result = await graph.ainvoke(state, config=config)
+
+    assert result["route"] == "human_control"
+    assert result["guardrails_blocked"] is False
+    assert not any(isinstance(message, AIMessage) for message in result["messages"])
+    assert not any(event.event_type == "message.final" for event in result["execution_trace"])
+    assert not any(event.event_type == "retrieval.completed" for event in result["execution_trace"])
+    assert llm.requests == []
+    assert retriever.calls == []
+
+
+@pytest.mark.asyncio
+async def test_graph_with_conversation_manager_silences_and_resumes_with_checkpoint_history():
+    cm = ConversationManager()
+    ctx = WorkspaceContext(workspace_id="ws-e2e")
+    retriever = FakeRetriever()
+    retriever.seed(
+        [
+            RetrievedChunk(
+                chunk_id="delivery-1",
+                source_id="shipping-delivery",
+                content="Standard delivery costs AED 25.",
+                score=0.95,
+                metadata={"source_name": "Shipping and delivery"},
+            )
+        ],
+        workspace_id="ws-e2e",
+        agent_id="agent-e2e",
+    )
+    llm = JsonAnswerLLM()
+    graph = build_graph(
+        llm=llm,
+        prompt_store=FilePromptStore(ROOT / "prompts"),
+        retriever=retriever,
+        conversation_manager=cm,
+        guardrails_block_predicate=lambda _text: True,
+    )
+    await cm.set_mode(ctx, "cm-flow", ConversationMode.HUMAN_CONTROL, actor="op-1")
+    silent_state, config = _state("Customer question during takeover", thread="cm-flow")
+    silent_result = await graph.ainvoke(silent_state, config=config)
+
+    assert silent_result["conversation_mode"] == "human_control"
+    assert silent_result["route"] == "human_control"
+    assert silent_result["guardrails_blocked"] is False
+    assert not any(isinstance(m, AIMessage) for m in silent_result["messages"])
+    assert not any(e.event_type == "message.final" for e in silent_result["execution_trace"])
+    assert llm.requests == []
+    assert retriever.calls == []
+
+    # Re-open to active without block predicate to confirm checkpoint retains prior message.
+    resumed_graph = build_graph(
+        checkpointer=graph.checkpointer,
+        llm=llm,
+        prompt_store=FilePromptStore(ROOT / "prompts"),
+        retriever=retriever,
+        conversation_manager=cm,
+    )
+    await cm.set_mode(ctx, "cm-flow", ConversationMode.ACTIVE, actor="op-1")
+    resumed_state, _ = _state("How much does standard delivery cost?", thread="cm-flow")
+    resumed_state.conversation_mode = "human_control"
+    resumed_result = await resumed_graph.ainvoke(resumed_state, config=config)
+
+    assert resumed_result["conversation_mode"] == "active"
+    assert len(llm.requests) == 1
+    assert any(isinstance(m, AIMessage) for m in resumed_result["messages"])
+    human_texts = [
+        m.content for m in resumed_result["messages"] if isinstance(m, HumanMessage)
+    ]
+    assert human_texts == [
+        "Customer question during takeover",
+        "How much does standard delivery cost?",
+    ]

@@ -82,15 +82,16 @@ No HTTP routes are added in Task `4.2` (`POST /workspaces/{workspace_id}/convers
 
 ### Slice 3 — Orchestrator, `MessageService` & `Container` wiring (`gamalosama1/task-4.2`)
 
-- [ ] **In Progress** · **Depends on:** Slice 2 · **Satisfies:** `AC-3`, `AC-4`, `AC-5`, `AC-6`, `AC-7`
+- [x] **Done** · **Depends on:** Slice 2 · **Satisfies:** `AC-3`, `AC-4`, `AC-5`, `AC-6`, `AC-7`
 - **Scope:** Wire `conversation_manager` through `guardrails_in`, `make_router_node`, `responder`, `build_graph`, `run_graph_job`, `MessageService`, and `Container`. Add/expand unit tests covering silent takeover/closed bypass, live mode refresh, context preservation, handoff persistence before SSE publish, idempotency/409 protection, and job bindings.
 - **Areas:** `src/felops/orchestrator/nodes/guardrails.py`, `src/felops/orchestrator/nodes/router.py`, `src/felops/orchestrator/nodes/__init__.py`, `src/felops/orchestrator/nodes/responder.py`, `src/felops/orchestrator/graph.py`, `src/felops/services/message_service.py`, `src/felops/app/container.py`, `tests/unit/orchestrator/`, `tests/unit/services/test_message_service.py`.
 - **Verification:** `uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live"`.
 - **Worker tier:** `antigravity` (heavy/complex).
+- **Session notes:** Antigravity wired `ConversationManagerPort` across `guardrails_in`, `make_router_node`, `responder`, `build_graph`, `run_graph_job`, `MessageService`, and `Container` (with lazy `PostgresConversationRepository` import). Coordinator review verified silent bypass in `human_control`/`closed`, live mode and `sub_agent_id` refresh, persist-before-publish handoff, buffered approval reply persistence, idempotency/409 safety, and fail-soft error handling (`ruff` clean, `lint-imports` 7/7 kept, `372` targeted tests and `2939` offline tests passed).
 
 ### Slice 4 — API DI accessor & container/deps unit tests (`gamalosama1/task-4.2`)
 
-- [ ] **Pending** · **Depends on:** Slice 3 · **Satisfies:** `AC-8 (partial)`
+- [ ] **In Progress** · **Depends on:** Slice 3 · **Satisfies:** `AC-8 (partial)`
 - **Scope:** Add `get_conversation_manager` to `api/deps.py` without importing Postgres vendors, and add unit tests for `deps.py` and `Container` wiring.
 - **Areas:** `src/felops/api/deps.py`, `tests/unit/api/test_deps_conversation_manager.py`, `tests/unit/app/test_container.py`.
 - **Verification:** `uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live"`.

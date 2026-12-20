@@ -23,12 +23,14 @@ def _state(
     policy_decision: Decision | None = None,
     turn_tool_calls: list[ToolCall] | None = None,
     locale: str = "en",
+    conversation_mode: str = "active",
 ) -> AgentState:
     return AgentState(
         workspace_id="ws-1",
         agent_id="agent-1",
         sub_agent_id="customer_support",
         locale=locale,
+        conversation_mode=conversation_mode,  # type: ignore[arg-type]
         messages=[HumanMessage(content="Hello")] if messages is None else messages,
         guardrails_blocked=guardrails_blocked,
         handoff=handoff,
@@ -587,3 +589,32 @@ def test_deny_approval_reasons_en_and_ar() -> None:
         assert ar_fragment in ar_text
         assert ar_citations == []
         _assert_no_handoff_event(ar_result)
+
+
+def test_handoff_transitions_active_mode_to_assistance_requested() -> None:
+    node = make_responder_node(llm_configured=True)
+    for state in (
+        _state(handoff=HandoffReason.ASSISTANCE_REQUESTED, conversation_mode="active"),
+        _state(handoff=HandoffReason.TOOL_FAILED, conversation_mode="active"),
+        _state(
+            messages=[HumanMessage(content="Unanswerable question?")],
+            conversation_mode="active",
+        ),
+    ):
+        result = node(state)
+        assert result["conversation_mode"] == "assistance_requested"
+
+
+def test_handoff_never_overwrites_human_control_or_closed() -> None:
+    node = make_responder_node(llm_configured=True)
+    for mode in ("human_control", "closed"):
+        result = node(
+            _state(handoff=HandoffReason.ASSISTANCE_REQUESTED, conversation_mode=mode)
+        )
+        assert "conversation_mode" not in result
+
+
+def test_non_handoff_does_not_set_conversation_mode() -> None:
+    node = make_responder_node(llm_configured=True)
+    result = node(_state(route="greeting", conversation_mode="active"))
+    assert "conversation_mode" not in result
