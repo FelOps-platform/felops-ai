@@ -23,7 +23,7 @@ flowchart LR
 
 The Backend owns PostgreSQL, the system catalog, agent configs (tool selection and approval flags), credentials, executions, the approval queue and history, and conversation messages. It sends the agent config with every request and executes every tool call.
 
-The AI Service owns orchestration, retrieval, knowledge ingestion, and its own Postgres (LangGraph checkpoints, jobs, events, idempotency ledger, catalog copy). Checkpoints hold agent state and message history for orchestration; they are separate from the Backend's conversations/messages tables, which serve frontend history. The AI Service keeps no agent config of its own; it has no endpoint to create or read one.
+The AI Service owns orchestration, retrieval, knowledge ingestion, and its own Postgres (LangGraph checkpoints, conversations, conversation_jobs, jobs, events, idempotency ledger, knowledge_sources, catalog copy). Checkpoints hold agent state and message history for orchestration; they are separate from the Backend's conversations/messages tables, which serve frontend history. The AI Service keeps no agent config of its own; it has no endpoint to create or read one.
 
 ## 2. Authentication
 
@@ -273,7 +273,7 @@ Authorization: Bearer <BACKEND_IDENTITY_TOKEN>
 - **Rejected:** the AI Service executes nothing and replies that the action was stopped.
 - If the tool was removed from the agent, or the approval expired, the AI Service does not run it and replies accordingly.
 
-In every case the AI Service emits `approval.resolved` (`decision`: `approved | rejected | expired`), then the assistant message as `message.final` (§3.4). The Backend stores the message.
+In every case the AI Service emits `approval.resolved` (`decision`: `approved | rejected | expired`), then the assistant message as `message.final` (§3.4) — except when the conversation entered `human_control` or `closed` while waiting, in which case customer-facing `message.final` is suppressed. When emitted, the Backend stores the message.
 
 ## 6. Knowledge ingestion
 
@@ -372,12 +372,12 @@ All carry `Authorization: Bearer <BACKEND_IDENTITY_TOKEN>` and are scoped under 
 | ------ | ---- | ------- |
 | POST | `/workspaces/{workspace_id}/agents/{agent_id}/config:validate` | Body `{agent_config}`. Returns `{valid, errors[], warnings[], effective_tools}`. Error `unknown_tool`. Warnings `tool_unreachable`, `tool_removed`. |
 | POST | `/workspaces/{workspace_id}/agents/{agent_id}/preview` | Body `{message, agent_config}`. SSE stream. Tools with a non-null `effect_summary` are mocked; `effect_summary: null` tools run live. |
-| POST | `/workspaces/{workspace_id}/conversations/{conversation_id}/mode` | Body `{mode: human_control \| active \| closed, actor}`. Returns `200`. |
+| POST | `/workspaces/{workspace_id}/conversations/{conversation_id}/mode` | Body `{mode: human_control \| active \| closed, actor?}` (`actor` optional). Returns `200` (or `409` on disallowed MVP one-way transitions from `human_control` / `closed`). |
 | GET | `/workspaces/{workspace_id}/conversations/{conversation_id}/events` | SSE stream. Header `Last-Event-ID` replays missed events. |
 | GET | `/workspaces/{workspace_id}/conversations/{conversation_id}/trace` | Ordered trace events. |
 | GET | `/workspaces/{workspace_id}/jobs/{job_id}` | `{status: queued \| running \| waiting_approval \| done \| failed}`. |
 
-- In `human_control` the AI Service sends no replies. The Backend keeps posting customer messages and the AI Service only records them.
+- For MVP, once a conversation switches to `human_control` or `closed`, it does not return to `active` (`human_control` may only transition to `closed`; `closed` is terminal). The Backend stops forwarding customer messages once `human_control` or `closed` is set; the AI Service keeps silence guards for any stray, in-flight, or post-approval turn.
 - The AI Service has no list endpoints. Conversations, the approval queue and history, and execution history are Backend projections of AI events.
 
 ## 9. Events and webhooks
