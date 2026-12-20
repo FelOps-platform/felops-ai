@@ -1,0 +1,115 @@
+# Implementation plan: Conversation Manager (Task 4.2)
+
+- **Status:** In Progress
+- **Created:** 2026-12-20 · **Task:** 4.2 · **Brief:** [brief.md](brief.md) · **Issue:** [#45](https://github.com/FelOps-platform/felops-ai/issues/45)
+
+## 1. Goal & key decisions
+
+Introduce the durable, workspace-scoped Conversation Manager (`Thread`, `ConversationMode`, `ThreadMessage`, repositories, service, orchestrator/router/guardrails/responder/`MessageService`/container integration, and API DI accessor) so `human_control` and `closed` modes strictly silence the AI while retaining ordered inbound messages for context, `assistance_requested` never regresses human takeover, and `active_sub_agent_id` stays pinned to `"customer_support"` in V1.
+
+- **Owning docs:** [Execution Plan Task 4.2](../../new_version/Felops%20AI%20Repo%20%E2%80%94%20Execution%20Plan.md), [Design §4, §4.2, §5, §6.2–§6.5, §8.2](../../new_version/ai_system_design_and_architecture.md), [Contract §3.1, §8, §9](../../new_version/ai-service-contract.md), [ADR-0001](../../adr/ADR-0001-ports-and-adapters-layering.md), [ADR-0002](../../adr/ADR-0002-workspace-isolation.md), [ADR-0008](../../adr/ADR-0008-shared-postgres-pool-migrations-and-checkpointer.md).
+- **Code blueprints:** `src/felops/domain/job.py`, `src/felops/ports/jobs.py`, `src/felops/adapters/postgres/jobs.py`, `src/felops/adapters/postgres/sql/0002_jobs.sql`, `src/felops/services/jobs.py`, `src/felops/services/message_service.py`, `src/felops/orchestrator/nodes/router.py`, `src/felops/orchestrator/nodes/guardrails.py`.
+
+### Key decisions
+
+| Decision | Choice | Why |
+| --- | --- | --- |
+| Separate conversation tables | Additive `0005_conversations.sql` (`conversations`, `conversation_messages`, `conversation_jobs`) | Separates durable mode/thread metadata and ordered messages from volatile LangGraph turn state and `jobs` lifecycle. |
+| Advisory lock namespace | Use `conv:{workspace_id}:{conversation_id}` prefix for transaction-scoped advisory locks | Avoids colliding or deadlocking with `jobs.py`'s `{workspace_id}:{conversation_id}` advisory lock key. |
+| Forward-only transition guard | `ALLOWED_MODE_TRANSITIONS` + conditional `expected_modes` on `set_mode` | `request_assistance()` passes `expected_modes={ACTIVE}` so a late AI handoff never overwrites `human_control` or `closed`. |
+| Silent mode bypass in guardrails | `guardrails_in` skips `block_predicate` when effective mode is `human_control` or `closed` | Prevents emitting a refusal `AIMessage` during silent takeover/closure; `router` exits directly to `END`. |
+| Authoritative live mode read | `make_guardrails_in_node`, `make_router_node`, and `run_graph_job` read live mode from `ConversationManager` | Catches a mode switch that happens between `submit_message` returning `202` and graph node execution. |
+| Idempotent post-create append | Run `get_or_create_thread`, `bind_job`, and `append(USER)` strictly after `jobs.create()` returns `created=True` | Duplicate `Idempotency-Key` and `409 ConversationBusy` never write duplicate or orphan messages. |
+| Assistant message persistence | Record `message.final` (including approval holding replies and post-approval confirmations) in `run_graph_job` with `message_id` dedupe | Guarantees complete ordered thread history without touching pure orchestrator nodes. |
+| V1 sub-agent pinning | Enforce `active_sub_agent_id == DEFAULT_SUB_AGENT_ID` (`"customer_support"`) in `Thread` and repository | Keeps the Task `10.2` seam ready while failing closed on unsupported sub-agents in V1. |
+| HTTP route deferred | Expose `get_conversation_manager` in `api/deps.py` only; omit `POST .../mode` route | Keeps Task `4.2` cleanly scoped ahead of Task `4.3` ([Issue #46](https://github.com/FelOps-platform/felops-ai/issues/46)). |
+| Lazy Postgres exports | Export `PostgresConversationRepository` lazily in `adapters/postgres/__init__.py` | Preserves all 7 `import-linter` contracts and keeps `psycopg` off API/service import paths. |
+
+## 2. Contracts & pre-deploy prerequisites
+
+### Internal interfaces
+
+No HTTP routes are added in Task `4.2` (`POST /workspaces/{workspace_id}/conversations/{id}/mode` is Task `4.3`). No changes to `docs/new_version/ai-service-contract.md` are required.
+
+| Interface | Key methods | Guarantees |
+| --- | --- | --- |
+| `ConversationRepository` (`ports/conversations.py`) | `get_thread`, `ensure_thread`, `set_mode`, `append_message`, `list_messages`, `bind_job`, `get_thread_by_job` | Workspace-scoped, atomic transitions with `expected_modes`, 1-based monotonic `seq`, `message_id` idempotency, deep-copy isolation. |
+| `ConversationManagerPort` (`ports/conversations.py`) | `get_thread`, `get_or_create_thread`, `set_mode`, `request_assistance`, `append`, `list_messages`, `bind_job`, `get_thread_for_job` | Enforces V1 `active_sub_agent_id` constant, non-blank inputs, and race-safe `request_assistance`. |
+| `get_conversation_manager` (`api/deps.py`) | FastAPI DI dependency | Returns container's `ConversationManagerPort` without importing Postgres vendors. |
+
+### Dependencies & pre-deploy
+
+- **New packages:** None.
+- **Pre-deploy:** Additive SQL migration `0005_conversations.sql` (applied automatically when `run_migrations_on_startup` is enabled or via `python -m felops.app.migrate`). No new `.env` keys or Compose changes.
+
+## 3. Technical design & invariants
+
+### Data, workspace scope & storage
+
+- **Tables (`src/felops/adapters/postgres/sql/0005_conversations.sql`):**
+  - `conversations` keyed by `(workspace_id, conversation_id)` with `agent_id`, `active_sub_agent_id` (`'customer_support'`), `audience` (`'external'`), `mode` (`active | assistance_requested | human_control | closed`), `mode_updated_by`, `mode_updated_at`, `last_job_id`, `message_count`, `created_at`, `updated_at`.
+  - `conversation_messages` keyed by `(workspace_id, conversation_id, seq)` with `UNIQUE (workspace_id, conversation_id, message_id)` and FK cascade to `conversations`.
+  - `conversation_jobs` keyed by `(workspace_id, job_id)` with FK cascade to `conversations` and index `(workspace_id, conversation_id, created_at)`.
+- **Workspace scope:** Every query, lock key (`conv:{workspace_id}:{conversation_id}`), and repository method requires `WorkspaceContext`.
+- **Serialization:** Add `ConversationMode` to `STATE_TYPES` in `src/felops/domain/state.py` while keeping `AgentState.conversation_mode` literal-compatible with existing checkpoints.
+
+### Mode state machine & runtime integration
+
+- **Allowed transitions:** `active → {active, assistance_requested, human_control, closed}`, `assistance_requested → {assistance_requested, active, human_control, closed}`, `human_control → {human_control, active, closed}`, `closed → {closed, active, human_control}`.
+- **Silent turn path:** `guardrails_in` resets transient state, refreshes live mode when `conversation_manager` is wired, skips `block_predicate` for `human_control` and `closed`, and hands off to `router`, which routes both silent modes to `END`. No `AIMessage`, `message.delta`, `message.final`, LLM, retrieval, or tool call occurs; `job.completed` (`status="done"`) webhook still fires.
+- **Handoff path:** `responder` sets `conversation_mode = "assistance_requested"` when transitioning from `active` on a handoff; `run_graph_job` calls `request_assistance()` fail-soft before publishing `handoff.requested` to `EventBus` so durable state leads the SSE event without overwriting `human_control` or `closed`.
+- **Assistant history path:** `run_graph_job` persists `message.final` (including buffered approval holding replies and post-approval confirmations) via `append(..., message_id=...)` fail-soft.
+
+## 4. Delivery roadmap
+
+### Slice 1 — Domain, ports, service & in-memory repository (`gamalosama1/task-4.2`)
+
+- [x] **Done** · **Depends on:** None · **Satisfies:** `AC-1`, `AC-2 (partial)`
+- **Scope:** Add `domain/conversation.py`, register `ConversationMode` in `domain/state.py`, add `ports/conversations.py`, implement `InMemoryConversationRepository` and `ConversationManager` in `services/conversation_manager.py`, add shared contract suite `tests/fakes/conversation_contract.py`, and add domain/service unit tests.
+- **Areas:** `src/felops/domain/conversation.py`, `src/felops/domain/state.py`, `src/felops/ports/conversations.py`, `src/felops/services/conversation_manager.py`, `tests/fakes/conversation_contract.py`, `tests/unit/domain/test_conversation.py`, `tests/unit/services/test_conversation_manager.py`.
+- **Verification:** `uv run ruff check .`, `uv run lint-imports`, `uv run pytest tests/unit/domain/test_conversation.py tests/unit/services/test_conversation_manager.py -v`.
+- **Worker tier:** `opencode` (moderate).
+- **Session notes:** OpenCode implemented domain/ports/service/in-memory repo and shared contract tests (also updating the `STATE_TYPES` length check in `tests/unit/domain/test_state.py` from 14 to 15 and ensuring failed job-binding conflicts create no orphan thread). Coordinator review caught a misleading `ALLOWED_MODE_TRANSITIONS` comment (and clarified `MANUAL_CONVERSATION_MODES`), missing non-blank validators on `Thread.mode_updated_by` and `Thread.last_job_id`, and `created_at > updated_at` microsecond ordering on missing-thread creation. Returned to the same worker; all 3 fixes were applied and verified (`ruff` clean, `lint-imports` 7/7 kept, `167 passed in 0.34s`).
+
+### Slice 2 — Postgres schema `0005_conversations.sql` & `PostgresConversationRepository` (`gamalosama1/task-4.2`)
+
+- [ ] **In Progress** · **Depends on:** Slice 1 · **Satisfies:** `AC-2`, `AC-8 (partial)`
+- **Scope:** Add `0005_conversations.sql`, implement `PostgresConversationRepository` with transactional advisory locks and full in-memory parity, export lazily from `adapters/postgres/__init__.py`, and add unit tests covering migration discovery, lazy imports, and SQL/validation behavior.
+- **Areas:** `src/felops/adapters/postgres/sql/0005_conversations.sql`, `src/felops/adapters/postgres/conversations.py`, `src/felops/adapters/postgres/__init__.py`, `tests/unit/adapters/test_postgres_conversations.py`.
+- **Verification:** `uv run ruff check .`, `uv run lint-imports`, `uv run pytest tests/unit/adapters/test_postgres_conversations.py tests/unit/adapters/test_postgres_migrations.py -v`.
+- **Worker tier:** `antigravity` (heavy/complex).
+
+### Slice 3 — Orchestrator, `MessageService` & `Container` wiring (`gamalosama1/task-4.2`)
+
+- [ ] **Pending** · **Depends on:** Slice 2 · **Satisfies:** `AC-3`, `AC-4`, `AC-5`, `AC-6`, `AC-7`
+- **Scope:** Wire `conversation_manager` through `guardrails_in`, `make_router_node`, `responder`, `build_graph`, `run_graph_job`, `MessageService`, and `Container`. Add/expand unit tests covering silent takeover/closed bypass, live mode refresh, context preservation, handoff persistence before SSE publish, idempotency/409 protection, and job bindings.
+- **Areas:** `src/felops/orchestrator/nodes/guardrails.py`, `src/felops/orchestrator/nodes/router.py`, `src/felops/orchestrator/nodes/__init__.py`, `src/felops/orchestrator/nodes/responder.py`, `src/felops/orchestrator/graph.py`, `src/felops/services/message_service.py`, `src/felops/app/container.py`, `tests/unit/orchestrator/`, `tests/unit/services/test_message_service.py`.
+- **Verification:** `uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live"`.
+- **Worker tier:** `antigravity` (heavy/complex).
+
+### Slice 4 — API DI accessor & container/deps unit tests (`gamalosama1/task-4.2`)
+
+- [ ] **Pending** · **Depends on:** Slice 3 · **Satisfies:** `AC-8 (partial)`
+- **Scope:** Add `get_conversation_manager` to `api/deps.py` without importing Postgres vendors, and add unit tests for `deps.py` and `Container` wiring.
+- **Areas:** `src/felops/api/deps.py`, `tests/unit/api/test_deps_conversation_manager.py`, `tests/unit/app/test_container.py`.
+- **Verification:** `uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live"`.
+- **Worker tier:** `codex` (simple).
+
+### Slice 5 — Live & online E2E integration suite & Docker stack verification (`gamalosama1/task-4.2`)
+
+- [ ] **Pending** · **Depends on:** Slice 4 · **Satisfies:** `AC-8`, `AC-9`
+- **Scope:** Add `tests/integration/test_conversations_live.py` covering live Postgres 16 contract + restart durability, live DeepSeek takeover silence + context-preserving resume + MockBackend webhooks, and live handoff/race/closed/isolation behavior. Boot local Docker stack reusing existing `felops_teidata` volume (no BGE-M3 redownload), run live suite + live HTTP/Qdrant/TEI smoke checks, run all offline gates, and update `docs/project-context.md`.
+- **Areas:** `tests/integration/test_conversations_live.py`, `docs/project-context.md`.
+- **Verification:** Live `pytest tests/integration/test_conversations_live.py -v -s`, live stack smoke check against `http://localhost:8000`, plus all CI checks.
+- **Worker tier:** `opencode` (moderate) + coordinator live verification.
+
+## 5. Risks, deploy order & rollback
+
+- **Risks & mitigations:**
+  - **Advisory lock deadlock with `jobs.py`:** Use a distinct `conv:` prefix in `PostgresConversationRepository` and never hold a job lock while acquiring a conversation lock inside SQL transactions.
+  - **Takeover race between `202` return and node execution:** Refresh live mode in `run_graph_job`, `guardrails_in`, and `make_router_node`.
+  - **Late `handoff.requested` overwriting `human_control`:** Guard `request_assistance()` with `expected_modes={ConversationMode.ACTIVE}` inside the locked transaction.
+  - **Guardrails emitting refusal during takeover/closed:** Skip `block_predicate` for silent modes so `router → END` stays completely silent.
+  - **Duplicate/orphan messages on `409` or repeated `Idempotency-Key`:** Bind jobs and append inbound messages only after `jobs.create()` returns `created=True`.
+- **Deploy order:** Apply additive `0005_conversations.sql` migration, then deploy service code. No Backend contract update or package changes required.
+- **Rollback:** Revert service commits while leaving the additive tables in place; never drop conversation tables or delete volumes.
