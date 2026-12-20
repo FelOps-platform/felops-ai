@@ -331,6 +331,8 @@ class AgentState(TypedDict):
     active_approval_id: str | None
     approved_by: str | None
     execution_trace: Annotated[list[TraceEvent], operator.add]
+    prompt_versions: dict[str, str]       # current-turn template hashes (reset in guardrails_in)
+    prompt_version_history: Annotated[list[dict[str, Any]], operator.add]  # per-turn snapshots appended in responder
     confidence: float
     handoff: HandoffReason | None
 ```
