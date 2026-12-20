@@ -3,7 +3,7 @@
 - **Execution Plan Task:** `4.2` ([Issue #45](https://github.com/FelOps-platform/felops-ai/issues/45))
 - **Branch:** `gamalosama1/task-4.2` (stacked cleanly for merge after Task `4.1`)
 - **Spec-Driven Docs:** [brief.md](brief.md) · [plan.md](plan.md) · [project-context.md](../../project-context.md)
-- **Scope Boundary:** Owns durable conversation state, modes, ordered history, job-to-thread correlation, V1 sub-agent pinning, runtime takeover silence, and the API DI accessor. Leaves `POST /workspaces/{workspace_id}/conversations/{id}/mode` to Task `4.3` ([Issue #46](https://github.com/FelOps-platform/felops-ai/issues/46)) and keeps the shared Backend contract (`ai-service-contract.md`) untouched.
+- **Scope Boundary:** Owns durable conversation state, modes, cognitive history in LangGraph checkpoints, job-to-thread correlation, V1 sub-agent pinning, runtime takeover silence, and the API DI accessor. `felops-backend` owns the user-facing `messages` transcript, so the AI Service keeps no duplicate messages table. Leaves `POST /workspaces/{workspace_id}/conversations/{id}/mode` to Task `4.3` ([Issue #46](https://github.com/FelOps-platform/felops-ai/issues/46)) and keeps the shared Backend contract (`ai-service-contract.md`) untouched.
 
 ---
 
@@ -34,7 +34,7 @@ flowchart TB
   SVC["services layer<br/>ConversationManager · MessageService · InMemory repo"]
   ADP["adapters/postgres<br/>PostgresConversationRepository · 0005_conversations.sql"]
   PORTS["ports layer<br/>ConversationRepository · ConversationManagerPort"]
-  DOMAIN["domain layer<br/>ConversationMode · Thread · ThreadMessage · transition rules"]
+  DOMAIN["domain layer<br/>ConversationMode · Thread · transition rules"]
 
   API --> APP
   APP --> ORCH
@@ -52,8 +52,9 @@ flowchart TB
 Key architectural boundaries:
 - **Zero vendor leakage:** `orchestrator/` imports only `ports/` and `domain/`. `services/` never imports `adapters/` or Postgres drivers. `api/` exposes only `ConversationManagerPort` via DI; `PostgresConversationRepository` is exported lazily from `adapters/postgres/__init__.py`.
 - **Single source of truth for state vs. cognition:**
-  - **Postgres conversation tables** (`conversations`, `conversation_messages`, `conversation_jobs`) own durable lifecycle mode, audit metadata (`mode_updated_by`, `mode_updated_at`), V1 pinned `active_sub_agent_id`, monotonic ordered messages (`seq`), and job-to-thread bindings.
-  - **LangGraph checkpoints** remain the cognitive message/execution history used by the LLM and approval interrupts—so inbound messages recorded during takeover flow into both stores and are immediately available when the conversation returns to `active`.
+  - **Postgres conversation tables** (`conversations` without `message_count`, and `conversation_jobs` with `conversation_jobs_thread_idx`) own durable lifecycle mode, audit metadata (`mode_updated_by`, `mode_updated_at`), V1 pinned `active_sub_agent_id`, and job-to-thread bindings. `conversation_messages` is intentionally omitted.
+  - **Backend-owned transcripts:** `felops-backend` owns the user-facing `messages` transcript; the AI Service never persists a duplicate message table.
+  - **LangGraph checkpoints** are the sole AI-side cognitive message store—the inbound `HumanMessage` and assistant `AIMessage` history the LLM and approval interrupts read—so messages recorded during takeover are immediately available when the conversation returns to `active`.
 - **Workspace isolation everywhere:** Every SQL query, join, primary key, unique constraint, in-memory dictionary key, and Postgres advisory lock (`conv:{workspace_id}:{conversation_id}` with distinct hash seed `42` from `jobs.py`) is strictly scoped by `workspace_id`.
 
 ### 2.2 Four-Mode State Machine & Non-Regression Rules
@@ -96,7 +97,7 @@ sequenceDiagram
 
   BE->>MS: POST /messages (Idempotency-Key)
   MS->>MS: jobs.create() (rejects dup key / 409 before any thread write)
-  MS->>CM: append(USER, job_id) [atomic ensure + bind + seq++]
+  MS->>CM: bind_job(job_id) [atomic ensure + bind + mode/sub-agent resolution]
   MS->>GR: run_graph_job() (refresh live mode first)
 
   alt mode is human_control or closed
@@ -106,18 +107,18 @@ sequenceDiagram
     MS->>SSE: webhook job.completed (status="done")
   else mode becomes human_control/closed MID-FLIGHT or during resume_approval
     GR->>GR: responder checks live mode → suppresses AIMessage & drift
-    MS->>SSE: suppresses delta/final/handoff & ASSISTANT append
+    MS->>SSE: run_graph_job checks live silent mode on MESSAGE_FINAL
     MS->>SSE: settles approval.resolved & job.completed cleanly
   else mode is active
     GR->>GR: normal RAG / tool / approval flow
     MS->>CM: persist assistance_requested BEFORE handoff.requested SSE
-    MS->>CM: append(ASSISTANT, message_id) fail-soft
+    GR->>GR: inbound HumanMessage + assistant AIMessage in LangGraph checkpoint
     MS->>SSE: message.final + job.completed (status="done")
   end
 ```
 
 Key operational policies established and verified:
-- **Idempotency & `409` protection:** Conversation writes occur strictly after `jobs.create()` returns `created = True`, so repeated `Idempotency-Key` calls and `409 ConversationBusy` rejections never create duplicate or orphan messages.
+- **Idempotency & `409` protection:** Conversation thread/job writes occur strictly after `jobs.create()` returns `created = True`, so repeated `Idempotency-Key` calls and `409 ConversationBusy` rejections never create duplicate or orphan threads or bindings.
 - **Cancellation safety:** Post-create setup in `submit_message` catches `BaseException` (including `asyncio.CancelledError`) and runs shielded job failure cleanup so client disconnects or shutdowns never wedge a conversation in `queued` (`409`).
 - **Pending approval + takeover:** If an operator takes over or closes a thread while an approval is paused (`waiting_approval`), a subsequent approval decision still settles `approval.resolved` and `job.completed` cleanly while suppressing customer-facing AI replies.
 
@@ -147,7 +148,7 @@ The independent fresh-eyes review was especially valuable on subtle concurrency 
 - **P1 #1:** `submit_message` did not catch `asyncio.CancelledError` during the new async `conversation_manager` awaits, which could leave a job stuck in `queued` and wedge the conversation in `409`. Fixed with `BaseException` + shielded `_fail_unstarted_job`.
 - **P1 #2:** In-flight active turns (post-`router`) and `resume_approval` runs could still emit AI replies if takeover occurred after routing or during an approval pause. Fixed with live mode guards in both `make_responder_node` and `run_graph_job`.
 - **P2 #1:** Removed a developer-local `.env` fallback path from `test_conversations_live.py` so only `ROOT / ".env"` is used.
-- **P2 #2:** Removed a redundant middle `bind_job` call in `submit_message` (`append` already ensures the thread, binds the job, and writes the message atomically in one transaction).
+- **P2 #2:** Removed a redundant middle `bind_job` call in `submit_message`; the single atomic `bind_job(...)` call now ensures the thread, binds the job, and resolves mode / `active_sub_agent_id` in one transaction (originally folded into the removed append path).
 - **P2 #3:** Moved `bind_job` in `resume_approval` to run *after* `paused_job` finalization so aborted resumes never overwrite `last_job_id`.
 - **P2 #4:** Drained `buffered_approval_events` incrementally to prevent duplicate `approval.required` events on mid-flush cancellation. The full offline suite then caught one follow-up regression (widening `elif` to `if` retried a timed-out approval webhook twice on hanging senders), which was returned to the worker and restored to `elif`.
 - **P2 #5:** Aligned `InMemoryConversationRepository` upfront input validation with Postgres (no orphan thread on invalid `role`/`content`/`channel`/`locale`) and added ref-counted lock eviction.
@@ -167,9 +168,9 @@ All runtime verification ran against the real local Docker Compose stack (`postg
 ### 4.2 Live Integration Suite (`tests/integration/test_conversations_live.py`)
 
 Result: **`3 passed in 18.87s`** (zero skips, zero failures):
-1. **Postgres repository full contract & restart durability:** Verified `0005_conversations` migration idempotency, executed all shared repository contract assertions (including concurrent `append_message` sequence uniqueness, concurrent `set_mode` takeover races, upfront validation parity, and cross-workspace isolation), closed the connection pool, reopened a fresh pool, and verified `mode`, `active_sub_agent_id`, ordered messages, and job bindings survived restart.
-2. **Live DeepSeek takeover silence, restart & context-preserving resume:** Verified Turn 1 (`active`) called Mock Backend `lookup_order` and emitted `message.final` + `job.completed` webhook; switched to `human_control`; confirmed Turns 2 & 3 (including explicit `"Please look up order #1042 again right now."` with `lookup_order` enabled) produced zero SSE reply/tool events, zero Mock Backend calls, and zero new `AIMessage`s while persisting `HumanMessage`s and delivering `job.completed` (`status="done"`) webhooks; restarted the entire `Container` during takeover and confirmed Turn 4 remained silent; resumed to `active` and confirmed Turn 5 recalled the customer message captured silently during takeover (`"12 Palm Street"`).
-3. **Live handoff, takeover race, `closed` mode & cross-workspace isolation:** Verified `"I want to speak to a human"` persisted `assistance_requested` (`mode_updated_by="system"`) with `handoff.requested`; verified subsequent `request_assistance()` could not overwrite `human_control`; verified `closed` mode silenced replies and reopened cleanly to `active`; and verified a second workspace sharing the same `conversation_id` stayed completely isolated.
+1. **Postgres repository full contract & restart durability:** Verified `0005_conversations` migration idempotency, confirmed `conversations` and `conversation_jobs` exist while `conversation_messages` and `conversations.message_count` are absent via `information_schema`, executed all shared repository contract assertions (including concurrent `set_mode` takeover races and cross-workspace isolation), closed the connection pool, reopened a fresh pool, and verified `mode`, `mode_updated_by`, `active_sub_agent_id`, `last_job_id`, and job-to-thread bindings survived restart.
+2. **Live DeepSeek takeover silence, restart & context-preserving resume:** Verified Turn 1 (`active`) called Mock Backend `lookup_order` and emitted `message.final` + `job.completed` webhook; switched to `human_control`; confirmed Turns 2 & 3 (including explicit `"Please look up order #1042 again right now."` with `lookup_order` enabled) produced zero SSE reply/tool events, zero Mock Backend calls, and zero new `AIMessage`s in the Postgres `AsyncPostgresSaver` checkpoint while persisting `HumanMessage`s and delivering `job.completed` (`status="done"`) webhooks; restarted the entire `Container` during takeover and confirmed Turn 4 remained silent; resumed to `active` and confirmed Turn 5 recalled the customer message captured silently during takeover (`"12 Palm Street"`).
+3. **Live handoff, takeover race, `closed` mode & cross-workspace isolation:** Verified `"I want to speak to a human"` persisted `assistance_requested` (`mode_updated_by="system"`) with `handoff.requested`; verified subsequent `request_assistance()` could not overwrite `human_control`; verified `closed` mode silenced replies and reopened cleanly to `active`; and verified a second workspace sharing the same `conversation_id` stayed completely isolated with independent `last_job_id` and job bindings.
 
 ### 4.3 Live Docker HTTP End-to-End Smoke Check (`http://localhost:8000`)
 

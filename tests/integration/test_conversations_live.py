@@ -39,7 +39,7 @@ from felops.api.routes.jobs import router as jobs_router
 from felops.api.routes.messages import router as messages_router
 from felops.app.container import Container, init_container, startup_container
 from felops.app.settings import Settings
-from felops.domain.conversation import ConversationMode, MessageRole
+from felops.domain.conversation import ConversationMode
 from felops.domain.events import EventEnvelope, EventType
 from felops.domain.job import JobStatus
 from felops.domain.retrieval_types import RetrievedChunk
@@ -47,10 +47,7 @@ from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.graph import make_thread_config
 from felops.services.event_bus import EventBus
 from tests.fakes.conversation_contract import (
-    assert_append_message_seq_idempotency_and_limit,
-    assert_append_message_validates_inputs_without_orphan_thread,
     assert_bind_job_and_get_thread_by_job,
-    assert_concurrent_append_message_unique_sequences,
     assert_concurrent_set_mode_race_safety,
     assert_ensure_thread_defaults_and_v1_pinning,
     assert_get_thread_returns_deep_copy,
@@ -221,8 +218,6 @@ async def _cleanup_workspaces(dsn: str, workspace_ids: Sequence[str]) -> None:
         await pool.open()
         async with pool.connection() as conn, conn.cursor() as cur:
             for table in (
-                "conversation_messages",
-                "conversation_jobs",
                 "conversations",
                 "jobs",
                 "idempotency_ledger",
@@ -257,7 +252,7 @@ async def _fetch_thread_row(
             await cur.execute(
                 "SELECT workspace_id, conversation_id, agent_id, active_sub_agent_id, "
                 "audience, mode, mode_updated_by, mode_updated_at, last_job_id, "
-                "message_count, created_at, updated_at "
+                "created_at, updated_at "
                 "FROM conversations WHERE workspace_id = %s AND conversation_id = %s",
                 (workspace_id, conversation_id),
             )
@@ -265,6 +260,25 @@ async def _fetch_thread_row(
             return dict(row) if row is not None else None
     finally:
         await pool.close()
+
+
+async def _schema_snapshot(
+    pool: PostgresPool, table_name: str
+) -> tuple[set[str], set[str]]:
+    """Return current-schema table names and column names for ``table_name``."""
+    async with pool.connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = current_schema()"
+        )
+        tables = {row[0] for row in await cur.fetchall()}
+        await cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = %s",
+            (table_name,),
+        )
+        columns = {row[0] for row in await cur.fetchall()}
+    return tables, columns
 
 
 async def _shutdown_container(container: Container | None) -> None:
@@ -665,6 +679,11 @@ async def test_postgres_conversation_repository_full_contract_and_restart_live()
         assert applied_versions.get(5) == "conversations"
         assert await run_migrations(pool) == []
 
+        tables, conversation_columns = await _schema_snapshot(pool, "conversations")
+        assert {"conversations", "conversation_jobs"} <= tables
+        assert "conversation_messages" not in tables
+        assert "message_count" not in conversation_columns
+
         repo = PostgresConversationRepository(pool)
         contract_checks: tuple[Callable[..., Any], ...] = (
             assert_ensure_thread_defaults_and_v1_pinning,
@@ -672,12 +691,9 @@ async def test_postgres_conversation_repository_full_contract_and_restart_live()
             assert_set_mode_transition_matrix,
             assert_set_mode_forbids_regression_to_assistance_requested,
             assert_set_mode_expected_modes_guard,
-            assert_append_message_seq_idempotency_and_limit,
-            assert_append_message_validates_inputs_without_orphan_thread,
-            assert_concurrent_append_message_unique_sequences,
-            assert_concurrent_set_mode_race_safety,
             assert_bind_job_and_get_thread_by_job,
             assert_workspace_isolation_for_shared_ids,
+            assert_concurrent_set_mode_race_safety,
         )
         for check in contract_checks:
             await check(repo, _ctx_factory)
@@ -699,28 +715,8 @@ async def test_postgres_conversation_repository_full_contract_and_restart_live()
         )
         assert changed is True
         assert updated.mode is ConversationMode.HUMAN_CONTROL
-        first = await repo_1.append_message(
-            ctx,
-            conv,
-            role=MessageRole.USER,
-            content="Customer note during takeover",
-            message_id="m-restart-user",
-            sender_id="cus_restart",
-            sender_name="Layla",
-            job_id=job_id,
-            channel="widget",
-            locale="en",
-        )
-        second = await repo_1.append_message(
-            ctx,
-            conv,
-            role=MessageRole.ASSISTANT,
-            content="Human reply before restart",
-            message_id="m-restart-assistant",
-            job_id=job_id,
-        )
-        assert first.seq == 1
-        assert second.seq == 2
+        bound = await repo_1.bind_job(ctx, conv, job_id)
+        assert bound.last_job_id == job_id
         await pool_1.close()
         pool_1 = None
 
@@ -733,24 +729,13 @@ async def test_postgres_conversation_repository_full_contract_and_restart_live()
         assert reloaded.mode is ConversationMode.HUMAN_CONTROL
         assert reloaded.mode_updated_by == "omar_farouk"
         assert reloaded.active_sub_agent_id == "customer_support"
+        assert reloaded.last_job_id == job_id
         assert reloaded.updated_at >= reloaded.created_at
-        assert reloaded.message_count == 2
 
-        messages = await repo_2.list_messages(ctx, conv)
-        assert [message.seq for message in messages] == [1, 2]
-        assert [message.role for message in messages] == [
-            MessageRole.USER,
-            MessageRole.ASSISTANT,
-        ]
-        assert [message.content for message in messages] == [
-            "Customer note during takeover",
-            "Human reply before restart",
-        ]
-
-        bound = await repo_2.get_thread_by_job(ctx, job_id)
-        assert bound is not None
-        assert bound.conversation_id == conv
-        assert bound.mode is ConversationMode.HUMAN_CONTROL
+        bound_after_restart = await repo_2.get_thread_by_job(ctx, job_id)
+        assert bound_after_restart is not None
+        assert bound_after_restart.conversation_id == conv
+        assert bound_after_restart.mode is ConversationMode.HUMAN_CONTROL
     finally:
         for open_pool in (pool, pool_1, pool_2):
             if open_pool is not None and open_pool.is_open:
@@ -827,21 +812,13 @@ async def test_live_deepseek_takeover_silence_restart_and_context_preserving_res
                 assert row_1 is not None
                 assert row_1["mode"] == "active"
                 assert row_1["active_sub_agent_id"] == "customer_support"
-                assert row_1["message_count"] == 2
+                assert row_1["last_job_id"] == job_1
                 assert row_1["updated_at"] >= row_1["created_at"]
                 thread_1 = await container_1.conversation_manager.get_thread(ctx, conv)
                 assert thread_1 is not None
                 assert thread_1.mode is ConversationMode.ACTIVE
                 assert thread_1.active_sub_agent_id == "customer_support"
                 assert thread_1.last_job_id == job_1
-                messages = await container_1.conversation_manager.list_messages(ctx, conv)
-                assert [message.role for message in messages] == [
-                    MessageRole.USER,
-                    MessageRole.ASSISTANT,
-                ]
-                assert [message.seq for message in messages] == [1, 2]
-                assert messages[0].content == turn_1
-                assert messages[1].content == final_text_1
                 bound_1 = await container_1.conversation_manager.get_thread_for_job(
                     ctx, job_1
                 )
@@ -884,16 +861,8 @@ async def test_live_deepseek_takeover_silence_restart_and_context_preserving_res
                 row_2 = await _fetch_thread_row(dsn, ws, conv)
                 assert row_2 is not None
                 assert row_2["mode"] == "human_control"
-                assert row_2["message_count"] == 3
-                messages = await container_1.conversation_manager.list_messages(ctx, conv)
-                assert [message.seq for message in messages] == [1, 2, 3]
-                assert [message.role for message in messages] == [
-                    MessageRole.USER,
-                    MessageRole.ASSISTANT,
-                    MessageRole.USER,
-                ]
-                assert messages[2].content == turn_2
-                assert messages[2].job_id == job_2
+                assert row_2["mode_updated_by"] == "omar_farouk"
+                assert row_2["last_job_id"] == job_2
                 checkpoint = await _checkpoint_messages(container_1, ws, conv)
                 assert [m.content for m in checkpoint if isinstance(m, HumanMessage)] == [
                     turn_1,
@@ -920,17 +889,7 @@ async def test_live_deepseek_takeover_silence_restart_and_context_preserving_res
                 row_3 = await _fetch_thread_row(dsn, ws, conv)
                 assert row_3 is not None
                 assert row_3["mode"] == "human_control"
-                assert row_3["message_count"] == 4
-                messages = await container_1.conversation_manager.list_messages(ctx, conv)
-                assert [message.seq for message in messages] == [1, 2, 3, 4]
-                assert [message.role for message in messages] == [
-                    MessageRole.USER,
-                    MessageRole.ASSISTANT,
-                    MessageRole.USER,
-                    MessageRole.USER,
-                ]
-                assert messages[3].content == turn_3
-                assert messages[3].job_id == job_3
+                assert row_3["last_job_id"] == job_3
                 checkpoint = await _checkpoint_messages(container_1, ws, conv)
                 assert [m.content for m in checkpoint if isinstance(m, HumanMessage)] == [
                     turn_1,
@@ -951,14 +910,13 @@ async def test_live_deepseek_takeover_silence_restart_and_context_preserving_res
             assert thread_restart.mode is ConversationMode.HUMAN_CONTROL
             assert thread_restart.mode_updated_by == "omar_farouk"
             assert thread_restart.active_sub_agent_id == "customer_support"
-            assert thread_restart.message_count == 4
+            assert thread_restart.last_job_id == job_3
             row_restart = await _fetch_thread_row(dsn, ws, conv)
             assert row_restart is not None
             assert row_restart["mode"] == "human_control"
+            assert row_restart["mode_updated_by"] == "omar_farouk"
             assert row_restart["active_sub_agent_id"] == "customer_support"
-            assert row_restart["message_count"] == 4
-            messages = await container_2.conversation_manager.list_messages(ctx, conv)
-            assert [message.seq for message in messages] == [1, 2, 3, 4]
+            assert row_restart["last_job_id"] == job_3
             checkpoint = await _checkpoint_messages(container_2, ws, conv)
             assert [m.content for m in checkpoint if isinstance(m, HumanMessage)] == [
                 turn_1,
@@ -991,18 +949,7 @@ async def test_live_deepseek_takeover_silence_restart_and_context_preserving_res
                 row_4 = await _fetch_thread_row(dsn, ws, conv)
                 assert row_4 is not None
                 assert row_4["mode"] == "human_control"
-                assert row_4["message_count"] == 5
-                messages = await container_2.conversation_manager.list_messages(ctx, conv)
-                assert [message.seq for message in messages] == [1, 2, 3, 4, 5]
-                assert [message.role for message in messages] == [
-                    MessageRole.USER,
-                    MessageRole.ASSISTANT,
-                    MessageRole.USER,
-                    MessageRole.USER,
-                    MessageRole.USER,
-                ]
-                assert messages[4].content == turn_4
-                assert messages[4].job_id == job_4
+                assert row_4["last_job_id"] == job_4
                 checkpoint = await _checkpoint_messages(container_2, ws, conv)
                 assert [m.content for m in checkpoint if isinstance(m, HumanMessage)] == [
                     turn_1,
@@ -1058,21 +1005,20 @@ async def test_live_deepseek_takeover_silence_restart_and_context_preserving_res
                 row_5 = await _fetch_thread_row(dsn, ws, conv)
                 assert row_5 is not None
                 assert row_5["mode"] == "active"
+                assert row_5["mode_updated_by"] == "omar_farouk"
                 assert row_5["active_sub_agent_id"] == "customer_support"
-                assert row_5["message_count"] == 7
-                messages = await container_2.conversation_manager.list_messages(ctx, conv)
-                assert [message.seq for message in messages] == [1, 2, 3, 4, 5, 6, 7]
-                assert [message.role for message in messages] == [
-                    MessageRole.USER,
-                    MessageRole.ASSISTANT,
-                    MessageRole.USER,
-                    MessageRole.USER,
-                    MessageRole.USER,
-                    MessageRole.USER,
-                    MessageRole.ASSISTANT,
-                ]
-                assert messages[5].content == turn_5
-                assert messages[6].content == final_text_5
+                assert row_5["last_job_id"] == job_5
+                thread_5 = await container_2.conversation_manager.get_thread(ctx, conv)
+                assert thread_5 is not None
+                assert thread_5.mode is ConversationMode.ACTIVE
+                assert thread_5.mode_updated_by == "omar_farouk"
+                assert thread_5.active_sub_agent_id == "customer_support"
+                assert thread_5.last_job_id == job_5
+                bound_5 = await container_2.conversation_manager.get_thread_for_job(
+                    ctx, job_5
+                )
+                assert bound_5 is not None
+                assert bound_5.conversation_id == conv
                 checkpoint = await _checkpoint_messages(container_2, ws, conv)
                 assert [m.content for m in checkpoint if isinstance(m, HumanMessage)] == [
                     turn_1,
@@ -1151,16 +1097,12 @@ async def test_live_handoff_assistance_requested_takeover_race_closed_and_isolat
                 assert row_1["mode"] == "assistance_requested"
                 assert row_1["mode_updated_by"] == "system"
                 assert row_1["active_sub_agent_id"] == "customer_support"
+                assert row_1["last_job_id"] == job_1
                 thread_1 = await container.conversation_manager.get_thread(ctx_1, conv)
                 assert thread_1 is not None
                 assert thread_1.mode is ConversationMode.ASSISTANCE_REQUESTED
                 assert thread_1.mode_updated_by == "system"
-                messages = await container.conversation_manager.list_messages(ctx_1, conv)
-                assert [message.seq for message in messages] == [1, 2]
-                assert [message.role for message in messages] == [
-                    MessageRole.USER,
-                    MessageRole.ASSISTANT,
-                ]
+                assert thread_1.last_job_id == job_1
                 bound_1 = await container.conversation_manager.get_thread_for_job(
                     ctx_1, job_1
                 )
@@ -1222,14 +1164,8 @@ async def test_live_handoff_assistance_requested_takeover_race_closed_and_isolat
                 closed_after = await _fetch_thread_row(dsn, ws_1, conv)
                 assert closed_after is not None
                 assert closed_after["mode"] == "closed"
-                assert closed_after["message_count"] == 3
-                messages = await container.conversation_manager.list_messages(ctx_1, conv)
-                assert [message.seq for message in messages] == [1, 2, 3]
-                assert [message.role for message in messages] == [
-                    MessageRole.USER,
-                    MessageRole.ASSISTANT,
-                    MessageRole.USER,
-                ]
+                assert closed_after["mode_updated_by"] == "omar_farouk"
+                assert closed_after["last_job_id"] == job_closed
                 checkpoint_after_closed = await _checkpoint_messages(container, ws_1, conv)
                 assert len(
                     [m for m in checkpoint_after_closed if isinstance(m, AIMessage)]
@@ -1271,24 +1207,20 @@ async def test_live_handoff_assistance_requested_takeover_race_closed_and_isolat
                 assert reopen_finals
                 reopen_text = reopen_finals[-1].data["text"]
                 assert isinstance(reopen_text, str) and reopen_text.strip()
-                messages = await container.conversation_manager.list_messages(ctx_1, conv)
-                assert [message.seq for message in messages] == [1, 2, 3, 4, 5]
-                assert [message.role for message in messages] == [
-                    MessageRole.USER,
-                    MessageRole.ASSISTANT,
-                    MessageRole.USER,
-                    MessageRole.USER,
-                    MessageRole.ASSISTANT,
-                ]
-                assert messages[3].content == "Hello"
-                assert messages[4].content == reopen_text
+                row_reopen = await _fetch_thread_row(dsn, ws_1, conv)
+                assert row_reopen is not None
+                assert row_reopen["mode"] == "active"
+                assert row_reopen["last_job_id"] == job_reopen
                 checkpoint_after_reopen = await _checkpoint_messages(container, ws_1, conv)
+                assert any(
+                    isinstance(m, HumanMessage) and m.content == "Hello"
+                    for m in checkpoint_after_reopen
+                )
                 assert len(
                     [m for m in checkpoint_after_reopen if isinstance(m, AIMessage)]
                 ) == ai_before_closed + 1
 
                 assert await container.conversation_manager.get_thread(ctx_2, conv) is None
-                assert await container.conversation_manager.list_messages(ctx_2, conv) == []
                 for job_id in ws_1_job_ids:
                     assert (
                         await container.conversation_manager.get_thread_for_job(
@@ -1330,25 +1262,13 @@ async def test_live_handoff_assistance_requested_takeover_race_closed_and_isolat
                 assert ws_2_row is not None
                 assert ws_2_row["mode"] == "active"
                 assert ws_2_row["active_sub_agent_id"] == "customer_support"
-                assert ws_2_row["message_count"] == 2
+                assert ws_2_row["last_job_id"] == job_ws2
                 ws_2_thread = await container.conversation_manager.get_thread(ctx_2, conv)
                 assert ws_2_thread is not None
                 assert ws_2_thread.mode is ConversationMode.ACTIVE
                 assert ws_2_thread.workspace_id == ws_2
-                ws_2_messages = await container.conversation_manager.list_messages(
-                    ctx_2, conv
-                )
-                assert [message.seq for message in ws_2_messages] == [1, 2]
-                assert [message.role for message in ws_2_messages] == [
-                    MessageRole.USER,
-                    MessageRole.ASSISTANT,
-                ]
-                assert [message.content for message in ws_2_messages] == [
-                    ws_2_content,
-                    ws2_text,
-                ]
-                assert all(message.workspace_id == ws_2 for message in ws_2_messages)
-                assert all(message.content != "Hello" for message in ws_2_messages)
+                assert ws_2_thread.active_sub_agent_id == "customer_support"
+                assert ws_2_thread.last_job_id == job_ws2
                 ws_2_binding = await container.conversation_manager.get_thread_for_job(
                     ctx_2, job_ws2
                 )
@@ -1369,11 +1289,9 @@ async def test_live_handoff_assistance_requested_takeover_race_closed_and_isolat
                 ws_1_thread_final = await container.conversation_manager.get_thread(ctx_1, conv)
                 assert ws_1_thread_final is not None
                 assert ws_1_thread_final.mode is ConversationMode.HUMAN_CONTROL
-                assert ws_1_thread_final.message_count == 5
-                ws_1_messages = await container.conversation_manager.list_messages(ctx_1, conv)
-                assert [message.seq for message in ws_1_messages] == [1, 2, 3, 4, 5]
-                assert all(message.workspace_id == ws_1 for message in ws_1_messages)
-                assert all(message.content != ws_2_content for message in ws_1_messages)
+                assert ws_1_thread_final.workspace_id == ws_1
+                assert ws_1_thread_final.last_job_id == job_reopen
+                assert ws_1_thread_final.mode_updated_by == "omar_farouk"
     finally:
         await _shutdown_container(container)
         await _cleanup_workspaces(dsn, [ws_1, ws_2])
