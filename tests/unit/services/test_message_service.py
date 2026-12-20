@@ -10,7 +10,7 @@ import pytest
 from langchain_core.messages import HumanMessage
 
 from felops.domain.agent import DEFAULT_AUDIENCE, DEFAULT_SUB_AGENT_ID
-from felops.domain.conversation import ConversationMode, MessageRole
+from felops.domain.conversation import ConversationMode
 from felops.domain.events import EventEnvelope, EventType
 from felops.domain.job import JobSender, JobStatus, JobType
 from felops.domain.retrieval_types import RetrievedChunk
@@ -1992,7 +1992,7 @@ class _RecordingLLM(StubLLMProvider):
 async def test_human_control_silence_preserves_history_and_resume_restores_context() -> None:
     from langchain_core.messages import AIMessage
 
-    from felops.domain.conversation import ConversationMode, MessageRole
+    from felops.domain.conversation import ConversationMode
     from felops.orchestrator.graph import make_thread_config
     from felops.services.conversation_manager import ConversationManager
 
@@ -2059,16 +2059,10 @@ async def test_human_control_silence_preserves_history_and_resume_restores_conte
         "My order #1042 arrived damaged"
     ]
 
-    messages_after_hc = await cm.list_messages(ctx, "conv-hc")
-    assert [(m.seq, m.role, m.content) for m in messages_after_hc] == [
-        (1, MessageRole.USER, "My order #1042 arrived damaged")
-    ]
-    assert messages_after_hc[0].sender_id == "cus-1"
-    assert messages_after_hc[0].sender_name == "Sara"
-    assert messages_after_hc[0].job_id == job1.job_id
     bound_thread = await cm.get_thread_for_job(ctx, job1.job_id)
     assert bound_thread is not None
     assert bound_thread.conversation_id == "conv-hc"
+    assert bound_thread.last_job_id == job1.job_id
 
     # Switch back to active on a graph without block_predicate; verify prior takeover
     # message is present in LLM request context and assistant reply is stored.
@@ -2097,14 +2091,22 @@ async def test_human_control_silence_preserves_history_and_resume_restores_conte
     assert any("My order #1042 arrived damaged" in m.content for m in llm_messages)
     assert any("How much does standard delivery cost?" in m.content for m in llm_messages)
 
-    messages_after_resume = await cm.list_messages(ctx, "conv-hc")
-    assert [(m.seq, m.role) for m in messages_after_resume] == [
-        (1, MessageRole.USER),
-        (2, MessageRole.USER),
-        (3, MessageRole.ASSISTANT),
+    resumed_snapshot = await resumed_graph.aget_state(thread_cfg)
+    assert [
+        m.content for m in resumed_snapshot.values["messages"] if isinstance(m, HumanMessage)
+    ] == [
+        "My order #1042 arrived damaged",
+        "How much does standard delivery cost?",
     ]
-    assert messages_after_resume[2].content == "Standard delivery costs AED 25."
-    assert messages_after_resume[2].job_id == job2.job_id
+    ai_after_resume = [
+        m for m in resumed_snapshot.values["messages"] if isinstance(m, AIMessage)
+    ]
+    assert len(ai_after_resume) == 1
+    assert ai_after_resume[0].content == "Standard delivery costs AED 25."
+    bound_after_resume = await cm.get_thread_for_job(ctx, job2.job_id)
+    assert bound_after_resume is not None
+    assert bound_after_resume.conversation_id == "conv-hc"
+    assert bound_after_resume.last_job_id == job2.job_id
 
 
 @pytest.mark.asyncio
@@ -2166,13 +2168,14 @@ async def test_handoff_requested_persists_assistance_before_sse_publish_and_resp
             e.type in {EventType.HANDOFF_REQUESTED, EventType.MESSAGE_FINAL}
             for e in history
         )
-        msgs = await cm.list_messages(ctx, conv_id)
-        assert not any(m.role is MessageRole.ASSISTANT for m in msgs)
 
 
 @pytest.mark.asyncio
 async def test_closed_mode_silences_and_reopens_cleanly() -> None:
-    from felops.domain.conversation import ConversationMode, MessageRole
+    from langchain_core.messages import AIMessage
+
+    from felops.domain.conversation import ConversationMode
+    from felops.orchestrator.graph import make_thread_config
     from felops.services.conversation_manager import ConversationManager
 
     ctx = WorkspaceContext(workspace_id="ws-1")
@@ -2208,10 +2211,17 @@ async def test_closed_mode_silences_and_reopens_cleanly() -> None:
     assert retriever.calls == []
     assert [e.type for e in sender.events] == [EventType.JOB_COMPLETED]
     assert sender.events[0].data == {"status": "done"}
-    msgs_closed = await cm.list_messages(ctx, "conv-closed")
-    assert [(m.role, m.content) for m in msgs_closed] == [
-        (MessageRole.USER, "Is my return still valid?")
-    ]
+    history_closed = service.event_bus._history.get(("ws-1", "conv-closed"), ())
+    assert not any(e.type is EventType.MESSAGE_FINAL for e in history_closed)
+    bound_closed = await cm.get_thread_for_job(ctx, job1.job_id)
+    assert bound_closed is not None
+    assert bound_closed.conversation_id == "conv-closed"
+    thread_cfg = make_thread_config("ws-1", "conv-closed")
+    snapshot_closed = await graph.aget_state(thread_cfg)
+    assert [
+        m.content for m in snapshot_closed.values["messages"] if isinstance(m, HumanMessage)
+    ] == ["Is my return still valid?"]
+    assert not any(isinstance(m, AIMessage) for m in snapshot_closed.values["messages"])
 
     await cm.set_mode(ctx, "conv-closed", ConversationMode.ACTIVE, actor="operator-1")
     job2 = await service.submit_message(
@@ -2225,17 +2235,25 @@ async def test_closed_mode_silences_and_reopens_cleanly() -> None:
 
     assert job2.status is JobStatus.DONE
     assert len(llm.requests) == 1
-    msgs_reopened = await cm.list_messages(ctx, "conv-closed")
-    assert [m.role for m in msgs_reopened] == [
-        MessageRole.USER,
-        MessageRole.USER,
-        MessageRole.ASSISTANT,
+    bound_reopened = await cm.get_thread_for_job(ctx, job2.job_id)
+    assert bound_reopened is not None
+    assert bound_reopened.conversation_id == "conv-closed"
+    assert bound_reopened.last_job_id == job2.job_id
+    snapshot_reopened = await graph.aget_state(thread_cfg)
+    assert [
+        m.content for m in snapshot_reopened.values["messages"] if isinstance(m, HumanMessage)
+    ] == [
+        "Is my return still valid?",
+        "What is your return policy?",
     ]
+    assert (
+        len([m for m in snapshot_reopened.values["messages"] if isinstance(m, AIMessage)])
+        == 1
+    )
 
 
 @pytest.mark.asyncio
-async def test_duplicate_key_and_busy_do_not_append_duplicate_or_orphan_messages() -> None:
-    from felops.domain.conversation import MessageRole
+async def test_duplicate_key_and_busy_do_not_overwrite_thread_job_binding() -> None:
     from felops.services.conversation_manager import ConversationManager
 
     ctx = WorkspaceContext(workspace_id="ws-1")
@@ -2274,22 +2292,22 @@ async def test_duplicate_key_and_busy_do_not_append_duplicate_or_orphan_messages
     gate.set()
     await _drain_tasks(service)
 
-    msgs = await cm.list_messages(ctx, "conv-idem")
-    assert [(m.seq, m.role, m.content, m.job_id) for m in msgs] == [
-        (1, MessageRole.USER, "First message", job1.job_id)
-    ]
     thread = await cm.get_thread(ctx, "conv-idem")
     assert thread is not None
     assert thread.last_job_id == job1.job_id
-    assert thread.message_count == 1
+    bound = await cm.get_thread_for_job(ctx, job1.job_id)
+    assert bound is not None
+    assert bound.conversation_id == "conv-idem"
 
 
 @pytest.mark.asyncio
 async def test_approval_holding_reply_and_resume_job_binding_persist_in_conversation() -> None:
     from pathlib import Path
 
-    from felops.domain.conversation import MessageRole
+    from langchain_core.messages import AIMessage
+
     from felops.domain.tools import ToolResult
+    from felops.orchestrator.graph import make_thread_config
     from felops.services.conversation_manager import ConversationManager
     from felops.services.executor import Executor
     from felops.services.message_service import ResumeApprovalCommand
@@ -2352,12 +2370,16 @@ async def test_approval_holding_reply_and_resume_job_binding_persist_in_conversa
     assert thread_after_pause is not None
     assert thread_after_pause.conversation_id == "conv-cm-apr"
 
-    msgs_after_pause = await cm.list_messages(ctx, "conv-cm-apr")
-    assert len(msgs_after_pause) == 2
-    assert msgs_after_pause[0].role is MessageRole.USER
-    assert msgs_after_pause[1].role is MessageRole.ASSISTANT
-    assert msgs_after_pause[1].job_id == job1.job_id
-    assert "approval" in msgs_after_pause[1].content.lower()
+    thread_cfg = make_thread_config("ws-1", "conv-cm-apr")
+    snapshot_after_pause = await graph.aget_state(thread_cfg)
+    assert [
+        m.content for m in snapshot_after_pause.values["messages"] if isinstance(m, HumanMessage)
+    ] == ["Send invoice INV-2210"]
+    ai_after_pause = [
+        m for m in snapshot_after_pause.values["messages"] if isinstance(m, AIMessage)
+    ]
+    assert len(ai_after_pause) >= 1
+    assert "approval" in ai_after_pause[-1].content.lower()
 
     resume_job = await service.resume_approval(
         ResumeApprovalCommand(
@@ -2376,14 +2398,12 @@ async def test_approval_holding_reply_and_resume_job_binding_persist_in_conversa
     assert thread_after_resume.conversation_id == "conv-cm-apr"
     assert thread_after_resume.last_job_id == resume_job.job_id
 
-    msgs_after_resume = await cm.list_messages(ctx, "conv-cm-apr")
-    assert [m.role for m in msgs_after_resume] == [
-        MessageRole.USER,
-        MessageRole.ASSISTANT,
-        MessageRole.ASSISTANT,
+    snapshot_after_resume = await graph.aget_state(thread_cfg)
+    ai_after_resume = [
+        m for m in snapshot_after_resume.values["messages"] if isinstance(m, AIMessage)
     ]
-    assert msgs_after_resume[2].job_id == resume_job.job_id
-    assert "INV-2210" in msgs_after_resume[2].content
+    assert len(ai_after_resume) >= len(ai_after_pause) + 1
+    assert "INV-2210" in ai_after_resume[-1].content
 
 
 @pytest.mark.asyncio
@@ -2450,45 +2470,12 @@ async def test_conversation_manager_failures_in_run_graph_job_are_fail_soft(
 
         async def get_thread(self, ctx, conversation_id):  # noqa: ANN001
             self.get_thread_calls += 1
-            if self.get_thread_calls == 1:
-                return await super().get_thread(ctx, conversation_id)
             raise RuntimeError("secret-get-thread-detail")
 
         async def request_assistance(  # noqa: ANN001
             self, ctx, conversation_id, *, actor="system", agent_id=None
         ):
             raise RuntimeError("secret-assistance-detail")
-
-        async def append(  # noqa: ANN001
-            self,
-            ctx,
-            conversation_id,
-            *,
-            role,
-            content,
-            message_id=None,
-            sender_id=None,
-            sender_name=None,
-            job_id=None,
-            channel="",
-            locale="en",
-            agent_id=None,
-        ):
-            if role.value == "assistant":
-                raise RuntimeError("secret-append-detail")
-            return await super().append(
-                ctx,
-                conversation_id,
-                role=role,
-                content=content,
-                message_id=message_id,
-                sender_id=sender_id,
-                sender_name=sender_name,
-                job_id=job_id,
-                channel=channel,
-                locale=locale,
-                agent_id=agent_id,
-            )
 
     handoff_ev = TraceEvent(
         event_type=EventType.HANDOFF_REQUESTED.value,
@@ -2525,62 +2512,47 @@ async def test_conversation_manager_failures_in_run_graph_job_are_fail_soft(
     assert "RuntimeError" in caplog.text
     assert "secret-get-thread-detail" not in caplog.text
     assert "secret-assistance-detail" not in caplog.text
-    assert "secret-append-detail" not in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_submit_message_cancellation_during_conversation_append_fails_job_and_unlocks() -> (
+async def test_submit_message_cancellation_during_conversation_bind_job_fails_job_and_unlocks() -> (
     None
 ):
     from felops.services.conversation_manager import ConversationManager
     from felops.services.message_service import ERROR_CANCELLED
 
-    entered_append = asyncio.Event()
+    entered_bind = asyncio.Event()
     never_release = asyncio.Event()
-    block_append = True
+    block_bind = True
 
-    class _BlockingAppendCM(ConversationManager):
-        async def append(  # noqa: ANN001
+    class _BlockingBindJobCM(ConversationManager):
+        async def bind_job(  # noqa: ANN001
             self,
             ctx,
             conversation_id,
+            job_id,
             *,
-            role,
-            content,
-            message_id=None,
-            sender_id=None,
-            sender_name=None,
-            job_id=None,
-            channel="",
-            locale="en",
             agent_id=None,
         ):
-            if block_append:
-                entered_append.set()
+            if block_bind:
+                entered_bind.set()
                 await never_release.wait()
-            return await super().append(
+            return await super().bind_job(
                 ctx,
                 conversation_id,
-                role=role,
-                content=content,
-                message_id=message_id,
-                sender_id=sender_id,
-                sender_name=sender_name,
-                job_id=job_id,
-                channel=channel,
-                locale=locale,
+                job_id,
                 agent_id=agent_id,
             )
 
     graph = _make_graph(_stream_updates({"responder": {"execution_trace": []}}))
-    service = MessageService(graph, conversation_manager=_BlockingAppendCM())
+    service = MessageService(graph, conversation_manager=_BlockingBindJobCM())
 
     submit_task = asyncio.create_task(
         service.submit_message(
             _make_command(conversation_id="conv-cancel-submit", idempotency_key="cs-1")
         )
     )
-    await asyncio.wait_for(entered_append.wait(), timeout=1)
+    await asyncio.wait_for(entered_bind.wait(), timeout=1)
     submit_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await submit_task
@@ -2593,7 +2565,7 @@ async def test_submit_message_cancellation_during_conversation_append_fails_job_
     assert service._in_flight_jobs == {}
     assert service._tasks_by_job == {}
 
-    block_append = False
+    block_bind = False
     next_job = await service.submit_message(
         _make_command(conversation_id="conv-cancel-submit", idempotency_key="cs-2")
     )
@@ -2606,7 +2578,7 @@ async def test_submit_message_cancellation_during_conversation_append_fails_job_
 @pytest.mark.parametrize(
     "takeover_mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED]
 )
-async def test_in_flight_takeover_suppresses_reply_deltas_handoff_and_assistant_append(
+async def test_in_flight_takeover_suppresses_reply_deltas_and_handoff(
     takeover_mode: ConversationMode,
 ) -> None:
     from langchain_core.messages import AIMessage
@@ -2664,8 +2636,6 @@ async def test_in_flight_takeover_suppresses_reply_deltas_handoff_and_assistant_
         }
         for e in history
     )
-    msgs = await cm.list_messages(ctx, "conv-inflight")
-    assert [m.role for m in msgs] == [MessageRole.USER]
     snapshot = await graph.aget_state(make_thread_config("ws-1", "conv-inflight"))
     assert snapshot.values["conversation_mode"] == takeover_mode.value
     assert not any(isinstance(m, AIMessage) for m in snapshot.values["messages"])
@@ -2734,8 +2704,6 @@ async def test_in_flight_takeover_suppresses_reply_deltas_handoff_and_assistant_
         }
         for e in history2
     )
-    msgs2 = await cm2.list_messages(ctx, conv2)
-    assert [m.role for m in msgs2] == [MessageRole.USER]
 
 
 @pytest.mark.asyncio
@@ -2863,10 +2831,6 @@ async def test_resume_approval_after_takeover_suppresses_reply_while_settling_ap
         len([m for m in snapshot_after.values["messages"] if isinstance(m, AIMessage)])
         == ai_count_before
     )
-    msgs = await cm.list_messages(ctx, conv_id)
-    assert not any(
-        m.role is MessageRole.ASSISTANT and m.job_id == resume_job.job_id for m in msgs
-    )
 
 
 @pytest.mark.asyncio
@@ -2983,43 +2947,19 @@ async def test_cancellation_mid_flush_buffered_does_not_duplicate_approval_requi
     from felops.services.jobs import InMemoryJobRepository
     from felops.services.message_service import run_graph_job
 
-    entered_append = asyncio.Event()
-    fail_first_append = True
+    entered_flush_check = asyncio.Event()
 
-    class _SlowFirstAssistantAppendCM(ConversationManager):
-        async def append(  # noqa: ANN001
-            self,
-            ctx,
-            conversation_id,
-            *,
-            role,
-            content,
-            message_id=None,
-            sender_id=None,
-            sender_name=None,
-            job_id=None,
-            channel="",
-            locale="en",
-            agent_id=None,
-        ):
-            nonlocal fail_first_append
-            if role is MessageRole.ASSISTANT and fail_first_append:
-                fail_first_append = False
-                entered_append.set()
+    class _SlowSecondGetThreadCM(ConversationManager):
+        def __init__(self) -> None:
+            super().__init__()
+            self._calls = 0
+
+        async def get_thread(self, ctx, conversation_id):  # noqa: ANN001
+            self._calls += 1
+            if self._calls == 2:
+                entered_flush_check.set()
                 await asyncio.sleep(5)
-            return await super().append(
-                ctx,
-                conversation_id,
-                role=role,
-                content=content,
-                message_id=message_id,
-                sender_id=sender_id,
-                sender_name=sender_name,
-                job_id=job_id,
-                channel=channel,
-                locale=locale,
-                agent_id=agent_id,
-            )
+            return await super().get_thread(ctx, conversation_id)
 
     approval_ev = TraceEvent(
         event_type=EventType.APPROVAL_REQUIRED.value,
@@ -3050,7 +2990,7 @@ async def test_cancellation_mid_flush_buffered_does_not_duplicate_approval_requi
     )
     bus = EventBus()
     sender = _RecordingWebhookSender()
-    cm = _SlowFirstAssistantAppendCM()
+    cm = _SlowSecondGetThreadCM()
     task = asyncio.create_task(
         run_graph_job(
             jobs=repo,
@@ -3065,7 +3005,7 @@ async def test_cancellation_mid_flush_buffered_does_not_duplicate_approval_requi
             conversation_manager=cm,
         )
     )
-    await asyncio.wait_for(entered_append.wait(), timeout=1)
+    await asyncio.wait_for(entered_flush_check.wait(), timeout=1)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task

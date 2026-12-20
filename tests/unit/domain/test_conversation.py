@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
-
 import pytest
 from pydantic import ValidationError
 
@@ -15,9 +13,7 @@ from felops.domain.conversation import (
     ConversationMode,
     InvalidModeTransitionError,
     InvalidSubAgentError,
-    MessageRole,
     Thread,
-    ThreadMessage,
     validate_mode_transition,
 )
 from felops.domain.state import STATE_TYPES
@@ -118,14 +114,6 @@ class TestInvalidSubAgentError:
         assert "customer_support" in str(error)
 
 
-class TestMessageRole:
-    def test_values(self) -> None:
-        assert MessageRole.USER == "user"
-        assert MessageRole.ASSISTANT == "assistant"
-        assert MessageRole.SYSTEM == "system"
-        assert len(MessageRole) == 3
-
-
 class TestThread:
     def test_defaults(self) -> None:
         thread = Thread(workspace_id="ws-1", conversation_id="conv-1")
@@ -138,7 +126,6 @@ class TestThread:
         assert thread.mode_updated_by is None
         assert thread.mode_updated_at is None
         assert thread.last_job_id is None
-        assert thread.message_count == 0
         assert thread.created_at is not None
         assert thread.updated_at is not None
         assert thread.thread_id == "ws-1:conv-1"
@@ -213,10 +200,6 @@ class TestThread:
                 active_sub_agent_id="other",
             )
 
-    def test_message_count_must_be_non_negative(self) -> None:
-        with pytest.raises(ValidationError):
-            Thread(workspace_id="ws-1", conversation_id="conv-1", message_count=-1)
-
     def test_audience_values(self) -> None:
         assert (
             Thread(workspace_id="ws-1", conversation_id="conv-1").audience == "external"
@@ -243,120 +226,6 @@ class TestThread:
         )
         with pytest.raises(ValidationError):
             Thread(workspace_id="ws-1", conversation_id="conv-1", mode="unknown")
-
-
-class TestThreadMessage:
-    def test_defaults_and_fields(self) -> None:
-        message = ThreadMessage(
-            workspace_id="ws-1",
-            conversation_id="conv-1",
-            seq=1,
-            role=MessageRole.USER,
-            content="Where is my order?",
-        )
-        uuid.UUID(message.message_id)
-        assert message.workspace_id == "ws-1"
-        assert message.conversation_id == "conv-1"
-        assert message.role is MessageRole.USER
-        assert message.sender_id is None
-        assert message.sender_name is None
-        assert message.job_id is None
-        assert message.channel == ""
-        assert message.locale == "en"
-        assert message.created_at is not None
-
-    def test_frozen(self) -> None:
-        message = ThreadMessage(
-            workspace_id="ws-1",
-            conversation_id="conv-1",
-            seq=1,
-            role=MessageRole.USER,
-            content="hi",
-        )
-        with pytest.raises(ValidationError):
-            message.content = "changed"  # type: ignore[misc]
-
-    def test_seq_must_be_at_least_one(self) -> None:
-        with pytest.raises(ValidationError):
-            ThreadMessage(
-                workspace_id="ws-1",
-                conversation_id="conv-1",
-                seq=0,
-                role=MessageRole.USER,
-                content="hi",
-            )
-
-    @pytest.mark.parametrize("workspace_id", ["", "   ", "ws:1"])
-    def test_rejects_blank_or_colon_workspace_id(self, workspace_id: str) -> None:
-        with pytest.raises(ValidationError):
-            ThreadMessage(
-                workspace_id=workspace_id,
-                conversation_id="conv-1",
-                seq=1,
-                role=MessageRole.USER,
-                content="hi",
-            )
-
-    @pytest.mark.parametrize("conversation_id", ["", "   "])
-    def test_rejects_blank_conversation_id(self, conversation_id: str) -> None:
-        with pytest.raises(ValidationError):
-            ThreadMessage(
-                workspace_id="ws-1",
-                conversation_id=conversation_id,
-                seq=1,
-                role=MessageRole.USER,
-                content="hi",
-            )
-
-    @pytest.mark.parametrize("message_id", ["", "   "])
-    def test_rejects_blank_message_id(self, message_id: str) -> None:
-        with pytest.raises(ValidationError):
-            ThreadMessage(
-                workspace_id="ws-1",
-                conversation_id="conv-1",
-                message_id=message_id,
-                seq=1,
-                role=MessageRole.USER,
-                content="hi",
-            )
-
-    def test_strips_identifiers_and_job_id_but_preserves_content(self) -> None:
-        message = ThreadMessage(
-            message_id="  m-1  ",
-            workspace_id="  ws-1  ",
-            conversation_id="  conv-1  ",
-            seq=1,
-            role=MessageRole.USER,
-            content="  keep  \n whitespace \t",
-            job_id="  job-1  ",
-        )
-        assert message.message_id == "m-1"
-        assert message.workspace_id == "ws-1"
-        assert message.conversation_id == "conv-1"
-        assert message.job_id == "job-1"
-        assert message.content == "  keep  \n whitespace \t"
-
-    @pytest.mark.parametrize("job_id", ["", "   "])
-    def test_rejects_blank_job_id_when_provided(self, job_id: str) -> None:
-        with pytest.raises(ValidationError):
-            ThreadMessage(
-                workspace_id="ws-1",
-                conversation_id="conv-1",
-                seq=1,
-                role=MessageRole.USER,
-                content="hi",
-                job_id=job_id,
-            )
-
-    def test_empty_content_allowed(self) -> None:
-        message = ThreadMessage(
-            workspace_id="ws-1",
-            conversation_id="conv-1",
-            seq=1,
-            role=MessageRole.SYSTEM,
-            content="",
-        )
-        assert message.content == ""
 
 
 def test_conversation_mode_registered_in_state_types() -> None:

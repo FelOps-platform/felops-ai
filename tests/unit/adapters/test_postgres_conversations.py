@@ -19,7 +19,6 @@ from felops.domain.conversation import (
     ConversationMode,
     InvalidModeTransitionError,
     InvalidSubAgentError,
-    MessageRole,
 )
 from felops.domain.workspace import WorkspaceContext
 
@@ -99,29 +98,8 @@ def _thread_row(**overrides: Any) -> dict[str, Any]:
         "mode_updated_by": None,
         "mode_updated_at": None,
         "last_job_id": None,
-        "message_count": 0,
         "created_at": now,
         "updated_at": now,
-    }
-    row.update(overrides)
-    return row
-
-
-def _msg_row(**overrides: Any) -> dict[str, Any]:
-    now = datetime.now(timezone.utc)
-    row: dict[str, Any] = {
-        "workspace_id": "ws-1",
-        "conversation_id": "conv-1",
-        "seq": 1,
-        "message_id": "m-1",
-        "role": MessageRole.USER.value,
-        "content": "hello",
-        "sender_id": None,
-        "sender_name": None,
-        "job_id": None,
-        "channel": "",
-        "locale": "en",
-        "created_at": now,
     }
     row.update(overrides)
     return row
@@ -141,23 +119,20 @@ def test_discover_migrations_includes_0005_conversations_ddl() -> None:
     sql = " ".join(conv_migration.sql.split())
     assert sql
 
-    for table in ("conversations", "conversation_messages", "conversation_jobs"):
+    assert "conversation_messages" not in sql
+    assert "message_count" not in sql
+    for table in ("conversations", "conversation_jobs"):
         assert f"CREATE TABLE IF NOT EXISTS {table}" in sql
     assert "CREATE INDEX IF NOT EXISTS conversation_jobs_thread_idx" in sql
     assert "ON conversation_jobs (workspace_id, conversation_id, created_at)" in sql
 
-    assert sql.count("position(':' in workspace_id) = 0") == 3
+    assert sql.count("position(':' in workspace_id) = 0") == 2
     assert "PRIMARY KEY (workspace_id, conversation_id)" in sql
-    assert "PRIMARY KEY (workspace_id, conversation_id, seq)" in sql
-    assert "UNIQUE (workspace_id, conversation_id, message_id)" in sql
     assert "PRIMARY KEY (workspace_id, job_id)" in sql
-    assert sql.count("REFERENCES conversations (workspace_id, conversation_id)") == 2
-    assert sql.count("ON DELETE CASCADE") == 2
+    assert sql.count("REFERENCES conversations (workspace_id, conversation_id)") == 1
+    assert sql.count("ON DELETE CASCADE") == 1
     assert "CHECK (mode IN ('active', 'assistance_requested', 'human_control', 'closed'))" in sql
     assert "CHECK (audience IN ('external', 'internal'))" in sql
-    assert "CHECK (role IN ('user', 'assistant', 'system'))" in sql
-    assert "CHECK (seq >= 1)" in sql
-    assert "CHECK (message_count >= 0)" in sql
 
 
 def test_postgres_package_lazy_export_and_protocol_conformance() -> None:
@@ -202,12 +177,6 @@ async def test_advisory_lock_uses_distinct_conv_prefix_across_mutations() -> Non
             return 1, _thread_row(), []
         if "UPDATE conversations" in query and "mode = %(mode)s" in query:
             return 1, _thread_row(mode="human_control", mode_updated_by="op"), []
-        if "SELECT workspace_id, conversation_id, seq" in query:
-            return 0, None, []
-        if "message_count = message_count + 1" in query:
-            return 1, {"message_count": 1}, []
-        if "INSERT INTO conversation_messages" in query:
-            return 1, _msg_row(), []
         if "INSERT INTO conversation_jobs" in query:
             upsert_seen = True
             return 1, None, []
@@ -221,17 +190,16 @@ async def test_advisory_lock_uses_distinct_conv_prefix_across_mutations() -> Non
 
     await repo.ensure_thread(ctx, "conv-1")
     await repo.set_mode(ctx, "conv-1", ConversationMode.HUMAN_CONTROL, actor="op")
-    await repo.append_message(ctx, "conv-1", role=MessageRole.USER, content="hi")
     await repo.bind_job(ctx, "conv-1", "job-1")
 
     lock_calls = [
         (q, p, in_tx) for q, p, in_tx in pool.conn.calls if "pg_advisory_xact_lock" in q
     ]
-    assert len(lock_calls) == 4
+    assert len(lock_calls) == 3
     assert all("hashtextextended(%(lock_key)s, 42)" in q for q, _, _ in lock_calls)
     assert all(p == {"lock_key": "conv:ws-1:conv-1"} for _, p, _ in lock_calls)
     assert all(in_tx is True for _, _, in_tx in lock_calls)
-    assert pool.conn.commits == 4
+    assert pool.conn.commits == 3
     assert pool.conn.rollbacks == 0
 
 
@@ -247,8 +215,6 @@ async def test_input_validation_fails_before_touching_database() -> None:
         with pytest.raises(ValueError):
             await repo.ensure_thread(ctx, bad_str)  # type: ignore[arg-type]
         with pytest.raises(ValueError):
-            await repo.list_messages(ctx, bad_str)  # type: ignore[arg-type]
-        with pytest.raises(ValueError):
             await repo.set_mode(ctx, bad_str, ConversationMode.ACTIVE, actor="op")  # type: ignore[arg-type]
         with pytest.raises(ValueError):
             await repo.set_mode(ctx, "conv-1", ConversationMode.ACTIVE, actor=bad_str)  # type: ignore[arg-type]
@@ -256,8 +222,6 @@ async def test_input_validation_fails_before_touching_database() -> None:
             await repo.bind_job(ctx, bad_str, "job-1")  # type: ignore[arg-type]
         with pytest.raises(ValueError):
             await repo.bind_job(ctx, "conv-1", bad_str)  # type: ignore[arg-type]
-        with pytest.raises(ValueError):
-            await repo.append_message(ctx, bad_str, role=MessageRole.USER, content="hi")  # type: ignore[arg-type]
 
     for bad_opt in ("", "   ", 42):
         with pytest.raises(ValueError):
@@ -268,18 +232,6 @@ async def test_input_validation_fails_before_touching_database() -> None:
             )
         with pytest.raises(ValueError):
             await repo.bind_job(ctx, "conv-1", "job-1", agent_id=bad_opt)  # type: ignore[arg-type]
-        with pytest.raises(ValueError):
-            await repo.append_message(
-                ctx, "conv-1", role=MessageRole.USER, content="hi", agent_id=bad_opt  # type: ignore[arg-type]
-            )
-        with pytest.raises(ValueError):
-            await repo.append_message(
-                ctx, "conv-1", role=MessageRole.USER, content="hi", job_id=bad_opt  # type: ignore[arg-type]
-            )
-        with pytest.raises(ValueError):
-            await repo.append_message(
-                ctx, "conv-1", role=MessageRole.USER, content="hi", message_id=bad_opt  # type: ignore[arg-type]
-            )
 
     with pytest.raises(InvalidSubAgentError):
         await repo.ensure_thread(ctx, "conv-1", active_sub_agent_id="sales")
@@ -295,14 +247,6 @@ async def test_input_validation_fails_before_touching_database() -> None:
             actor="op",
             expected_modes=frozenset({"bad"}),  # type: ignore[arg-type]
         )
-    with pytest.raises(ValueError):
-        await repo.append_message(ctx, "conv-1", role="tool", content="hi")  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
-        await repo.append_message(ctx, "conv-1", role=MessageRole.USER, content=None)  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
-        await repo.append_message(ctx, "conv-1", role=MessageRole.USER, content="hi", channel=123)  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
-        await repo.append_message(ctx, "conv-1", role=MessageRole.USER, content="hi", locale=None)  # type: ignore[arg-type]
 
     assert pool.conn.calls == []
 
@@ -333,43 +277,6 @@ async def test_get_thread_by_job_short_circuits_and_joins_workspace_scoped() -> 
     assert found.conversation_id == "conv-42"
     assert found.last_job_id == "job-42"
     assert len(pool.conn.calls) == 1
-
-
-@pytest.mark.asyncio
-async def test_list_messages_limit_behavior_and_ordering() -> None:
-    def handler(query: str, params: dict[str, Any]):
-        if "LIMIT %(limit)s" in query:
-            assert "ORDER BY seq DESC" in query
-            assert "ORDER BY seq ASC" in query
-            assert query.index("ORDER BY seq DESC") < query.index("ORDER BY seq ASC")
-            assert params == {"ws": "ws-1", "conv": "conv-1", "limit": 2}
-            return 2, None, [_msg_row(seq=2, message_id="m-2"), _msg_row(seq=3, message_id="m-3")]
-        assert "ORDER BY seq ASC" in query
-        assert "LIMIT" not in query
-        assert params == {"ws": "ws-1", "conv": "conv-1"}
-        return (
-            3,
-            None,
-            [
-                _msg_row(seq=1, message_id="m-1"),
-                _msg_row(seq=2, message_id="m-2"),
-                _msg_row(seq=3, message_id="m-3"),
-            ],
-        )
-
-    pool = _FakePool(handler)
-    repo = PostgresConversationRepository(pool)  # type: ignore[arg-type]
-    ctx = WorkspaceContext(workspace_id="ws-1")
-
-    assert await repo.list_messages(ctx, "conv-1", limit=0) == []
-    assert await repo.list_messages(ctx, "conv-1", limit=-5) == []
-    assert pool.conn.calls == []
-
-    all_msgs = await repo.list_messages(ctx, "conv-1")
-    assert [m.seq for m in all_msgs] == [1, 2, 3]
-
-    recent = await repo.list_messages(ctx, "conv-1", limit=2)
-    assert [m.seq for m in recent] == [2, 3]
 
 
 @pytest.mark.asyncio
@@ -421,13 +328,13 @@ async def test_ensure_thread_fills_agent_id_only_when_null_and_preserves_mode() 
 
 
 @pytest.mark.asyncio
-async def test_bind_job_and_append_message_reject_conflicts_before_thread_insert() -> None:
+async def test_bind_job_rejects_conflicts_before_thread_insert() -> None:
     def conflict_handler(query: str, params: dict[str, Any]):
         if "pg_advisory_xact_lock" in query:
             return 1, None, []
         if "SELECT conversation_id" in query and "FROM conversation_jobs" in query:
             return 1, {"conversation_id": "conv-other"}, []
-        raise AssertionError(f"Must not write thread/message on pre-check conflict: {query}")
+        raise AssertionError(f"Must not write thread on pre-check conflict: {query}")
 
     pool = _FakePool(conflict_handler)
     repo = PostgresConversationRepository(pool)  # type: ignore[arg-type]
@@ -435,20 +342,12 @@ async def test_bind_job_and_append_message_reject_conflicts_before_thread_insert
 
     with pytest.raises(ValueError, match="conv-other"):
         await repo.bind_job(ctx, "conv-new", "job-1")
-    with pytest.raises(ValueError, match="conv-other"):
-        await repo.append_message(
-            ctx,
-            "conv-new",
-            role=MessageRole.USER,
-            content="hi",
-            job_id="job-1",
-        )
-    assert pool.conn.rollbacks == 2
+    assert pool.conn.rollbacks == 1
     assert not any("INSERT INTO conversations" in q for q, _, _ in pool.conn.calls)
 
 
 @pytest.mark.asyncio
-async def test_bind_job_and_append_message_rollback_on_concurrent_binding_conflict() -> None:
+async def test_bind_job_rolls_back_on_concurrent_binding_conflict() -> None:
     # Simulates a race where the pre-check sees no row, then another conversation wins
     # INSERT INTO conversation_jobs so ON CONFLICT DO NOTHING leaves the other row in place.
     def make_race_handler():
@@ -464,12 +363,6 @@ async def test_bind_job_and_append_message_rollback_on_concurrent_binding_confli
                 return 1, {"conversation_id": "conv-winner"}, []
             if "INSERT INTO conversations" in query:
                 return 1, _thread_row(conversation_id=params["conv"]), []
-            if "SELECT workspace_id, conversation_id, seq" in query:
-                return 0, None, []
-            if "message_count = message_count + 1" in query:
-                return 1, {"message_count": 1}, []
-            if "INSERT INTO conversation_messages" in query:
-                return 1, _msg_row(conversation_id=params["conv"], job_id=params["job_id"]), []
             if "INSERT INTO conversation_jobs" in query:
                 assert "ON CONFLICT (workspace_id, job_id) DO NOTHING" in query
                 upsert_seen = True
@@ -486,19 +379,6 @@ async def test_bind_job_and_append_message_rollback_on_concurrent_binding_confli
         await bind_repo.bind_job(ctx, "conv-loser", "job-race")
     assert bind_pool.conn.rollbacks == 1
     assert bind_pool.conn.commits == 0
-
-    append_pool = _FakePool(make_race_handler())
-    append_repo = PostgresConversationRepository(append_pool)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="conv-winner"):
-        await append_repo.append_message(
-            ctx,
-            "conv-loser",
-            role=MessageRole.USER,
-            content="hi",
-            job_id="job-race",
-        )
-    assert append_pool.conn.rollbacks == 1
-    assert append_pool.conn.commits == 0
 
 
 @pytest.mark.asyncio
@@ -653,77 +533,3 @@ async def test_set_mode_missing_and_existing_branch_matrix() -> None:
         agent_id="agent-9",
     )
     assert c5 is True and t5.mode is ConversationMode.HUMAN_CONTROL and t5.agent_id == "agent-9"
-
-
-@pytest.mark.asyncio
-async def test_append_message_idempotency_and_content_preservation() -> None:
-    ctx = WorkspaceContext(workspace_id="ws-1")
-
-    def duplicate_handler(query: str, params: dict[str, Any]):
-        if "pg_advisory_xact_lock" in query:
-            return 1, None, []
-        if "INSERT INTO conversations" in query:
-            return 0, None, []
-        if "SELECT workspace_id, conversation_id, agent_id" in query:
-            return 1, _thread_row(message_count=2), []
-        if "SELECT workspace_id, conversation_id, seq" in query:
-            assert params["message_id"] == "m-dup"
-            return 1, _msg_row(seq=2, message_id="m-dup", content="  original  "), []
-        raise AssertionError(f"Must not bump count or insert on duplicate message_id: {query}")
-
-    dup_pool = _FakePool(duplicate_handler)
-    dup_msg = await PostgresConversationRepository(dup_pool).append_message(  # type: ignore[arg-type]
-        ctx,
-        "conv-1",
-        role=MessageRole.USER,
-        content="changed",
-        message_id="m-dup",
-    )
-    assert dup_msg.message_id == "m-dup"
-    assert dup_msg.seq == 2
-    assert dup_msg.content == "  original  "
-
-    def new_msg_handler(query: str, params: dict[str, Any]):
-        if "pg_advisory_xact_lock" in query:
-            return 1, None, []
-        if "SELECT conversation_id" in query and "FROM conversation_jobs" in query:
-            if any("INSERT INTO conversation_jobs" in q for q, _, _ in new_pool.conn.calls):
-                return 1, {"conversation_id": "conv-1"}, []
-            return 0, None, []
-        if "INSERT INTO conversations" in query:
-            return 1, _thread_row(message_count=0), []
-        if "SELECT workspace_id, conversation_id, seq" in query:
-            return 0, None, []
-        if "message_count = message_count + 1" in query:
-            assert params["job_id"] == "job-7"
-            return 1, {"message_count": 1}, []
-        if "INSERT INTO conversation_messages" in query:
-            assert params["content"] == "  keep   spaces\n"
-            assert params["seq"] == 1
-            assert params["job_id"] == "job-7"
-            return 1, _msg_row(**params, created_at=datetime.now(timezone.utc)), []
-        if "INSERT INTO conversation_jobs" in query:
-            assert params == {"ws": "ws-1", "job_id": "job-7", "conv": "conv-1"}
-            return 1, None, []
-        raise AssertionError(f"Unexpected SQL: {query}")
-
-    new_pool = _FakePool(new_msg_handler)
-    saved = await PostgresConversationRepository(new_pool).append_message(  # type: ignore[arg-type]
-        ctx,
-        "conv-1",
-        role=MessageRole.USER,
-        content="  keep   spaces\n",
-        message_id="m-new",
-        sender_id="cus_1",
-        sender_name="Sara",
-        job_id="job-7",
-        channel="web",
-        locale="ar",
-    )
-    assert saved.seq == 1
-    assert saved.content == "  keep   spaces\n"
-    assert saved.job_id == "job-7"
-    assert saved.sender_id == "cus_1"
-    assert saved.sender_name == "Sara"
-    assert saved.channel == "web"
-    assert saved.locale == "ar"

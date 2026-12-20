@@ -11,7 +11,6 @@ from felops.domain.agent import DEFAULT_SUB_AGENT_ID
 from felops.domain.conversation import (
     ConversationMode,
     InvalidSubAgentError,
-    MessageRole,
     Thread,
 )
 from felops.domain.workspace import WorkspaceContext
@@ -21,10 +20,7 @@ from felops.services.conversation_manager import (
     InMemoryConversationRepository,
 )
 from tests.fakes.conversation_contract import (
-    assert_append_message_seq_idempotency_and_limit,
-    assert_append_message_validates_inputs_without_orphan_thread,
     assert_bind_job_and_get_thread_by_job,
-    assert_concurrent_append_message_unique_sequences,
     assert_concurrent_set_mode_race_safety,
     assert_ensure_thread_defaults_and_v1_pinning,
     assert_get_thread_returns_deep_copy,
@@ -87,27 +83,6 @@ async def test_set_mode_expected_modes_guard(repo: ConversationRepository) -> No
 
 
 @pytest.mark.asyncio
-async def test_append_message_seq_idempotency_and_limit(
-    repo: ConversationRepository,
-) -> None:
-    await assert_append_message_seq_idempotency_and_limit(repo, _ctx)
-
-
-@pytest.mark.asyncio
-async def test_append_message_validates_inputs_without_orphan_thread(
-    repo: ConversationRepository,
-) -> None:
-    await assert_append_message_validates_inputs_without_orphan_thread(repo, _ctx)
-
-
-@pytest.mark.asyncio
-async def test_concurrent_append_message_unique_sequences(
-    repo: ConversationRepository,
-) -> None:
-    await assert_concurrent_append_message_unique_sequences(repo, _ctx)
-
-
-@pytest.mark.asyncio
 async def test_concurrent_set_mode_race_safety(repo: ConversationRepository) -> None:
     await assert_concurrent_set_mode_race_safety(repo, _ctx)
 
@@ -146,17 +121,11 @@ async def test_repository_rejects_blank_ids_actor_and_bad_sub_agent(
         with pytest.raises(ValueError):
             await repo.set_mode(ctx, blank, ConversationMode.ACTIVE, actor="operator")
         with pytest.raises(ValueError):
-            await repo.append_message(
-                ctx, "conv-1", role=MessageRole.USER, content="x", job_id=blank
-            )
-        with pytest.raises(ValueError):
-            await repo.append_message(
-                ctx, "conv-1", role=MessageRole.USER, content="x", agent_id=blank
-            )
-        with pytest.raises(ValueError):
-            await repo.list_messages(ctx, blank)
+            await repo.bind_job(ctx, blank, "job-1")
         with pytest.raises(ValueError):
             await repo.bind_job(ctx, "conv-1", blank)
+        with pytest.raises(ValueError):
+            await repo.bind_job(ctx, "conv-1", "job-1", agent_id=blank)
 
     with pytest.raises(InvalidSubAgentError):
         await repo.ensure_thread(ctx, "conv-1", active_sub_agent_id="other")
@@ -271,40 +240,26 @@ async def test_manager_request_assistance_never_overwrites_takeover_or_closed(
 
 
 @pytest.mark.asyncio
-async def test_manager_append_list_and_job_binding(
+async def test_manager_job_binding_and_lookup(
     manager: ConversationManager, ctx: WorkspaceContext
 ) -> None:
-    thread = await manager.bind_job(ctx, "conv-1", "job-1")
+    thread = await manager.bind_job(ctx, "conv-1", "job-1", agent_id="agent-1")
     assert thread.last_job_id == "job-1"
+    assert thread.agent_id == "agent-1"
     found = await manager.get_thread_for_job(ctx, "job-1")
     assert found is not None
     assert found.conversation_id == "conv-1"
+    assert found.agent_id == "agent-1"
 
-    message = await manager.append(
-        ctx,
-        "conv-1",
-        role=MessageRole.USER,
-        content="hello",
-        message_id="m-1",
-        job_id="job-1",
-    )
-    assert message.seq == 1
-    assert message.message_id == "m-1"
-    assert message.job_id == "job-1"
+    rebound = await manager.bind_job(ctx, "conv-1", "job-1", agent_id="agent-2")
+    assert rebound.last_job_id == "job-1"
+    assert rebound.agent_id == "agent-1"
 
-    duplicate = await manager.append(
-        ctx,
-        "conv-1",
-        role=MessageRole.USER,
-        content="different",
-        message_id="m-1",
-    )
-    assert duplicate.content == "hello"
-    assert duplicate.seq == 1
-
-    messages = await manager.list_messages(ctx, "conv-1")
-    assert [item.seq for item in messages] == [1]
-    assert await manager.list_messages(ctx, "conv-1", limit=0) == []
+    second = await manager.bind_job(ctx, "conv-1", "job-2")
+    assert second.last_job_id == "job-2"
+    found_second = await manager.get_thread_for_job(ctx, "job-2")
+    assert found_second is not None
+    assert found_second.conversation_id == "conv-1"
     assert await manager.get_thread_for_job(ctx, "job-unknown") is None
 
 
@@ -314,12 +269,10 @@ async def test_manager_returns_isolated_thread_copies(
 ) -> None:
     thread = await manager.get_or_create_thread(ctx, "conv-copy")
     thread.mode = ConversationMode.HUMAN_CONTROL
-    thread.message_count = 99
     thread.agent_id = "tampered"
     stored = await manager.get_thread(ctx, "conv-copy")
     assert stored is not None
     assert stored.mode is ConversationMode.ACTIVE
-    assert stored.message_count == 0
     assert stored.agent_id is None
 
 
@@ -353,21 +306,11 @@ async def test_manager_rejects_blank_inputs(
         with pytest.raises(ValueError):
             await manager.request_assistance(ctx, "conv-1", actor=blank)
         with pytest.raises(ValueError):
-            await manager.append(ctx, blank, role=MessageRole.USER, content="x")
-        with pytest.raises(ValueError):
-            await manager.append(
-                ctx, "conv-1", role=MessageRole.USER, content="x", message_id=blank
-            )
-        with pytest.raises(ValueError):
-            await manager.append(
-                ctx, "conv-1", role=MessageRole.USER, content="x", job_id=blank
-            )
-        with pytest.raises(ValueError):
-            await manager.list_messages(ctx, blank)
-        with pytest.raises(ValueError):
             await manager.bind_job(ctx, blank, "job-1")
         with pytest.raises(ValueError):
             await manager.bind_job(ctx, "conv-1", blank)
+        with pytest.raises(ValueError):
+            await manager.bind_job(ctx, "conv-1", "job-1", agent_id=blank)
         with pytest.raises(ValueError):
             await manager.get_thread_for_job(ctx, blank)
 
@@ -411,14 +354,10 @@ async def test_in_memory_repository_evicts_idle_locks(
     repo = InMemoryConversationRepository()
     await repo.ensure_thread(ctx, "conv-lock")
     await repo.set_mode(ctx, "conv-lock", ConversationMode.HUMAN_CONTROL, actor="op")
-    await repo.append_message(
-        ctx, "conv-lock", role=MessageRole.USER, content="hi", job_id="job-lock"
-    )
+    await repo.bind_job(ctx, "conv-lock", "job-lock")
     await repo.bind_job(ctx, "conv-lock", "job-lock-2")
     with pytest.raises(ValueError):
         await repo.bind_job(ctx, "conv-conflict", "job-lock")
-    with pytest.raises(ValueError):
-        await repo.append_message(ctx, "conv-invalid", role="bad", content="hi")  # type: ignore[arg-type]
 
     assert repo._locks == {}
     assert repo._lock_refs == {}

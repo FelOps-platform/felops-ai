@@ -1,10 +1,8 @@
 """Conversation thread domain model and mode transition rules.
 
-A :class:`Thread` is the durable, workspace-scoped view of a conversation:
-its mode (AI active, assistance requested, human control, closed), the V1
-pinned sub-agent, and lightweight message counters.  :class:`ThreadMessage`
-is the ordered, append-only history used to preserve context across turns,
-including turns where the AI stays silent.
+A :class:`Thread` is the durable, workspace-scoped control view of a
+conversation: its mode (AI active, assistance requested, human control,
+closed), the V1 pinned sub-agent, and last bound job metadata.
 
 V1 constants are reused from :mod:`felops.domain.agent` so the conversation
 thread and the graph state cannot drift apart.
@@ -12,7 +10,6 @@ thread and the graph state cannot drift apart.
 
 from __future__ import annotations
 
-import uuid
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Literal
@@ -128,56 +125,6 @@ def _clean_optional(value: str | None, field: str) -> str | None:
     return _clean_required(value, field)
 
 
-class MessageRole(StrEnum):
-    """Who authored a thread message."""
-
-    USER = "user"
-    ASSISTANT = "assistant"
-    SYSTEM = "system"
-
-
-class ThreadMessage(BaseModel, frozen=True):
-    """A single ordered message in a conversation thread.
-
-    ``seq`` is 1-based and monotonic per ``(workspace_id, conversation_id)``.
-    ``content`` is preserved exactly as supplied so customer wording,
-    whitespace and formatting survive the silent-mode round trip.
-    """
-
-    message_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    workspace_id: str
-    conversation_id: str
-    seq: int = Field(ge=1)
-    role: MessageRole
-    content: str
-    sender_id: str | None = None
-    sender_name: str | None = None
-    job_id: str | None = None
-    channel: str = ""
-    locale: str = "en"
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-
-    @field_validator("workspace_id")
-    @classmethod
-    def _validate_workspace_id(cls, value: str) -> str:
-        return _clean_required(value, "workspace_id", forbid_colon=True)
-
-    @field_validator("conversation_id")
-    @classmethod
-    def _validate_conversation_id(cls, value: str) -> str:
-        return _clean_required(value, "conversation_id")
-
-    @field_validator("message_id")
-    @classmethod
-    def _validate_message_id(cls, value: str) -> str:
-        return _clean_required(value, "message_id")
-
-    @field_validator("job_id")
-    @classmethod
-    def _validate_job_id(cls, value: str | None) -> str | None:
-        return _clean_optional(value, "job_id")
-
-
 class Thread(BaseModel):
     """Durable, workspace-scoped conversation thread metadata."""
 
@@ -190,7 +137,6 @@ class Thread(BaseModel):
     mode_updated_by: str | None = None
     mode_updated_at: datetime | None = None
     last_job_id: str | None = None
-    message_count: int = Field(default=0, ge=0)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 

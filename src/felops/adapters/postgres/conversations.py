@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Mapping
 from typing import Any
 
@@ -14,9 +13,7 @@ from felops.domain.conversation import (
     ConversationMode,
     InvalidModeTransitionError,
     InvalidSubAgentError,
-    MessageRole,
     Thread,
-    ThreadMessage,
     validate_mode_transition,
 )
 from felops.domain.workspace import WorkspaceContext
@@ -33,17 +30,11 @@ _THREAD_COL_NAMES = (
     "mode_updated_by",
     "mode_updated_at",
     "last_job_id",
-    "message_count",
     "created_at",
     "updated_at",
 )
 _THREAD_COLS = ", ".join(_THREAD_COL_NAMES)
 _JOINED_THREAD_COLS = ", ".join(f"c.{col}" for col in _THREAD_COL_NAMES)
-
-_MSG_COLS = (
-    "workspace_id, conversation_id, seq, message_id, role, content, "
-    "sender_id, sender_name, job_id, channel, locale, created_at"
-)
 
 _SELECT_THREAD = f"""
 SELECT {_THREAD_COLS}
@@ -55,7 +46,7 @@ _INSERT_DEFAULT_THREAD = f"""
 INSERT INTO conversations ({_THREAD_COLS})
 VALUES (
     %(ws)s, %(conv)s, %(agent_id)s, %(active_sub_agent_id)s, %(audience)s,
-    'active', NULL, NULL, NULL, 0, now(), now()
+    'active', NULL, NULL, NULL, now(), now()
 )
 ON CONFLICT (workspace_id, conversation_id) DO NOTHING
 RETURNING {_THREAD_COLS}
@@ -75,7 +66,7 @@ _INSERT_THREAD_WITH_MODE = f"""
 INSERT INTO conversations ({_THREAD_COLS})
 VALUES (
     %(ws)s, %(conv)s, %(agent_id)s, %(active_sub_agent_id)s, %(audience)s,
-    %(mode)s, %(actor)s, now(), NULL, 0, now(), now()
+    %(mode)s, %(actor)s, now(), NULL, now(), now()
 )
 RETURNING {_THREAD_COLS}
 """
@@ -120,51 +111,6 @@ SELECT {_JOINED_THREAD_COLS}
  WHERE j.workspace_id = %(ws)s AND j.job_id = %(job_id)s
 """
 
-_SELECT_MESSAGE_BY_ID = f"""
-SELECT {_MSG_COLS}
-  FROM conversation_messages
- WHERE workspace_id = %(ws)s
-   AND conversation_id = %(conv)s
-   AND message_id = %(message_id)s
-"""
-
-_BUMP_MESSAGE_COUNT = """
-UPDATE conversations
-   SET message_count = message_count + 1,
-       last_job_id = COALESCE(%(job_id)s, last_job_id),
-       updated_at = now()
- WHERE workspace_id = %(ws)s AND conversation_id = %(conv)s
-RETURNING message_count
-"""
-
-_INSERT_MESSAGE = f"""
-INSERT INTO conversation_messages ({_MSG_COLS})
-VALUES (
-    %(ws)s, %(conv)s, %(seq)s, %(message_id)s, %(role)s, %(content)s,
-    %(sender_id)s, %(sender_name)s, %(job_id)s, %(channel)s, %(locale)s, now()
-)
-RETURNING {_MSG_COLS}
-"""
-
-_LIST_MESSAGES = f"""
-SELECT {_MSG_COLS}
-  FROM conversation_messages
- WHERE workspace_id = %(ws)s AND conversation_id = %(conv)s
- ORDER BY seq ASC
-"""
-
-_LIST_RECENT_MESSAGES = f"""
-SELECT {_MSG_COLS}
-  FROM (
-        SELECT {_MSG_COLS}
-          FROM conversation_messages
-         WHERE workspace_id = %(ws)s AND conversation_id = %(conv)s
-         ORDER BY seq DESC
-         LIMIT %(limit)s
-       ) AS recent
- ORDER BY seq ASC
-"""
-
 
 def _lock_key(workspace_id: str, conversation_id: str) -> str:
     # Distinct "conv:" prefix prevents advisory-lock collisions with jobs.py.
@@ -206,26 +152,8 @@ def _row_to_thread(row: Mapping[str, Any]) -> Thread:
         mode_updated_by=row["mode_updated_by"],
         mode_updated_at=row["mode_updated_at"],
         last_job_id=row["last_job_id"],
-        message_count=row["message_count"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
-    )
-
-
-def _row_to_message(row: Mapping[str, Any]) -> ThreadMessage:
-    return ThreadMessage(
-        message_id=row["message_id"],
-        workspace_id=row["workspace_id"],
-        conversation_id=row["conversation_id"],
-        seq=row["seq"],
-        role=MessageRole(row["role"]),
-        content=row["content"],
-        sender_id=row["sender_id"],
-        sender_name=row["sender_name"],
-        job_id=row["job_id"],
-        channel=row["channel"],
-        locale=row["locale"],
-        created_at=row["created_at"],
     )
 
 
@@ -308,7 +236,7 @@ async def _upsert_and_verify_job_binding_in_tx(
     if row is None:
         raise RuntimeError(f"job_id {job_id!r} binding missing after upsert")
     if row["conversation_id"] != conversation_id:
-        # Raising inside the transaction rolls back any thread/message writes atomically.
+        # Raising inside the transaction rolls back any thread writes atomically.
         raise ValueError(
             f"job_id {job_id!r} is already bound to conversation {row['conversation_id']!r}"
         )
@@ -432,129 +360,6 @@ class PostgresConversationRepository:
                     f"Conversation thread {ctx.workspace_id}:{clean_conv} update returned no row"
                 )
             return _row_to_thread(updated), True
-
-    async def append_message(
-        self,
-        ctx: WorkspaceContext,
-        conversation_id: str,
-        *,
-        role: MessageRole,
-        content: str,
-        message_id: str | None = None,
-        sender_id: str | None = None,
-        sender_name: str | None = None,
-        job_id: str | None = None,
-        channel: str = "",
-        locale: str = "en",
-        agent_id: str | None = None,
-    ) -> ThreadMessage:
-        clean_conv = _clean_required(conversation_id, "conversation_id")
-        clean_agent = _clean_optional(agent_id, "agent_id")
-        clean_job = _clean_optional(job_id, "job_id")
-        clean_message_id = _clean_optional(message_id, "message_id")
-        resolved_message_id = clean_message_id or str(uuid.uuid4())
-        resolved_role = MessageRole(role)
-        if not isinstance(content, str):
-            raise ValueError("content must be a string")
-        if not isinstance(channel, str):
-            raise ValueError("channel must be a string")
-        if not isinstance(locale, str):
-            raise ValueError("locale must be a string")
-
-        async with self._pool.transaction() as conn, conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                _ADVISORY_LOCK,
-                {"lock_key": _lock_key(ctx.workspace_id, clean_conv)},
-            )
-            if clean_job is not None:
-                # Reject conflicting job bindings before creating any thread row.
-                await _check_job_conflict_in_tx(
-                    cur, ctx.workspace_id, clean_conv, clean_job
-                )
-            await _ensure_thread_in_tx(
-                cur,
-                ctx.workspace_id,
-                clean_conv,
-                agent_id=clean_agent,
-            )
-            await cur.execute(
-                _SELECT_MESSAGE_BY_ID,
-                {
-                    "ws": ctx.workspace_id,
-                    "conv": clean_conv,
-                    "message_id": resolved_message_id,
-                },
-            )
-            existing = await cur.fetchone()
-            if existing is not None:
-                return _row_to_message(existing)
-
-            await cur.execute(
-                _BUMP_MESSAGE_COUNT,
-                {
-                    "ws": ctx.workspace_id,
-                    "conv": clean_conv,
-                    "job_id": clean_job,
-                },
-            )
-            count_row = await cur.fetchone()
-            if count_row is None:
-                raise RuntimeError(
-                    f"Conversation thread {ctx.workspace_id}:{clean_conv} missing during append"
-                )
-            seq = int(count_row["message_count"])
-
-            await cur.execute(
-                _INSERT_MESSAGE,
-                {
-                    "ws": ctx.workspace_id,
-                    "conv": clean_conv,
-                    "seq": seq,
-                    "message_id": resolved_message_id,
-                    "role": resolved_role.value,
-                    "content": content,
-                    "sender_id": sender_id,
-                    "sender_name": sender_name,
-                    "job_id": clean_job,
-                    "channel": channel,
-                    "locale": locale,
-                },
-            )
-            inserted_msg = await cur.fetchone()
-            if inserted_msg is None:
-                raise RuntimeError(
-                    f"Message {resolved_message_id!r} insert returned no row"
-                )
-
-            if clean_job is not None:
-                await _upsert_and_verify_job_binding_in_tx(
-                    cur, ctx.workspace_id, clean_conv, clean_job
-                )
-        return _row_to_message(inserted_msg)
-
-    async def list_messages(
-        self,
-        ctx: WorkspaceContext,
-        conversation_id: str,
-        *,
-        limit: int | None = None,
-    ) -> list[ThreadMessage]:
-        clean_conv = _clean_required(conversation_id, "conversation_id")
-        if limit is not None and limit <= 0:
-            return []
-        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            if limit is None:
-                await cur.execute(
-                    _LIST_MESSAGES,
-                    {"ws": ctx.workspace_id, "conv": clean_conv},
-                )
-            else:
-                await cur.execute(
-                    _LIST_RECENT_MESSAGES,
-                    {"ws": ctx.workspace_id, "conv": clean_conv, "limit": limit},
-                )
-            rows = await cur.fetchall()
-        return [_row_to_message(row) for row in rows]
 
     async def bind_job(
         self,

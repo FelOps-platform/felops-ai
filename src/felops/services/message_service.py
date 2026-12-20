@@ -41,7 +41,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from felops.domain.agent import DEFAULT_AUDIENCE, DEFAULT_SUB_AGENT_ID
-from felops.domain.conversation import SILENT_CONVERSATION_MODES, MessageRole
+from felops.domain.conversation import SILENT_CONVERSATION_MODES
 from felops.domain.events import EventEnvelope, EventType
 from felops.domain.job import ActiveJobExists, Job, JobSender, JobStatus, JobType
 from felops.domain.state import AgentConfig, ApprovalStatus, TraceEvent
@@ -379,38 +379,7 @@ async def run_graph_job(
             live_silent_mode = thread.mode in SILENT_CONVERSATION_MODES
             return live_silent_mode
         if trace_event.event_type == EventType.MESSAGE_FINAL.value:
-            if await _is_live_silent_mode(force=True):
-                return True
-            text = trace_event.data.get("text")
-            if not isinstance(text, str):
-                return False
-            raw_msg_id = trace_event.data.get("message_id")
-            message_id = (
-                raw_msg_id.strip()
-                if isinstance(raw_msg_id, str) and raw_msg_id.strip()
-                else None
-            )
-            try:
-                await conversation_manager.append(
-                    ctx,
-                    job.conversation_id,
-                    role=MessageRole.ASSISTANT,
-                    content=text,
-                    message_id=message_id,
-                    job_id=job.job_id,
-                    channel=channel,
-                    locale=job.locale,
-                    agent_id=job.agent_id,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning(
-                    "Conversation assistant append failed for job %s (error=%s).",
-                    job.job_id,
-                    type(exc).__name__,
-                )
-            return False
+            return await _is_live_silent_mode(force=True)
         if trace_event.event_type == EventType.MESSAGE_DELTA.value:
             return await _is_live_silent_mode()
         return False
@@ -1051,28 +1020,12 @@ class MessageService:
         task: asyncio.Task[None] | None = None
         try:
             if self._conversation_manager is not None:
-                await self._conversation_manager.append(
+                thread = await self._conversation_manager.bind_job(
                     command.workspace,
                     command.conversation_id,
-                    role=MessageRole.USER,
-                    content=command.content,
-                    sender_id=command.sender.id if command.sender else None,
-                    sender_name=command.sender.name if command.sender else None,
-                    job_id=job.job_id,
-                    channel=command.channel,
-                    locale=command.locale,
+                    job.job_id,
                     agent_id=command.agent_id,
                 )
-                thread = await self._conversation_manager.get_thread(
-                    command.workspace,
-                    command.conversation_id,
-                )
-                if thread is None:
-                    thread = await self._conversation_manager.get_or_create_thread(
-                        command.workspace,
-                        command.conversation_id,
-                        agent_id=command.agent_id,
-                    )
                 turn_input["conversation_mode"] = thread.mode.value
                 turn_input["sub_agent_id"] = thread.active_sub_agent_id
 

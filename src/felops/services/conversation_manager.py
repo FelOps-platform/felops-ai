@@ -9,7 +9,6 @@ race-safe assistance requests on top of any repository implementation.
 from __future__ import annotations
 
 import asyncio
-import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -19,9 +18,7 @@ from felops.domain.conversation import (
     ConversationMode,
     InvalidModeTransitionError,
     InvalidSubAgentError,
-    MessageRole,
     Thread,
-    ThreadMessage,
     validate_mode_transition,
 )
 from felops.domain.workspace import WorkspaceContext
@@ -61,8 +58,6 @@ class InMemoryConversationRepository:
 
     def __init__(self) -> None:
         self._threads: dict[tuple[str, str], Thread] = {}
-        self._messages: dict[tuple[str, str], list[ThreadMessage]] = {}
-        self._message_index: dict[tuple[str, str], dict[str, ThreadMessage]] = {}
         self._job_bindings: dict[tuple[str, str], str] = {}
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._lock_refs: dict[tuple[str, str], int] = {}
@@ -118,8 +113,6 @@ class InMemoryConversationRepository:
             updated_at=now,
         )
         self._threads[key] = thread
-        self._messages.setdefault(key, [])
-        self._message_index.setdefault(key, {})
         return thread
 
     def _bind_job_unlocked(
@@ -206,8 +199,6 @@ class InMemoryConversationRepository:
                     updated_at=now,
                 )
                 self._threads[key] = thread
-                self._messages.setdefault(key, [])
-                self._message_index.setdefault(key, {})
                 return self._copy(thread), True
 
             if expected is not None and thread.mode not in expected:
@@ -227,95 +218,6 @@ class InMemoryConversationRepository:
             thread = thread.model_copy(update=updates)
             self._threads[key] = thread
             return self._copy(thread), True
-
-    async def append_message(
-        self,
-        ctx: WorkspaceContext,
-        conversation_id: str,
-        *,
-        role: MessageRole,
-        content: str,
-        message_id: str | None = None,
-        sender_id: str | None = None,
-        sender_name: str | None = None,
-        job_id: str | None = None,
-        channel: str = "",
-        locale: str = "en",
-        agent_id: str | None = None,
-    ) -> ThreadMessage:
-        clean_conv = _clean_required(conversation_id, "conversation_id")
-        clean_agent = _clean_optional(agent_id, "agent_id")
-        clean_job = _clean_optional(job_id, "job_id")
-        clean_message_id = _clean_optional(message_id, "message_id")
-        resolved_message_id = clean_message_id or str(uuid.uuid4())
-        resolved_role = MessageRole(role)
-        if not isinstance(content, str):
-            raise ValueError("content must be a string")
-        if not isinstance(channel, str):
-            raise ValueError("channel must be a string")
-        if not isinstance(locale, str):
-            raise ValueError("locale must be a string")
-        key = (ctx.workspace_id, clean_conv)
-
-        async with self._acquire_lock(key):
-            if clean_job is not None:
-                bound = self._job_bindings.get((ctx.workspace_id, clean_job))
-                if bound is not None and bound != clean_conv:
-                    raise ValueError(
-                        f"job_id {clean_job!r} is already bound to conversation "
-                        f"{bound!r}"
-                    )
-            thread = self._ensure_thread_unlocked(
-                ctx, clean_conv, agent_id=clean_agent
-            )
-            index = self._message_index.setdefault(key, {})
-            existing = index.get(resolved_message_id)
-            if existing is not None:
-                return existing.model_copy(deep=True)
-
-            seq = thread.message_count + 1
-            now = _now()
-            message = ThreadMessage(
-                message_id=resolved_message_id,
-                workspace_id=ctx.workspace_id,
-                conversation_id=clean_conv,
-                seq=seq,
-                role=resolved_role,
-                content=content,
-                sender_id=sender_id,
-                sender_name=sender_name,
-                job_id=clean_job,
-                channel=channel,
-                locale=locale,
-                created_at=now,
-            )
-            updates = {"message_count": seq, "updated_at": now}
-            if clean_job is not None:
-                self._bind_job_unlocked(ctx, clean_conv, clean_job)
-                updates["last_job_id"] = clean_job
-            thread = thread.model_copy(update=updates)
-            self._threads[key] = thread
-            self._messages.setdefault(key, []).append(message)
-            index[resolved_message_id] = message
-            return message.model_copy(deep=True)
-
-    async def list_messages(
-        self,
-        ctx: WorkspaceContext,
-        conversation_id: str,
-        *,
-        limit: int | None = None,
-    ) -> list[ThreadMessage]:
-        clean_conv = _clean_required(conversation_id, "conversation_id")
-        if limit is not None and limit <= 0:
-            return []
-        key = (ctx.workspace_id, clean_conv)
-        if key not in self._threads:
-            return []
-        messages = sorted(self._messages.get(key, []), key=lambda item: item.seq)
-        if limit is not None:
-            messages = messages[-limit:]
-        return [message.model_copy(deep=True) for message in messages]
 
     async def bind_job(
         self,
@@ -431,49 +333,6 @@ class ConversationManager:
             expected_modes=frozenset({ConversationMode.ACTIVE}),
             agent_id=clean_agent,
         )
-
-    async def append(
-        self,
-        ctx: WorkspaceContext,
-        conversation_id: str,
-        *,
-        role: MessageRole,
-        content: str,
-        message_id: str | None = None,
-        sender_id: str | None = None,
-        sender_name: str | None = None,
-        job_id: str | None = None,
-        channel: str = "",
-        locale: str = "en",
-        agent_id: str | None = None,
-    ) -> ThreadMessage:
-        clean_conv = _clean_required(conversation_id, "conversation_id")
-        clean_agent = _clean_optional(agent_id, "agent_id")
-        clean_job = _clean_optional(job_id, "job_id")
-        clean_message_id = _clean_optional(message_id, "message_id")
-        return await self._repo.append_message(
-            ctx,
-            clean_conv,
-            role=role,
-            content=content,
-            message_id=clean_message_id,
-            sender_id=sender_id,
-            sender_name=sender_name,
-            job_id=clean_job,
-            channel=channel,
-            locale=locale,
-            agent_id=clean_agent,
-        )
-
-    async def list_messages(
-        self,
-        ctx: WorkspaceContext,
-        conversation_id: str,
-        *,
-        limit: int | None = None,
-    ) -> list[ThreadMessage]:
-        clean_conv = _clean_required(conversation_id, "conversation_id")
-        return await self._repo.list_messages(ctx, clean_conv, limit=limit)
 
     async def bind_job(
         self,

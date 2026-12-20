@@ -2,7 +2,7 @@
 
 Both protocols are workspace-scoped: every method requires a
 :class:`~felops.domain.workspace.WorkspaceContext`, and implementations must
-never let a thread, message sequence, or job binding leak across workspaces.
+never let a thread or job binding leak across workspaces.
 """
 
 from __future__ import annotations
@@ -10,12 +10,7 @@ from __future__ import annotations
 from typing import Protocol, runtime_checkable
 
 from felops.domain.agent import DEFAULT_SUB_AGENT_ID
-from felops.domain.conversation import (
-    ConversationMode,
-    MessageRole,
-    Thread,
-    ThreadMessage,
-)
+from felops.domain.conversation import ConversationMode, Thread
 from felops.domain.workspace import WorkspaceContext
 
 
@@ -65,37 +60,6 @@ class ConversationRepository(Protocol):
         ``None`` or contains ``ACTIVE``; otherwise a default ``ACTIVE`` thread
         is created and returned with ``changed=False``.
         """
-
-    async def append_message(
-        self,
-        ctx: WorkspaceContext,
-        conversation_id: str,
-        *,
-        role: MessageRole,
-        content: str,
-        message_id: str | None = None,
-        sender_id: str | None = None,
-        sender_name: str | None = None,
-        job_id: str | None = None,
-        channel: str = "",
-        locale: str = "en",
-        agent_id: str | None = None,
-    ) -> ThreadMessage:
-        """Append a message with the next 1-based ``seq`` and return it.
-
-        Reusing an existing ``message_id`` returns the stored message without
-        bumping ``seq`` or ``message_count``.  Supplying ``job_id`` also binds
-        the job to this conversation when it is not bound elsewhere.
-        """
-
-    async def list_messages(
-        self,
-        ctx: WorkspaceContext,
-        conversation_id: str,
-        *,
-        limit: int | None = None,
-    ) -> list[ThreadMessage]:
-        """Return messages in ascending ``seq`` order, optionally the latest ``limit``."""
 
     async def bind_job(
         self,
@@ -155,32 +119,6 @@ class ConversationManagerPort(Protocol):
         agent_id: str | None = None,
     ) -> tuple[Thread, bool]:
         """Move ``active`` to ``assistance_requested`` without overwriting takeover."""
-
-    async def append(
-        self,
-        ctx: WorkspaceContext,
-        conversation_id: str,
-        *,
-        role: MessageRole,
-        content: str,
-        message_id: str | None = None,
-        sender_id: str | None = None,
-        sender_name: str | None = None,
-        job_id: str | None = None,
-        channel: str = "",
-        locale: str = "en",
-        agent_id: str | None = None,
-    ) -> ThreadMessage:
-        """Append a message and return it."""
-
-    async def list_messages(
-        self,
-        ctx: WorkspaceContext,
-        conversation_id: str,
-        *,
-        limit: int | None = None,
-    ) -> list[ThreadMessage]:
-        """Return messages in ascending ``seq`` order, optionally the latest ``limit``."""
 
     async def bind_job(
         self,
