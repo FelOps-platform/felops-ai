@@ -82,11 +82,12 @@ Expose `POST /workspaces/{workspace_id}/conversations/{conversation_id}/mode` as
 
 ### Slice 3 — Live & online E2E integration suite (`gamalosama1/task-4.3`)
 
-- [ ] **In Progress** · **Depends on:** Slice 2 · **Satisfies:** `AC-5`, `AC-6`
+- [x] **Done** · **Depends on:** Slice 2 · **Satisfies:** `AC-5`, `AC-6`
 - **Scope:** Add `tests/integration/test_conversation_mode_endpoint_live.py` covering live Postgres 16 mode matrix + concurrency + restart durability, live DeepSeek + Mock Backend online E2E HTTP takeover/dismiss/pre-emptive/closed flows, and live post-approval HTTP takeover suppression. Verify against live Docker stack (reusing existing TEI BGE-M3 volume) and live HTTP smoke script, then update `docs/project-context.md`.
 - **Areas:** `tests/integration/test_conversation_mode_endpoint_live.py`, `docs/project-context.md`.
 - **Verification:** Live `pytest tests/integration/test_conversation_mode_endpoint_live.py -v -s`, live `tests/integration/test_conversations_live.py -v -s`, live `uvicorn` HTTP smoke check, plus full offline CI gates.
 - **Worker tier:** `antigravity` (heavy/complex) + coordinator live verification.
+- **Session notes:** Antigravity implemented all 3 live tests in `tests/integration/test_conversation_mode_endpoint_live.py` (`ruff` clean, `lint-imports` 7/7 kept, 3 tests collected, zero hardcoded `.env` paths). Coordinator verified live against isolated Postgres 16 DB `felops_task43_live` + live DeepSeek (`test_conversation_mode_endpoint_live.py` 3/3 + `test_conversations_live.py` 3/3 = **6 passed in 20.09s**), and ran a real `uvicorn` HTTP smoke test against live Postgres 16, Qdrant, existing TEI BGE-M3 (`felops_teidata`, zero redownload), Mock Backend, and DeepSeek — all checks passed in `12s` (KB ingestion `ready`, Turn 1 grounded AED 25 reply, Turn 2 `handoff.requested`, HTTP dismiss `active` with `actor=null`, Turn 3 resumed AED 45 reply, HTTP `human_control` with `actor=omar_farouk`, Turn 4 silent `sse_events=0` + `job.completed` webhook, `409` on `human_control → active`, `422` on `assistance_requested`, `closed` `200` with `actor=null` + `409` on `human_control`/`active`, sanitized logs, `204` cleanup, temporary DB dropped).
 
 ## 5. Risks, deploy order & rollback
 
