@@ -98,8 +98,8 @@
 | ID | Task | Module (§) | Own | Days | Dep | Done when |
 | --- | --- | --- | --- | --- | --- | --- |
 | 4.1 | File prompt templates v1: general templates for planner, router v1, responder, and tool block slots; content-hash versions recorded in run traces | §4, §2.3 | D | 2 | 2.5 | All nodes resolve file templates by `sub_agent_id` |
-| 4.2 | Conversation Manager: modes, human\_control forward-only, `active_sub_agent_id` constant (`conversations` + `conversation_jobs` only; no `conversation_messages`) | §4, §6.4 | A | 3 | 3.1 | Agent silent in takeover |
-| 4.3 | POST `/workspaces/{workspace_id}/conversations/{id}/mode` | §7.1 | A | 1 | 4.2 | Mode switches |
+| 4.2 | Conversation Manager: modes, MVP one-way `human_control`/`closed`, optional `actor`, `active_sub_agent_id` constant (`conversations` + `conversation_jobs` only; no `conversation_messages`) | §4, §6.4 | A | 3 | 3.1 | Agent silent in takeover; one-way transitions enforced |
+| 4.3 | POST `/workspaces/{workspace_id}/conversations/{id}/mode` (`{mode, actor?}` with optional `actor`; maps `InvalidModeTransitionError` → `409`) | §7.1 | A | 1 | 4.2 | `{mode}` & `{mode, actor}` work; disallowed one-way switches return `409` |
 | 4.4 | Events table with `seq`, `Last-Event-ID` replay, GET `/trace` | §2.2, §7.1 | D | 3 | 2.6 | Replay after reconnect |
 | 4.5 | Preview SSE endpoint (`effect_summary` mocking rule) | Design §4.3, §7.1; Contract §7, §8 | C | 3 | 2.4 | No side effects |
 | 4.6 | Guardrails v1: injection regex, output language and forbidden-content checks | §4 Guardrails | A | 3 | 1.5 | Test set blocked |
@@ -135,7 +135,7 @@
 | 6.2 | Clean-install test on 3 machines | §3 | D | 2 | 6.1 | `make up` to demo works |
 | 6.3 | Failure drills: LLM down, Qdrant restart, approval expiry, tool error | §2.2, §6.5 | C | 3 | 6.1 | Each recovers visibly |
 | 6.4 | AR+EN rehearsal, 50-question quality spot check | §4 Retriever | B | 3 | 6.1 | 90% grounded |
-| 6.5 | Harden approval, handoff and takeover scenarios | §6.5, §8.3 | A | 3 | 6.1 | 10 runs, no failure |
+| 6.5 | Harden approval, handoff and one-way MVP takeover scenarios (incl. stray/in-flight/post-approval silence and `409` on `human_control → active`) | §6.5, §8.3 | A | 3 | 6.1 | 10 runs, no failure |
 | 6.6 | Load check: 10 concurrent chats | §2.2 | C | 1 | 6.3 | No errors |
 | 6.7 | Lock demo script (10 min) + backup screen recording | §8.2 | D | 2 | 6.2 | Recording saved |
 | 6.8 | Dress rehearsals ×3 on the presentation setup and network | all | All | 3 | 6.7 | Timed, no surprises |
