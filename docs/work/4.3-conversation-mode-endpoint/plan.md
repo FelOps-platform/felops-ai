@@ -73,15 +73,16 @@ Expose `POST /workspaces/{workspace_id}/conversations/{conversation_id}/mode` as
 
 ### Slice 2 — Route, router mount & API unit tests (`gamalosama1/task-4.3`)
 
-- [ ] **In Progress** · **Depends on:** Slice 1 · **Satisfies:** `AC-1`, `AC-2`, `AC-3`, `AC-4`, `AC-5 (partial)`, `AC-7`
+- [x] **Done** · **Depends on:** Slice 1 · **Satisfies:** `AC-1`, `AC-2`, `AC-3`, `AC-4`, `AC-5 (partial)`, `AC-7`
 - **Scope:** Add `src/felops/api/routes/conversations.py`, mount `conversations_router` in `src/felops/api/main.py`, and add `tests/unit/api/test_conversations.py` covering auth (`401`/`500`), path/workspace validation (`400`), payload validation (`422`), valid transitions/self-transitions/missing-thread creation/dismiss (`200`), one-way reversals (`409` structured detail), workspace isolation, import isolation, and sanitized logging.
 - **Areas:** `src/felops/api/routes/conversations.py`, `src/felops/api/main.py`, `tests/unit/api/test_conversations.py`.
 - **Verification:** `uv run ruff check . && uv run lint-imports && uv run pytest tests/unit/api/test_conversations.py tests/unit/api/test_conversation_schemas.py tests/unit/api/test_deps_conversation_manager.py -v`.
 - **Worker tier:** `opencode` (moderate).
+- **Session notes:** OpenCode added `src/felops/api/routes/conversations.py`, mounted `conversations_router` in `src/felops/api/main.py`, and added 32 tests in `tests/unit/api/test_conversations.py`. Coordinator review passed with zero defects (`ruff` clean, `lint-imports` 7/7 kept — 189 files, 992 deps, `63 passed in 3.88s`).
 
 ### Slice 3 — Live & online E2E integration suite (`gamalosama1/task-4.3`)
 
-- [ ] **Pending** · **Depends on:** Slice 2 · **Satisfies:** `AC-5`, `AC-6`
+- [ ] **In Progress** · **Depends on:** Slice 2 · **Satisfies:** `AC-5`, `AC-6`
 - **Scope:** Add `tests/integration/test_conversation_mode_endpoint_live.py` covering live Postgres 16 mode matrix + concurrency + restart durability, live DeepSeek + Mock Backend online E2E HTTP takeover/dismiss/pre-emptive/closed flows, and live post-approval HTTP takeover suppression. Verify against live Docker stack (reusing existing TEI BGE-M3 volume) and live HTTP smoke script, then update `docs/project-context.md`.
 - **Areas:** `tests/integration/test_conversation_mode_endpoint_live.py`, `docs/project-context.md`.
 - **Verification:** Live `pytest tests/integration/test_conversation_mode_endpoint_live.py -v -s`, live `tests/integration/test_conversations_live.py -v -s`, live `uvicorn` HTTP smoke check, plus full offline CI gates.
