@@ -360,6 +360,128 @@ class TestCollectionLifecycle:
         await store.upsert(_NS, [_item("item-2")])
         assert client.indexed_fields == ["workspace_id", "agent_id", "source_id"]
 
+    @pytest.mark.asyncio
+    async def test_ensure_collection_recovers_from_concurrent_409_conflict(self) -> None:
+        class RacingClient:
+            def __init__(self) -> None:
+                self.exists_calls = 0
+                self.create_collection_calls = 0
+                self.indexed_fields: list[str] = []
+                self.upsert_calls = 0
+
+            async def collection_exists(self, collection_name: str) -> bool:
+                self.exists_calls += 1
+                return self.exists_calls >= 2
+
+            async def create_collection(self, **kwargs: object) -> None:
+                self.create_collection_calls += 1
+                raise UnexpectedResponse(409, "Conflict", b"already exists", httpx.Headers())
+
+            async def create_payload_index(
+                self, *, collection_name: str, field_name: str, field_schema: object
+            ) -> None:
+                self.indexed_fields.append(field_name)
+
+            async def upsert(self, **kwargs: object) -> None:
+                self.upsert_calls += 1
+
+        client = RacingClient()
+        store = QdrantVectorStore(QdrantConfig(collection_name="shared"), client=client)
+
+        await store.upsert(_NS, [_item("item-1")])
+        assert client.exists_calls == 2
+        assert client.create_collection_calls == 1
+        assert store._exists is True
+        assert store._indexes_ensured is True
+        assert client.indexed_fields == ["workspace_id", "agent_id", "source_id"]
+        assert client.upsert_calls == 1
+
+        await store.upsert(_NS, [_item("item-2")])
+        assert client.exists_calls == 2
+        assert client.create_collection_calls == 1
+        assert client.indexed_fields == ["workspace_id", "agent_id", "source_id"]
+        assert client.upsert_calls == 2
+
+    @pytest.mark.asyncio
+    async def test_ensure_collection_raises_when_409_conflict_collection_still_missing(
+        self,
+    ) -> None:
+        class MissingAfterConflictClient:
+            def __init__(self) -> None:
+                self.exists_calls = 0
+                self.indexed_fields: list[str] = []
+                self.upsert_calls = 0
+
+            async def collection_exists(self, collection_name: str) -> bool:
+                self.exists_calls += 1
+                return False
+
+            async def create_collection(self, **kwargs: object) -> None:
+                raise UnexpectedResponse(409, "Conflict", b"conflict", httpx.Headers())
+
+            async def create_payload_index(
+                self, *, collection_name: str, field_name: str, field_schema: object
+            ) -> None:
+                self.indexed_fields.append(field_name)
+
+            async def upsert(self, **kwargs: object) -> None:
+                self.upsert_calls += 1
+
+        client = MissingAfterConflictClient()
+        store = QdrantVectorStore(QdrantConfig(collection_name="shared"), client=client)
+
+        with pytest.raises(VectorStoreError) as err:
+            await store.upsert(_NS, [_item("item-1")])
+
+        assert err.value.retryable is False
+        assert isinstance(err.value.__cause__, UnexpectedResponse)
+        assert err.value.__cause__.status_code == 409
+        assert client.exists_calls == 2
+        assert store._exists is None
+        assert store._indexes_ensured is False
+        assert client.indexed_fields == []
+        assert client.upsert_calls == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("status", "retryable"), [(400, False), (500, True)])
+    async def test_ensure_collection_propagates_non_409_create_collection_errors(
+        self, status: int, retryable: bool
+    ) -> None:
+        class FailingCreateClient:
+            def __init__(self) -> None:
+                self.exists_calls = 0
+                self.indexed_fields: list[str] = []
+                self.upsert_calls = 0
+
+            async def collection_exists(self, collection_name: str) -> bool:
+                self.exists_calls += 1
+                return self.exists_calls >= 2
+
+            async def create_collection(self, **kwargs: object) -> None:
+                raise UnexpectedResponse(status, "failure", b"", httpx.Headers())
+
+            async def create_payload_index(
+                self, *, collection_name: str, field_name: str, field_schema: object
+            ) -> None:
+                self.indexed_fields.append(field_name)
+
+            async def upsert(self, **kwargs: object) -> None:
+                self.upsert_calls += 1
+
+        client = FailingCreateClient()
+        store = QdrantVectorStore(QdrantConfig(collection_name="shared"), client=client)
+
+        with pytest.raises(VectorStoreError) as err:
+            await store.upsert(_NS, [_item("item-1")])
+
+        assert err.value.retryable is retryable
+        assert isinstance(err.value.__cause__, UnexpectedResponse)
+        assert err.value.__cause__.status_code == status
+        assert client.exists_calls == 1
+        assert store._exists is None
+        assert client.indexed_fields == []
+        assert client.upsert_calls == 0
+
 
 # ---------------------------------------------------------------------------
 # Filter and vector validation

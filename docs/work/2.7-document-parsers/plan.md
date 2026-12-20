@@ -1,6 +1,6 @@
 # Implementation plan: Document parsers — PDF (Part 1) & DOCX (Part 2) (Task 2.7)
 
-- **Status:** In Progress (Part 1 merged in #152; Part 2 DOCX in review in #156)
+- **Status:** Done (Part 1 PDF merged in #152; Part 2 DOCX merged in #156)
 - **Created:** 2026-12-07 · **Task:** 2.7 · **Brief:** [brief.md](brief.md) · **Issue:** [#29](https://github.com/FelOps-platform/felops-ai/issues/29)
 
 ## 1. Goal & key decisions

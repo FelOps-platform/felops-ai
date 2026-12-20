@@ -103,7 +103,7 @@ def _valid_payload(channel: str = "widget") -> dict[str, Any]:
         "agent_id": "agent-1",
         "channel": channel,
         "sender": {"id": "cus_123", "name": "Sara Ali"},
-        "content": "Where is my order?",
+        "content": "What is your shipping policy?",
         "locale": "en",
         "agent_config": {
             "name": "Customer Experience",

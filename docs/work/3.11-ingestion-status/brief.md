@@ -1,6 +1,6 @@
 # Feature brief: Ingestion status machine, retry, delete, agent purge & dedupe (Task 3.11)
 
-- **Status:** Done (offline, live Postgres/Qdrant/TEI/LLM, and fresh-eye review complete; Task 3.10 live webhook sink receipt deferred to Task 3.10)
+- **Status:** Done (offline, live Postgres/Qdrant/TEI/LLM, fresh-eye review, and Task 3.10 webhook sink receipt complete via #167/#168 and Phase 3 finalization)
 - **Created:** 2026-12-16 · **Plan:** [plan.md](plan.md) · **Issue:** [#42](https://github.com/FelOps-platform/felops-ai/issues/42)
 
 ## Context & goal

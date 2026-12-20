@@ -1,6 +1,6 @@
 # Implementation plan: Ingestion status machine, retry, delete, agent purge & dedupe (Task 3.11)
 
-- **Status:** Done (offline, live, and fresh-eye review complete; Task 3.10 live webhook sink receipt deferred to Task 3.10)
+- **Status:** Done (offline, live, fresh-eye review, and Task 3.10 webhook sink receipt complete via #167/#168 and Phase 3 finalization)
 - **Created:** 2026-12-16 · **Task:** 3.11 · **Brief:** [brief.md](brief.md) · **Issue:** [#42](https://github.com/FelOps-platform/felops-ai/issues/42)
 
 ## 1. Goal & key decisions

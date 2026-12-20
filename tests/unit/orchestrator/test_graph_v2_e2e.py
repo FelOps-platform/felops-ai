@@ -179,7 +179,7 @@ async def _stream_v2(
     [
         (
             "Where is my order #1042?",
-            "question",
+            "task",
             "#1042",
             "Order #1042 has shipped with tracking #TRK8812.",
         ),
@@ -191,7 +191,7 @@ async def _stream_v2(
         ),
         (
             "أين طلبي رقم #1042؟",
-            "question",
+            "task",
             "#1042",
             "تم شحن طلبك رقم #1042 برقم تتبع TRK8812.",
         ),
@@ -609,7 +609,8 @@ async def test_message_service_streams_tool_events_and_deltas_with_full_envelope
         events = await asyncio.wait_for(collector, timeout=3)
 
         types = [e.type for e in events]
-        assert types[0] is EventType.RETRIEVAL_COMPLETED
+        assert types[0] is EventType.TOOL_STARTED
+        assert EventType.RETRIEVAL_COMPLETED not in types
         assert types.count(EventType.TOOL_STARTED) == 1
         assert types.count(EventType.TOOL_COMPLETED) == 1
         assert EventType.MESSAGE_DELTA in types
@@ -1095,7 +1096,7 @@ async def test_prompt_lists_available_tools_or_no_live_tools_guidance() -> None:
         )
         await graph_no_tools.ainvoke(
             *_state(
-                "Where is my order #1042?",
+                "How can I track my order?",
                 agent_config=_agent_config(),
                 conversation_id="conv-prompt-no-tools",
             )
@@ -1141,7 +1142,7 @@ async def test_prompt_lists_available_tools_or_no_live_tools_guidance() -> None:
         )
         await fallback_graph.ainvoke(
             *_state(
-                "Where is my order #1042?",
+                "How can I track my order?",
                 agent_config=_agent_config(("lookup_order", False)),
                 conversation_id="conv-prompt-fallback",
             )
@@ -1426,7 +1427,7 @@ async def test_hybrid_question_tool_low_chunk_score_preserves_tool_confidence_fa
         )
         graph = _build_v2_graph(llm, registry, policy, executor, retriever=low_score_retriever)
         res = await graph.ainvoke(
-            *_state("Where is my order #1042?", conversation_id="conv-hybrid-score")
+            *_state("How can I track my order?", conversation_id="conv-hybrid-score")
         )
 
     assert res["handoff"] is None
