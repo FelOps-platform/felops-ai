@@ -271,13 +271,13 @@ async def _schema_snapshot(
             "SELECT table_name FROM information_schema.tables "
             "WHERE table_schema = current_schema()"
         )
-        tables = {row[0] for row in await cur.fetchall()}
+        tables = {row["table_name"] for row in await cur.fetchall()}
         await cur.execute(
             "SELECT column_name FROM information_schema.columns "
             "WHERE table_schema = current_schema() AND table_name = %s",
             (table_name,),
         )
-        columns = {row[0] for row in await cur.fetchall()}
+        columns = {row["column_name"] for row in await cur.fetchall()}
     return tables, columns
 
 
