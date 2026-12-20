@@ -1,6 +1,6 @@
 # Implementation plan: Conversation mode endpoint (Task 4.3)
 
-- **Status:** In Progress
+- **Status:** Done
 - **Created:** 2026-12-20 · **Task:** 4.3 · **Brief:** [brief.md](brief.md) · **Issue:** [#46](https://github.com/FelOps-platform/felops-ai/issues/46)
 
 ## 1. Goal & key decisions
@@ -88,6 +88,17 @@ Expose `POST /workspaces/{workspace_id}/conversations/{conversation_id}/mode` as
 - **Verification:** Live `pytest tests/integration/test_conversation_mode_endpoint_live.py -v -s`, live `tests/integration/test_conversations_live.py -v -s`, live `uvicorn` HTTP smoke check, plus full offline CI gates.
 - **Worker tier:** `antigravity` (heavy/complex) + coordinator live verification.
 - **Session notes:** Antigravity implemented all 3 live tests in `tests/integration/test_conversation_mode_endpoint_live.py` (`ruff` clean, `lint-imports` 7/7 kept, 3 tests collected, zero hardcoded `.env` paths). Coordinator verified live against isolated Postgres 16 DB `felops_task43_live` + live DeepSeek (`test_conversation_mode_endpoint_live.py` 3/3 + `test_conversations_live.py` 3/3 = **6 passed in 20.09s**), and ran a real `uvicorn` HTTP smoke test against live Postgres 16, Qdrant, existing TEI BGE-M3 (`felops_teidata`, zero redownload), Mock Backend, and DeepSeek — all checks passed in `12s` (KB ingestion `ready`, Turn 1 grounded AED 25 reply, Turn 2 `handoff.requested`, HTTP dismiss `active` with `actor=null`, Turn 3 resumed AED 45 reply, HTTP `human_control` with `actor=omar_farouk`, Turn 4 silent `sse_events=0` + `job.completed` webhook, `409` on `human_control → active`, `422` on `assistance_requested`, `closed` `200` with `actor=null` + `409` on `human_control`/`active`, sanitized logs, `204` cleanup, temporary DB dropped).
+
+### Fresh-eyes review & resolution
+
+An independent read-only `antigravity` reviewer audited `git diff gamal/feature/4.2-conversation-manager...HEAD` across all 9 changed files and returned `Changes requested` (`0 P0`, `0 P1`, `3 P2`, `4 Nits`). All material findings were delegated back to the original workers, fixed, and re-verified live and offline:
+
+- **P2 #1 (CRLF log injection in `src/felops/api/routes/conversations.py`):** Added `_sanitize_log_value` to escape ASCII control characters (`\x00`–`\x1f`, `\x7f`) on `workspace_id` and `conversation_id` in both `logger.info` and `logger.warning` (`opencode`).
+- **P2 #2 (NUL/control characters in `OptionalActorId`):** Rejected ASCII control characters (including `\x00`, `\n`, `\r`) in `_coerce_optional_actor` (`src/felops/api/schemas/conversations.py`) so invalid actors return `422` instead of causing Postgres `DataError` `500`, and added negative tests in `tests/unit/api/test_conversation_schemas.py` (`codex`, `28 passed`).
+- **P2 #3 (Unit test coverage & env isolation in `tests/unit/api/test_conversations.py`):** Added assertions that raw actor values never appear in logs, CRLF log-injection tests on `200` and `409`, auth precedence tests (`401`/`500` over `422`/`400`), trimmed/oversized path ID tests, unchanged `mode_updated_by`/`mode_updated_at` assertions on `409`, NUL-actor `422`, and `BACKEND__`/`EMBEDDING__`/`VECTOR__`/`LLM__` env isolation in `_isolate_database_env` (`opencode`, `42 passed`).
+- **Nit #1 (Pre-auth malformed JSON):** Intentionally left matching `routes/messages.py` and `routes/approvals.py` FastAPI body-parameter conventions; valid JSON with invalid schema still enforces `401`/`500` before `422`/`400`.
+- **Nit #2 & #3 (Live suite cleanup in `tests/integration/test_conversation_mode_endpoint_live.py`):** Removed unused `events_router` import/mount and wrapped the adapter-closing loop in `try/finally` so `container.postgres.close()` always runs (`antigravity`; live suite re-run passed **3/3 in 15.53s** against fresh `felops_task43_live`).
+- **Nit #4 (SDD doc polish):** Marked `brief.md` and `plan.md` `Done`, removed stale `"POST .../mode belongs to Task 4.3"` phrasing in `docs/project-context.md`, and updated the Execution Plan progress heading date to `20 December 2026`.
 
 ## 5. Risks, deploy order & rollback
 

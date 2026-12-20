@@ -182,7 +182,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   incrementally without duplicating `approval.required` or retrying timed-out approval webhooks on
   cancellation, and persists `handoff.requested` before SSE publish. `get_conversation_manager`
   ([`deps.py`](../src/felops/api/deps.py)) exposes the port without importing Postgres vendors
-  (`POST .../mode` belongs to Task `4.3`). Live-verified against Postgres 16 (`felops_task42_v2`),
+  (wired into `POST .../mode` in Task `4.3`). Live-verified against Postgres 16 (`felops_task42_v2`),
   Qdrant, TEI BGE-M3, Mock Backend webhooks, and DeepSeek (`tests/integration/test_conversations_live.py`
   3/3 passed in 9.52s; live HTTP §8 MVP smoke check passed 100%; `lint-imports` 7/7 kept across 187
   files and 976 dependencies; offline CI suite `2944 passed, 34 skipped, 53 deselected`).
@@ -322,7 +322,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   config check on pushes and pull requests to `dev` and `main`. CI sets no `LLM__API_KEY`, so the
   `live` tests skip ([`test_litellm_live.py`](../tests/unit/adapters/test_litellm_live.py)).
 
-## Execution Plan progress (local git and GitHub, 19 December 2026)
+## Execution Plan progress (local git and GitHub, 20 December 2026)
 
 Task names follow the Execution Plan at `ffa6fa3`. States come from GitHub issues and pull requests:
 Done is a closed issue with a merged PR; In review is an open PR; Not started is an open issue with

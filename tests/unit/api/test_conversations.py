@@ -22,6 +22,13 @@ from felops.services.conversation_manager import (
 )
 
 _TOKEN = "test-backend-token"
+_ISOLATED_ENV_PREFIXES = (
+    "DATABASE__",
+    "BACKEND__",
+    "EMBEDDING__",
+    "VECTOR__",
+    "LLM__",
+)
 
 
 def _mode_url(workspace_id: str = "ws-a", conversation_id: str = "conv-1") -> str:
@@ -43,7 +50,7 @@ def _get_thread(
 def _isolate_database_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     for key in list(os.environ):
-        if key.startswith("DATABASE__"):
+        if key.startswith(_ISOLATED_ENV_PREFIXES):
             monkeypatch.delenv(key, raising=False)
 
 
@@ -85,6 +92,43 @@ def test_unset_identity_token_returns_500(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.mark.parametrize(
+    ("url", "payload"),
+    [
+        (_mode_url(), {"mode": "unknown"}),
+        (_mode_url("ws%3Abad"), {"mode": "unknown"}),
+        (_mode_url("ws%3Abad"), {"mode": "active"}),
+    ],
+)
+def test_missing_and_wrong_bearer_token_take_precedence_over_validation(
+    client: TestClient, url: str, payload: dict
+) -> None:
+    missing = client.post(url, json=payload)
+    wrong = client.post(url, headers=_auth_headers("wrong-token"), json=payload)
+
+    assert missing.status_code == 401
+    assert wrong.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("url", "payload"),
+    [
+        (_mode_url(), {"mode": "unknown"}),
+        (_mode_url("ws%3Abad"), {"mode": "unknown"}),
+        (_mode_url("ws%3Abad"), {"mode": "active"}),
+    ],
+)
+def test_unset_identity_token_takes_precedence_over_validation(
+    monkeypatch: pytest.MonkeyPatch, url: str, payload: dict
+) -> None:
+    monkeypatch.delenv("AUTH__BACKEND_IDENTITY_TOKEN", raising=False)
+    with TestClient(app) as c:
+        resp = c.post(url, headers=_auth_headers(), json=payload)
+
+    assert resp.status_code == 500
+    assert resp.json()["detail"] == "AUTH__BACKEND_IDENTITY_TOKEN is not configured."
+
+
+@pytest.mark.parametrize(
     "url",
     [
         "/workspaces/%20/conversations/conv-1/mode",
@@ -102,6 +146,32 @@ def test_invalid_workspace_or_conversation_path_returns_400(
     assert resp.status_code == 400
 
 
+def test_trimmed_path_ids_are_normalized_and_persisted(
+    client: TestClient, manager: ConversationManager
+) -> None:
+    resp = client.post(
+        "/workspaces/%20ws-a%20/conversations/%20conv-1%20/mode",
+        headers=_auth_headers(),
+        json={"mode": "human_control"},
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["conversation_id"] == "conv-1"
+    thread = _get_thread(manager, "ws-a", "conv-1")
+    assert thread is not None
+    assert thread.mode == ConversationMode.HUMAN_CONTROL
+
+
+def test_oversized_conversation_id_returns_422(client: TestClient) -> None:
+    resp = client.post(
+        _mode_url(conversation_id="c" * 256),
+        headers=_auth_headers(),
+        json={"mode": "active"},
+    )
+
+    assert resp.status_code == 422
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -113,6 +183,7 @@ def test_invalid_workspace_or_conversation_path_returns_400(
         {"mode": "active", "actor": True},
         {"mode": "active", "actor": False},
         {"mode": "active", "actor": "a" * 256},
+        {"mode": "human_control", "actor": "omar\u0000"},
         {"mode": "human_control", "actor_id": "omar"},
     ],
 )
@@ -253,14 +324,18 @@ def test_disallowed_transitions_return_409_and_leave_thread_unchanged(
     initial = client.post(
         _mode_url(conversation_id=conv),
         headers=_auth_headers(),
-        json={"mode": initial_mode},
+        json={"mode": initial_mode, "actor": "omar_farouk"},
     )
     assert initial.status_code == 200
+    before = _get_thread(manager, "ws-a", conv)
+    assert before is not None
+    assert before.mode_updated_by == "omar_farouk"
+    assert before.mode_updated_at is not None
 
     resp = client.post(
         _mode_url(conversation_id=conv),
         headers=_auth_headers(),
-        json={"mode": requested_mode},
+        json={"mode": requested_mode, "actor": "should_not_persist"},
     )
 
     assert resp.status_code == 409
@@ -274,6 +349,8 @@ def test_disallowed_transitions_return_409_and_leave_thread_unchanged(
     thread = _get_thread(manager, "ws-a", conv)
     assert thread is not None
     assert thread.mode == ConversationMode(initial_mode)
+    assert thread.mode_updated_by == before.mode_updated_by
+    assert thread.mode_updated_at == before.mode_updated_at
 
 
 @pytest.mark.parametrize("terminal_mode", ["human_control", "closed"])
@@ -344,6 +421,7 @@ def test_logging_sanitized_fields_on_success_and_conflict(
         for message in success_logs
     )
     assert _TOKEN not in caplog.text
+    assert "omar" not in caplog.text
 
     caplog.clear()
     with caplog.at_level(logging.INFO):
@@ -384,6 +462,52 @@ def test_logging_sanitized_fields_on_success_and_conflict(
     ]
     assert any("has_actor=False" in message for message in no_actor_logs)
     assert _TOKEN not in caplog.text
+
+
+def test_crlf_in_path_ids_is_sanitized_in_success_and_conflict_logs(
+    client: TestClient,
+    manager: ConversationManager,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    url = "/workspaces/ws%0Afake/conversations/conv%0D%0Ainjected/mode"
+    with caplog.at_level(logging.INFO):
+        ok = client.post(
+            url,
+            headers=_auth_headers(),
+            json={"mode": "human_control"},
+        )
+
+    assert ok.status_code == 200
+    success_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "felops.api.routes.conversations"
+    ]
+    assert success_logs
+    assert any(
+        "\\x0a" in message and "\\x0d" in message and "\r" not in message and "\n" not in message
+        for message in success_logs
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        conflict = client.post(
+            url,
+            headers=_auth_headers(),
+            json={"mode": "active"},
+        )
+
+    assert conflict.status_code == 409
+    conflict_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "felops.api.routes.conversations"
+    ]
+    assert conflict_logs
+    assert any(
+        "\\x0a" in message and "\\x0d" in message and "\r" not in message and "\n" not in message
+        for message in conflict_logs
+    )
 
 
 def test_importing_conversations_route_does_not_import_postgres_modules() -> None:

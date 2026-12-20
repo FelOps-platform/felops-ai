@@ -16,7 +16,10 @@ ManualConversationMode = Literal["active", "human_control", "closed"]
 def _coerce_optional_actor(value: object) -> str | None:
     if value is None:
         return None
-    return coerce_domain_id(value)
+    cleaned = coerce_domain_id(value)
+    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in cleaned):
+        raise ValueError("actor must not contain control characters")
+    return cleaned
 
 
 OptionalActorId = Annotated[

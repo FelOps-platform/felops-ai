@@ -34,7 +34,6 @@ from felops.adapters.postgres import (
 )
 from felops.api.routes.approvals import router as approvals_router
 from felops.api.routes.conversations import router as conversations_router
-from felops.api.routes.events import router as events_router
 from felops.api.routes.jobs import router as jobs_router
 from felops.api.routes.messages import router as messages_router
 from felops.app.container import Container, init_container, startup_container
@@ -266,19 +265,21 @@ async def _shutdown_container(container: Container | None) -> None:
         try:
             await container.event_bus.close()
         finally:
-            for adapter in (
-                container.knowledge_sources,
-                container.embedding,
-                container.vector_store,
-                container.connector,
-                container.catalog_source,
-                container.event_sender,
-            ):
-                close_fn = getattr(adapter, "close", None)
-                if callable(close_fn):
-                    await close_fn()
-            if container.postgres is not None and container.postgres.is_open:
-                await container.postgres.close()
+            try:
+                for adapter in (
+                    container.knowledge_sources,
+                    container.embedding,
+                    container.vector_store,
+                    container.connector,
+                    container.catalog_source,
+                    container.event_sender,
+                ):
+                    close_fn = getattr(adapter, "close", None)
+                    if callable(close_fn):
+                        await close_fn()
+            finally:
+                if container.postgres is not None and container.postgres.is_open:
+                    await container.postgres.close()
 
 
 @asynccontextmanager
@@ -329,7 +330,6 @@ def _build_test_app(container: Container) -> FastAPI:
     test_app = FastAPI(title="Felops AI Live Mode Endpoint Test")
     test_app.include_router(approvals_router)
     test_app.include_router(conversations_router)
-    test_app.include_router(events_router)
     test_app.include_router(jobs_router)
     test_app.include_router(messages_router)
     test_app.state.container = container

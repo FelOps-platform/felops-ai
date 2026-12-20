@@ -6,6 +6,7 @@ Contract §8: the Backend manually changes a conversation's lifecycle mode.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -26,7 +27,13 @@ from felops.ports.conversations import ConversationManagerPort
 
 logger = logging.getLogger(__name__)
 
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
 router = APIRouter()
+
+
+def _sanitize_log_value(value: str) -> str:
+    return _CONTROL_CHARS.sub(lambda match: f"\\x{ord(match.group()):02x}", value)
 
 
 @router.post(
@@ -66,8 +73,8 @@ async def set_conversation_mode(
             "conversation mode transition rejected: "
             "workspace_id=%s conversation_id=%s "
             "current_mode=%s requested_mode=%s",
-            workspace.workspace_id,
-            clean_conversation_id,
+            _sanitize_log_value(workspace.workspace_id),
+            _sanitize_log_value(clean_conversation_id),
             exc.current.value,
             exc.target.value,
         )
@@ -83,8 +90,8 @@ async def set_conversation_mode(
     logger.info(
         "conversation mode updated: "
         "workspace_id=%s conversation_id=%s mode=%s has_actor=%s",
-        workspace.workspace_id,
-        thread.conversation_id,
+        _sanitize_log_value(workspace.workspace_id),
+        _sanitize_log_value(thread.conversation_id),
         thread.mode.value,
         thread.mode_updated_by is not None,
     )

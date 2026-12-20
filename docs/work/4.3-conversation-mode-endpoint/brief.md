@@ -1,6 +1,6 @@
 # Feature brief: Conversation mode endpoint (Task 4.3)
 
-- **Status:** In Progress
+- **Status:** Done
 - **Created:** 2026-12-20 · **Plan:** [plan.md](plan.md) · **Issue:** [#46](https://github.com/FelOps-platform/felops-ai/issues/46)
 
 ## Context & goal
