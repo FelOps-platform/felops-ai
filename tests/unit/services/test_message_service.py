@@ -2575,6 +2575,56 @@ async def test_submit_message_cancellation_during_conversation_bind_job_fails_jo
 
 
 @pytest.mark.asyncio
+async def test_submit_message_error_during_bind_job_fails_and_unlocks() -> None:
+    from felops.services.conversation_manager import ConversationManager
+    from felops.services.message_service import ERROR_INTERNAL
+
+    fail_bind = True
+
+    class _FailingBindJobCM(ConversationManager):
+        async def bind_job(  # noqa: ANN001
+            self,
+            ctx,
+            conversation_id,
+            job_id,
+            *,
+            agent_id=None,
+        ):
+            if fail_bind:
+                raise RuntimeError("bind failed")
+            return await super().bind_job(
+                ctx,
+                conversation_id,
+                job_id,
+                agent_id=agent_id,
+            )
+
+    graph = _make_graph(_stream_updates({"responder": {"execution_trace": []}}))
+    service = MessageService(graph, conversation_manager=_FailingBindJobCM())
+
+    with pytest.raises(RuntimeError, match="bind failed"):
+        await service.submit_message(
+            _make_command(conversation_id="conv-error-submit", idempotency_key="es-1")
+        )
+
+    created_jobs = list(service._jobs._jobs.values())
+    assert len(created_jobs) == 1
+    failed_job = created_jobs[0]
+    assert failed_job.status is JobStatus.FAILED
+    assert failed_job.error == ERROR_INTERNAL
+    assert service._in_flight_jobs == {}
+    assert service._tasks_by_job == {}
+
+    fail_bind = False
+    next_job = await service.submit_message(
+        _make_command(conversation_id="conv-error-submit", idempotency_key="es-2")
+    )
+    await _drain_tasks(service)
+    assert next_job.job_id != failed_job.job_id
+    assert next_job.status is JobStatus.DONE
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "takeover_mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED]
 )

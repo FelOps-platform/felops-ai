@@ -172,31 +172,31 @@ Result: **`3 passed in 18.87s`** (zero skips, zero failures):
 2. **Live DeepSeek takeover silence, restart & context-preserving resume:** Verified Turn 1 (`active`) called Mock Backend `lookup_order` and emitted `message.final` + `job.completed` webhook; switched to `human_control`; confirmed Turns 2 & 3 (including explicit `"Please look up order #1042 again right now."` with `lookup_order` enabled) produced zero SSE reply/tool events, zero Mock Backend calls, and zero new `AIMessage`s in the Postgres `AsyncPostgresSaver` checkpoint while persisting `HumanMessage`s and delivering `job.completed` (`status="done"`) webhooks; restarted the entire `Container` during takeover and confirmed Turn 4 remained silent; resumed to `active` and confirmed Turn 5 recalled the customer message captured silently during takeover (`"12 Palm Street"`).
 3. **Live handoff, takeover race, `closed` mode & cross-workspace isolation:** Verified `"I want to speak to a human"` persisted `assistance_requested` (`mode_updated_by="system"`) with `handoff.requested`; verified subsequent `request_assistance()` could not overwrite `human_control`; verified `closed` mode silenced replies and reopened cleanly to `active`; and verified a second workspace sharing the same `conversation_id` stayed completely isolated with independent `last_job_id` and job bindings.
 
-### 4.3 Live Docker HTTP End-to-End Smoke Check (`http://localhost:8000`)
+### 4.3 Live HTTP End-to-End Smoke Check (Lean Schema, `felops_task42_v2`)
 
-Executed directly over HTTP against the running `api` container + live TEI BGE-M3 + Qdrant + Postgres 16 + Mock Backend + DeepSeek:
+Executed directly over HTTP against FastAPI (`127.0.0.1:8012`) + isolated Postgres 16 DB (`felops_task42_v2`) + live TEI BGE-M3 + Qdrant + Mock Backend + DeepSeek (leaving the existing `felops` dev database untouched):
 
 | Step | Action | Observed Live Result |
 | --- | --- | --- |
-| `[0]` | `GET /health` | `{"status": "ok"}` |
+| `[0]` | `GET /health` + `information_schema` check | `{"status": "ok"}`; confirmed `['conversation_jobs', 'conversations']` only (no `conversation_messages`, no `conversations.message_count`) |
 | `[1]` | Ingest KB doc via live TEI BGE-M3 → Qdrant | `status=ready`, `chunks=1`, `error=None` |
-| `[2]` | Turn 1 (`active`): `"How much does standard shipping cost?"` | `status=done`, `mode=active`, `sub_agent=customer_support`, `count=2`, grounded reply mentioning AED 25 & free shipping over AED 250, `job.completed` webhook delivered |
+| `[2]` | Turn 1 (`active`): `"How much does standard shipping cost?"` | `status=done`, `mode=active`, `sub_agent=customer_support`, `bindings=1`, grounded reply citing AED 25, 3 business days & free shipping over AED 250, `job.completed` webhook delivered |
 | `[3]` | Switch mode → `human_control` (`omar_farouk`) | Persisted in live Postgres |
-| `[4]` | Turn 2 (`human_control`): `"My VIP voucher code is FELOPS-7788."` | `status=done`, **`sse_events=0`**, `count=3` (`['user', 'assistant', 'user']`), `job.completed` (`status="done"`) webhook delivered |
+| `[4]` | Turn 2 (`human_control`): `"My VIP voucher code is FELOPS-7788."` | `status=done`, **`sse_events=0`**, `bindings=2`, `last_job_id` updated, `job.completed` (`status="done"`) webhook delivered |
 | `[5]` | Switch mode → `active` (`omar_farouk`) | Persisted in live Postgres |
-| `[6]` | Turn 3 (resumed `active`): `"What VIP voucher code did I just share with you?"` | `status=done`, `mode=active`, `count=5`, real DeepSeek recalled **`FELOPS-7788`** from takeover history |
-| `[7]` | Turn 4 (handoff): `"I want to speak to a human"` | `status=done`, **`mode=assistance_requested`** (`updated_by=system`), `count=7`, SSE types `['handoff.requested', 'message.final', 'job.completed']` |
-| Cleanup | `DELETE /agents/{id}/knowledge-sources` + Postgres delete | `204 No Content`, dev database left clean |
+| `[6]` | Turn 3 (resumed `active`): `"What VIP voucher code did I just share with you?"` | `status=done`, `mode=active`, `bindings=3`, real DeepSeek recalled **`FELOPS-7788`** directly from Postgres LangGraph `checkpoints` |
+| `[7]` | Turn 4 (handoff): `"I want to speak to a human agent now"` | `status=done`, **`mode=assistance_requested`** (`updated_by=system`), `bindings=4`, SSE types `['handoff.requested', 'message.final', 'job.completed']` |
+| Cleanup | `DELETE /agents/{id}/knowledge-sources` + Postgres delete | `204 No Content`, smoke workspace cleaned up |
 
 *(During the initial smoke run, asking about a voucher code absent from the shipping doc also naturally exercised live `low_confidence` handoff into `assistance_requested`, confirming both explicit and low-confidence handoffs work online.)*
 
 ### 4.4 Final Offline CI Gates
 
 - `uv run ruff check .`: **All checks passed**
-- `uv run lint-imports`: **7 kept, 0 broken** (187 files, 979 dependencies)
+- `uv run lint-imports`: **7 kept, 0 broken** (187 files, 976 dependencies)
 - `docker compose -f docker/docker-compose.yml --env-file /dev/null config --quiet`: **Passed (exit 0)**
 - `bash bin/check-agent-workflow.sh`: **Passed**
-- `uv run pytest -m "not live" -q`: **`2963 passed, 34 skipped, 53 deselected in 57.75s`**
+- `uv run pytest -m "not live" -q`: **`2943 passed, 34 skipped, 53 deselected in 50.49s`**
 
 ---
 

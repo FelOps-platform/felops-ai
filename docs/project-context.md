@@ -178,10 +178,10 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   incrementally without duplicating `approval.required` or retrying timed-out approval webhooks on
   cancellation, and persists `handoff.requested` before SSE publish. `get_conversation_manager`
   ([`deps.py`](../src/felops/api/deps.py)) exposes the port without importing Postgres vendors
-  (`POST .../mode` belongs to Task `4.3`). Live-verified against Postgres 16, Qdrant, TEI BGE-M3,
-  Mock Backend webhooks, and DeepSeek (`tests/integration/test_conversations_live.py` 3/3 passed in
-  18.87s; live Docker HTTP smoke check passed 100%; offline CI suite `2963 passed, 34 skipped, 53
-  deselected`).
+  (`POST .../mode` belongs to Task `4.3`). Live-verified against Postgres 16 (`felops_task42_v2`),
+  Qdrant, TEI BGE-M3, Mock Backend webhooks, and DeepSeek (`tests/integration/test_conversations_live.py`
+  3/3 passed in 13.27s; live HTTP smoke check passed 100%; `lint-imports` 7/7 kept across 187 files
+  and 976 dependencies; offline CI suite `2943 passed, 34 skipped, 53 deselected`).
 - **Wiring** ([`container.py`](../src/felops/app/container.py), [`main.py`](../src/felops/api/main.py)):
   the file prompt store when the prompts root exists, LiteLLM when a real key and provider are set,
   TEI embeddings and Qdrant when their URLs are set, `PostgresPool` (`Container.postgres`) and

@@ -115,20 +115,6 @@ class InMemoryConversationRepository:
         self._threads[key] = thread
         return thread
 
-    def _bind_job_unlocked(
-        self,
-        ctx: WorkspaceContext,
-        conversation_id: str,
-        job_id: str,
-    ) -> None:
-        binding_key = (ctx.workspace_id, job_id)
-        bound = self._job_bindings.get(binding_key)
-        if bound is not None and bound != conversation_id:
-            raise ValueError(
-                f"job_id {job_id!r} is already bound to conversation {bound!r}"
-            )
-        self._job_bindings[binding_key] = conversation_id
-
     async def get_thread(
         self, ctx: WorkspaceContext, conversation_id: str
     ) -> Thread | None:
@@ -241,7 +227,7 @@ class InMemoryConversationRepository:
             thread = self._ensure_thread_unlocked(
                 ctx, clean_conv, agent_id=clean_agent
             )
-            self._bind_job_unlocked(ctx, clean_conv, clean_job)
+            self._job_bindings[(ctx.workspace_id, clean_job)] = clean_conv
             thread = thread.model_copy(
                 update={"last_job_id": clean_job, "updated_at": _now()}
             )

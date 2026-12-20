@@ -1255,10 +1255,11 @@ class MessageService:
         *,
         error: str,
     ) -> None:
-        """Mark an unstarted resume job failed without a completion webhook.
+        """Mark an unstarted job failed without a completion webhook.
 
-        Pre-202 resume setup aborts intentionally emit no ``job.completed``
-        webhook because the resume ``job_id`` was not returned to the Backend.
+        Pre-202 setup aborts in both ``submit_message`` and ``resume_approval``
+        intentionally emit no ``job.completed`` webhook because the ``job_id``
+        was not returned to the Backend.
         """
         try:
             await asyncio.shield(
