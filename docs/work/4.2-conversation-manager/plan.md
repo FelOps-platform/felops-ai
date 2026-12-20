@@ -1,6 +1,6 @@
 # Implementation plan: Conversation Manager (Task 4.2)
 
-- **Status:** In Progress
+- **Status:** Done
 - **Created:** 2026-12-20 · **Task:** 4.2 · **Brief:** [brief.md](brief.md) · **Issue:** [#45](https://github.com/FelOps-platform/felops-ai/issues/45)
 
 ## 1. Goal & key decisions
@@ -105,7 +105,20 @@ No HTTP routes are added in Task `4.2` (`POST /workspaces/{workspace_id}/convers
 - **Areas:** `tests/integration/test_conversations_live.py`, `docs/project-context.md`.
 - **Verification:** Live `pytest tests/integration/test_conversations_live.py -v -s`, live stack smoke check against `http://localhost:8000`, plus all CI checks.
 - **Worker tier:** `opencode` (moderate) + coordinator live verification.
-- **Session notes:** OpenCode created `tests/integration/test_conversations_live.py`; coordinator review caught `repo_1.set_mode(...)` tuple unpacking, strengthened Turn 3 takeover tool-suppression (`lookup_order` enabled), and added a Turn 1 `get_thread_for_job` assertion — all 3 fixed by the same worker. Live Docker stack booted reusing `felops_teidata` (`tei-cpu` healthy in 16s, zero redownload; `api` applied `0005_conversations` and synced 6 tools). Live suite `tests/integration/test_conversations_live.py` passed **3/3 in 12.98s**; live HTTP/TEI BGE-M3/Qdrant/Postgres 16/Mock Backend/DeepSeek smoke check passed 100% (Turn 1 grounded AED 25, Turn 2 `human_control` silent with `sse_events=0` + `job.completed` webhook, Turn 3 resumed active recalling `FELOPS-7788`, Turn 4 handoff transitioning `active → assistance_requested` with `handoff.requested`, cleanup `204`); offline CI gates all passed (`ruff`, `lint-imports` 7/7, Compose config check, `check-agent-workflow.sh`, `pytest -m "not live"`: `2981 passed, 2 skipped, 53 deselected in 111.42s`).
+- **Session notes:** OpenCode created `tests/integration/test_conversations_live.py`; coordinator review caught `repo_1.set_mode(...)` tuple unpacking, strengthened Turn 3 takeover tool-suppression (`lookup_order` enabled), and added a Turn 1 `get_thread_for_job` assertion — all 3 fixed by the same worker. Live Docker stack booted reusing `felops_teidata` (`tei-cpu` healthy in 16s, zero redownload; `api` applied `0005_conversations` and synced 6 tools). Final post-fix live verification passed **3/3 in 18.87s**, live HTTP/TEI BGE-M3/Qdrant/Postgres 16/Mock Backend/DeepSeek smoke check passed 100% (Turn 1 grounded AED 25, Turn 2 `human_control` silent with `sse_events=0` + `job.completed` webhook, Turn 3 resumed active recalling `FELOPS-7788`, Turn 4 handoff transitioning `active → assistance_requested` with `handoff.requested`, cleanup `204`), and offline CI gates all passed (`ruff`, `lint-imports` 7/7, Compose config check, `check-agent-workflow.sh`, `pytest -m "not live"`: `2963 passed, 34 skipped, 53 deselected in 57.75s`).
+
+### Fresh-eyes review & resolution
+
+An independent read-only Antigravity reviewer audited the full `origin/dev...HEAD` diff and returned `Changes requested` (`2 P1`, `5 P2`, `4 Nits`), with zero `P0` blockers. All findings were resolved on `gamalosama1/task-4.2` and re-verified live and offline:
+
+- **P1 #1 (`submit_message` cancellation safety):** Replaced `except Exception:` with `except BaseException:` around the post-`jobs.create()` setup block in `src/felops/services/message_service.py` and delegated cleanup to shielded `_fail_unstarted_job` so `asyncio.CancelledError` never leaves a job wedged in `queued` (`409`).
+- **P1 #2 (In-flight and post-approval takeover silence):** Added live `conversation_manager` mode checks to `make_responder_node` (`responder.py`), wired through `build_graph` (`graph.py`), and added live silent-mode suppression in `run_graph_job()` (`message_service.py`) so mid-flight and `resume_approval` runs in `human_control` or `closed` suppress `AIMessage`, `message.delta`, `message.final`, `handoff.requested`, and `ASSISTANT` appends while settling `approval.resolved` and `job.completed`.
+- **P2 #1 (Hardcoded `.env` path):** Removed the developer-local fallback path from `tests/integration/test_conversations_live.py` so only `ROOT / ".env"` is read.
+- **P2 #2 (Redundant `bind_job` in `submit_message`):** Removed the middle `bind_job` call so `append(..., job_id=..., agent_id=...)` binds and inserts in one transaction/lock.
+- **P2 #3 (`resume_approval` binding order):** Moved `bind_job` to run after `paused_job` finalization and before `start_event.set()` so aborted resumes never overwrite `last_job_id`.
+- **P2 #4 (Incremental `_flush_buffered` drain + `elif` follow-up):** Drained `buffered_approval_events` incrementally to prevent duplicate `approval.required` events on mid-flush cancellation; full offline suite caught a double-send retry regression on hanging senders when `elif` had been widened to `if` (`test_cancellation_approval_flush_is_bounded_when_sender_hangs`), which was fixed back to `elif` (`103/103` passing).
+- **P2 #5 (In-memory validation parity & lock eviction):** Validated `role`, `content`, `channel`, and `locale` before acquiring locks or creating threads in `InMemoryConversationRepository.append_message`, added ref-counted lock eviction, mirrored `channel`/`locale` checks in `PostgresConversationRepository`, and added a shared contract test.
+- **Nits #1–#4:** Added a fail-closed `build_graph(conversation_manager=...)` error-propagation test, removed the unreachable missing-thread `validate_mode_transition(ACTIVE, target)` guard in both repositories, changed the `conversations.py` advisory lock hash seed from `0` to `42`, and updated `brief.md`, `plan.md`, and `docs/project-context.md` status/wording.
 
 ## 5. Risks, deploy order & rollback
 

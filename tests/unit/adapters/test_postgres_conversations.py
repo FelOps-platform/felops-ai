@@ -228,6 +228,7 @@ async def test_advisory_lock_uses_distinct_conv_prefix_across_mutations() -> Non
         (q, p, in_tx) for q, p, in_tx in pool.conn.calls if "pg_advisory_xact_lock" in q
     ]
     assert len(lock_calls) == 4
+    assert all("hashtextextended(%(lock_key)s, 42)" in q for q, _, _ in lock_calls)
     assert all(p == {"lock_key": "conv:ws-1:conv-1"} for _, p, _ in lock_calls)
     assert all(in_tx is True for _, _, in_tx in lock_calls)
     assert pool.conn.commits == 4
@@ -298,6 +299,10 @@ async def test_input_validation_fails_before_touching_database() -> None:
         await repo.append_message(ctx, "conv-1", role="tool", content="hi")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         await repo.append_message(ctx, "conv-1", role=MessageRole.USER, content=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        await repo.append_message(ctx, "conv-1", role=MessageRole.USER, content="hi", channel=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        await repo.append_message(ctx, "conv-1", role=MessageRole.USER, content="hi", locale=None)  # type: ignore[arg-type]
 
     assert pool.conn.calls == []
 

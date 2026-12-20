@@ -461,3 +461,45 @@ async def assert_workspace_isolation_for_shared_ids(
     found_b = await repo.get_thread_by_job(ctx_b, "shared-job")
     assert found_a is not None and found_a.workspace_id == ctx_a.workspace_id
     assert found_b is not None and found_b.workspace_id == ctx_b.workspace_id
+
+
+async def assert_append_message_validates_inputs_without_orphan_thread(
+    repo: ConversationRepository,
+    ctx_factory: Callable[[], WorkspaceContext],
+) -> None:
+    ctx = ctx_factory()
+    invalid_cases = (
+        {"role": "bad", "content": "hi", "channel": "web", "locale": "en"},
+        {"role": MessageRole.USER, "content": None, "channel": "web", "locale": "en"},
+        {"role": MessageRole.USER, "content": "hi", "channel": 123, "locale": "en"},
+        {"role": MessageRole.USER, "content": "hi", "channel": "web", "locale": None},
+    )
+    for idx, kwargs in enumerate(invalid_cases):
+        conv_id = f"conv-invalid-{idx}"
+        with pytest.raises(ValueError):
+            await repo.append_message(ctx, conv_id, **kwargs)  # type: ignore[arg-type]
+        assert await repo.get_thread(ctx, conv_id) is None
+
+    existing = await repo.append_message(
+        ctx,
+        "conv-invalid-existing",
+        role=MessageRole.USER,
+        content="original",
+        message_id="m-existing",
+    )
+    assert existing.content == "original"
+
+    existing_invalid_cases = (
+        {"role": "bad", "content": "changed", "channel": "web", "locale": "en"},
+        {"role": MessageRole.USER, "content": None, "channel": "web", "locale": "en"},
+        {"role": MessageRole.USER, "content": "changed", "channel": 123, "locale": "en"},
+        {"role": MessageRole.USER, "content": "changed", "channel": "web", "locale": 123},
+    )
+    for kwargs in existing_invalid_cases:
+        with pytest.raises(ValueError):
+            await repo.append_message(
+                ctx,
+                "conv-invalid-existing",
+                message_id="m-existing",
+                **kwargs,  # type: ignore[arg-type]
+            )

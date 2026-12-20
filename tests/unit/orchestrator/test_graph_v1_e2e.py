@@ -309,3 +309,25 @@ async def test_graph_with_conversation_manager_silences_and_resumes_with_checkpo
         "Customer question during takeover",
         "How much does standard delivery cost?",
     ]
+
+
+@pytest.mark.asyncio
+async def test_graph_with_conversation_manager_fails_closed_when_get_thread_raises():
+    class _FailingCM(ConversationManager):
+        async def get_thread(self, ctx, conversation_id):  # noqa: ANN001
+            raise RuntimeError("db down")
+
+    llm = JsonAnswerLLM()
+    retriever = FakeRetriever()
+    graph = build_graph(
+        llm=llm,
+        prompt_store=FilePromptStore(ROOT / "prompts"),
+        retriever=retriever,
+        conversation_manager=_FailingCM(),
+    )
+    state, config = _state("How much does standard delivery cost?", thread="cm-fail-closed")
+    with pytest.raises(RuntimeError, match="db down"):
+        await graph.ainvoke(state, config=config)
+
+    assert llm.requests == []
+    assert retriever.calls == []

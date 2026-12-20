@@ -21,7 +21,7 @@ from felops.domain.conversation import (
 )
 from felops.domain.workspace import WorkspaceContext
 
-_ADVISORY_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended(%(lock_key)s, 0))"
+_ADVISORY_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended(%(lock_key)s, 42))"
 
 _THREAD_COL_NAMES = (
     "workspace_id",
@@ -389,8 +389,7 @@ class PostgresConversationRepository:
                         agent_id=clean_agent,
                     )
                     return _row_to_thread(inserted), False
-                if not validate_mode_transition(ConversationMode.ACTIVE, target):
-                    raise InvalidModeTransitionError(ConversationMode.ACTIVE, target)
+                # ACTIVE can transition to all four modes, so target is always valid here.
                 await cur.execute(
                     _INSERT_THREAD_WITH_MODE,
                     {
@@ -457,6 +456,10 @@ class PostgresConversationRepository:
         resolved_role = MessageRole(role)
         if not isinstance(content, str):
             raise ValueError("content must be a string")
+        if not isinstance(channel, str):
+            raise ValueError("channel must be a string")
+        if not isinstance(locale, str):
+            raise ValueError("locale must be a string")
 
         async with self._pool.transaction() as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(

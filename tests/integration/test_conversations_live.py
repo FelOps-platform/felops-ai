@@ -48,6 +48,7 @@ from felops.orchestrator.graph import make_thread_config
 from felops.services.event_bus import EventBus
 from tests.fakes.conversation_contract import (
     assert_append_message_seq_idempotency_and_limit,
+    assert_append_message_validates_inputs_without_orphan_thread,
     assert_bind_job_and_get_thread_by_job,
     assert_concurrent_append_message_unique_sequences,
     assert_concurrent_set_mode_race_safety,
@@ -61,10 +62,7 @@ from tests.fakes.conversation_contract import (
 from tests.fakes.retriever import FakeRetriever
 
 ROOT = Path(__file__).resolve().parents[2]
-_ENV_FILES = (
-    ROOT / ".env",
-    Path("/media/gamal/D/materials/Ai/NLP/felops/.env"),
-)
+_ENV_FILES = (ROOT / ".env",)
 _DEFAULT_POSTGRES_DSN = "postgresql://felops:felops_dev@localhost:5432/felops"
 _EXPORT_PREFIX = re.compile(r"^export\s+(.*)$")
 
@@ -675,6 +673,7 @@ async def test_postgres_conversation_repository_full_contract_and_restart_live()
             assert_set_mode_forbids_regression_to_assistance_requested,
             assert_set_mode_expected_modes_guard,
             assert_append_message_seq_idempotency_and_limit,
+            assert_append_message_validates_inputs_without_orphan_thread,
             assert_concurrent_append_message_unique_sequences,
             assert_concurrent_set_mode_race_safety,
             assert_bind_job_and_get_thread_by_job,

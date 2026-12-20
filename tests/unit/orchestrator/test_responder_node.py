@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from felops.domain.agent import HandoffReason
+from felops.domain.conversation import ConversationMode
 from felops.domain.events import EventType
 from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.state import AgentState
 from felops.domain.tools import ToolCall
+from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.nodes.responder import CANNED_REPLY, make_responder_node, responder
+from felops.services.conversation_manager import ConversationManager
 
 
 def _state(
@@ -618,3 +622,70 @@ def test_non_handoff_does_not_set_conversation_mode() -> None:
     node = make_responder_node(llm_configured=True)
     result = node(_state(route="greeting", conversation_mode="active"))
     assert "conversation_mode" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "live_mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED]
+)
+async def test_async_responder_suppresses_reply_and_handoff_when_live_mode_is_silent(
+    live_mode: ConversationMode,
+) -> None:
+    cm = ConversationManager()
+    ctx = WorkspaceContext(workspace_id="ws-1")
+    await cm.set_mode(ctx, "conv-silent", live_mode, actor="operator-1")
+    node = make_responder_node(llm_configured=True, conversation_manager=cm)
+    state = _state(
+        handoff=HandoffReason.ASSISTANCE_REQUESTED,
+        draft_answer="Should never be emitted",
+        conversation_mode="active",
+    ).model_copy(update={"conversation_id": "conv-silent"})
+
+    result = await node(state)
+    assert result == {
+        "conversation_mode": live_mode.value,
+        "handoff": None,
+        "sub_agent_id": "customer_support",
+    }
+    assert "messages" not in result
+    assert "execution_trace" not in result
+
+
+@pytest.mark.asyncio
+async def test_async_responder_preserves_active_transitions_and_sub_agent() -> None:
+    cm = ConversationManager()
+    ctx = WorkspaceContext(workspace_id="ws-1")
+    await cm.get_or_create_thread(ctx, "conv-active")
+    node = make_responder_node(llm_configured=True, conversation_manager=cm)
+
+    handoff_state = _state(
+        handoff=HandoffReason.ASSISTANCE_REQUESTED,
+        conversation_mode="active",
+    ).model_copy(update={"conversation_id": "conv-active"})
+    handoff_result = await node(handoff_state)
+    _assert_contract(handoff_result)
+    _assert_handoff_event(handoff_result, reason=HandoffReason.ASSISTANCE_REQUESTED)
+    assert handoff_result["conversation_mode"] == "assistance_requested"
+    assert handoff_result["sub_agent_id"] == "customer_support"
+
+    greeting_state = _state(
+        route="greeting",
+        conversation_mode="active",
+    ).model_copy(update={"conversation_id": "conv-active"})
+    greeting_result = await node(greeting_state)
+    _assert_contract(greeting_result)
+    _assert_no_handoff_event(greeting_result)
+    assert greeting_result["conversation_mode"] == "active"
+    assert greeting_result["sub_agent_id"] == "customer_support"
+
+
+@pytest.mark.asyncio
+async def test_async_responder_fails_closed_when_get_thread_raises() -> None:
+    class _FailingCM(ConversationManager):
+        async def get_thread(self, ctx, conversation_id):  # noqa: ANN001
+            raise RuntimeError("db down")
+
+    node = make_responder_node(llm_configured=True, conversation_manager=_FailingCM())
+    state = _state(route="greeting").model_copy(update={"conversation_id": "conv-err"})
+    with pytest.raises(RuntimeError, match="db down"):
+        await node(state)

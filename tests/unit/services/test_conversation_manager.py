@@ -22,6 +22,7 @@ from felops.services.conversation_manager import (
 )
 from tests.fakes.conversation_contract import (
     assert_append_message_seq_idempotency_and_limit,
+    assert_append_message_validates_inputs_without_orphan_thread,
     assert_bind_job_and_get_thread_by_job,
     assert_concurrent_append_message_unique_sequences,
     assert_concurrent_set_mode_race_safety,
@@ -90,6 +91,13 @@ async def test_append_message_seq_idempotency_and_limit(
     repo: ConversationRepository,
 ) -> None:
     await assert_append_message_seq_idempotency_and_limit(repo, _ctx)
+
+
+@pytest.mark.asyncio
+async def test_append_message_validates_inputs_without_orphan_thread(
+    repo: ConversationRepository,
+) -> None:
+    await assert_append_message_validates_inputs_without_orphan_thread(repo, _ctx)
 
 
 @pytest.mark.asyncio
@@ -394,3 +402,23 @@ async def test_manager_forwards_expected_mode_guards_and_validation(
 def test_contract_ctx_factory_returns_distinct_workspaces() -> None:
     factory: Callable[[], WorkspaceContext] = _ctx
     assert factory().workspace_id != factory().workspace_id
+
+
+@pytest.mark.asyncio
+async def test_in_memory_repository_evicts_idle_locks(
+    ctx: WorkspaceContext,
+) -> None:
+    repo = InMemoryConversationRepository()
+    await repo.ensure_thread(ctx, "conv-lock")
+    await repo.set_mode(ctx, "conv-lock", ConversationMode.HUMAN_CONTROL, actor="op")
+    await repo.append_message(
+        ctx, "conv-lock", role=MessageRole.USER, content="hi", job_id="job-lock"
+    )
+    await repo.bind_job(ctx, "conv-lock", "job-lock-2")
+    with pytest.raises(ValueError):
+        await repo.bind_job(ctx, "conv-conflict", "job-lock")
+    with pytest.raises(ValueError):
+        await repo.append_message(ctx, "conv-invalid", role="bad", content="hi")  # type: ignore[arg-type]
+
+    assert repo._locks == {}
+    assert repo._lock_refs == {}

@@ -232,7 +232,13 @@ def build_graph(
         make_approval_gate_node(tool_registry, clock=clock),
     )
     builder.add_node("executor", make_executor_node(tool_executor))
-    builder.add_node("responder", make_responder_node(llm_configured=llm is not None))
+    builder.add_node(
+        "responder",
+        make_responder_node(
+            llm_configured=llm is not None,
+            conversation_manager=conversation_manager,
+        ),
+    )
 
     builder.add_edge(START, "guardrails_in")
     builder.add_conditional_edges(

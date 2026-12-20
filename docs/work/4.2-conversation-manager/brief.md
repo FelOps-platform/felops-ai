@@ -1,6 +1,6 @@
 # Feature brief: Conversation Manager (Task 4.2)
 
-- **Status:** In Progress
+- **Status:** Done
 - **Created:** 2026-12-20 · **Plan:** [plan.md](plan.md) · **Issue:** [#45](https://github.com/FelOps-platform/felops-ai/issues/45)
 
 ## Context & goal
@@ -13,6 +13,7 @@ Task `4.2` delivers the Conversation Manager domain model, ports, Postgres and i
   - **Forward-only takeover silence:** Once a conversation enters `human_control`, inbound messages continue to be recorded in order for context, but the AI emits zero replies, zero `AIMessage`s, zero SSE final/delta events, and makes zero LLM, retrieval, or tool calls until a manual switch resumes `active`.
   - **No automatic regression from takeover/closure:** An AI handoff event (`handoff.requested`) may move a thread from `active` to `assistance_requested`, but must never overwrite `human_control` or `closed`.
   - **V1 sub-agent pinning seam:** Every thread pins `active_sub_agent_id = "customer_support"` and `audience = "external"`; non-default sub-agents are rejected in V1.
+  - **Pending approval + takeover policy:** If an approval is pending (`waiting_approval`) when an operator switches the conversation to `human_control` or `closed`, a subsequent approval decision still settles `approval.resolved` and `job.completed` cleanly while suppressing customer-facing `AIMessage`, `message.delta`, `message.final`, `handoff.requested`, and `ASSISTANT` message persistence.
   - **Workspace isolation:** Every thread, message sequence, job binding, and mode transition is strictly scoped to `workspace_id`.
 
 ## Non-goals

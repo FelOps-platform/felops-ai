@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from felops.domain.agent import DEFAULT_SUB_AGENT_ID
@@ -63,13 +65,26 @@ class InMemoryConversationRepository:
         self._message_index: dict[tuple[str, str], dict[str, ThreadMessage]] = {}
         self._job_bindings: dict[tuple[str, str], str] = {}
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._lock_refs: dict[tuple[str, str], int] = {}
 
-    def _lock_for(self, key: tuple[str, str]) -> asyncio.Lock:
+    @asynccontextmanager
+    async def _acquire_lock(self, key: tuple[str, str]) -> AsyncIterator[None]:
         lock = self._locks.get(key)
         if lock is None:
             lock = asyncio.Lock()
             self._locks[key] = lock
-        return lock
+        self._lock_refs[key] = self._lock_refs.get(key, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._lock_refs.get(key, 1) - 1
+            if remaining <= 0:
+                self._lock_refs.pop(key, None)
+                if self._locks.get(key) is lock:
+                    self._locks.pop(key, None)
+            else:
+                self._lock_refs[key] = remaining
 
     @staticmethod
     def _copy(thread: Thread) -> Thread:
@@ -140,7 +155,7 @@ class InMemoryConversationRepository:
         clean_agent = _clean_optional(agent_id, "agent_id")
         clean_sub = _clean_active_sub_agent(active_sub_agent_id)
         key = (ctx.workspace_id, clean_conv)
-        async with self._lock_for(key):
+        async with self._acquire_lock(key):
             thread = self._ensure_thread_unlocked(
                 ctx,
                 clean_conv,
@@ -170,7 +185,7 @@ class InMemoryConversationRepository:
         )
         key = (ctx.workspace_id, clean_conv)
 
-        async with self._lock_for(key):
+        async with self._acquire_lock(key):
             thread = self._threads.get(key)
             if thread is None:
                 if expected is not None and ConversationMode.ACTIVE not in expected:
@@ -178,8 +193,7 @@ class InMemoryConversationRepository:
                         ctx, clean_conv, agent_id=clean_agent
                     )
                     return self._copy(thread), False
-                if not validate_mode_transition(ConversationMode.ACTIVE, target):
-                    raise InvalidModeTransitionError(ConversationMode.ACTIVE, target)
+                # ACTIVE can transition to all four modes, so target is always valid here.
                 now = _now()
                 thread = Thread(
                     workspace_id=ctx.workspace_id,
@@ -234,9 +248,16 @@ class InMemoryConversationRepository:
         clean_job = _clean_optional(job_id, "job_id")
         clean_message_id = _clean_optional(message_id, "message_id")
         resolved_message_id = clean_message_id or str(uuid.uuid4())
+        resolved_role = MessageRole(role)
+        if not isinstance(content, str):
+            raise ValueError("content must be a string")
+        if not isinstance(channel, str):
+            raise ValueError("channel must be a string")
+        if not isinstance(locale, str):
+            raise ValueError("locale must be a string")
         key = (ctx.workspace_id, clean_conv)
 
-        async with self._lock_for(key):
+        async with self._acquire_lock(key):
             if clean_job is not None:
                 bound = self._job_bindings.get((ctx.workspace_id, clean_job))
                 if bound is not None and bound != clean_conv:
@@ -259,7 +280,7 @@ class InMemoryConversationRepository:
                 workspace_id=ctx.workspace_id,
                 conversation_id=clean_conv,
                 seq=seq,
-                role=role,
+                role=resolved_role,
                 content=content,
                 sender_id=sender_id,
                 sender_name=sender_name,
@@ -309,7 +330,7 @@ class InMemoryConversationRepository:
         clean_agent = _clean_optional(agent_id, "agent_id")
         key = (ctx.workspace_id, clean_conv)
 
-        async with self._lock_for(key):
+        async with self._acquire_lock(key):
             bound = self._job_bindings.get((ctx.workspace_id, clean_job))
             if bound is not None and bound != clean_conv:
                 raise ValueError(

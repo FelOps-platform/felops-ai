@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Phase 3 finalization — Tasks 3.1–3.12 offline + live Docker stack verification, 19 December 2026)
+## Verified technical state (updated for Phase 4 Task 4.2 — Conversation Manager offline + live Docker stack verification, 20 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -144,7 +144,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   [`0002_jobs.sql`](../src/felops/adapters/postgres/sql/0002_jobs.sql) (`jobs` table plus
   workspace-scoped partial unique indexes),
   [`0003_idempotency_ledger.sql`](../src/felops/adapters/postgres/sql/0003_idempotency_ledger.sql)
-  (`idempotency_ledger` table with `PRIMARY KEY (workspace_id, idem_key)` and a `created_at` index), and
+  (`idempotency_ledger` table with `PRIMARY KEY (workspace_id, idem_key)` and a `created_at` index),
   [`0004_knowledge_sources.sql`](../src/felops/adapters/postgres/sql/0004_knowledge_sources.sql)
   (durable `knowledge_sources` table with status invariants and an agent-purge index), and
   [`0005_conversations.sql`](../src/felops/adapters/postgres/sql/0005_conversations.sql)
@@ -157,19 +157,24 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   V1 pinned `active_sub_agent_id="customer_support"`, `audience="external"`), 1-based monotonic ordered
   messages (`message_id`-idempotent), and job-to-thread bindings. `ALLOWED_MODE_TRANSITIONS` prevents
   `human_control` and `closed` from regressing to `assistance_requested`, and `request_assistance()`
-  uses conditional `expected_modes={ACTIVE}` under a distinct `conv:`-prefixed Postgres transaction
-  advisory lock (`InMemoryConversationRepository` has contract parity). `guardrails_in` skips
-  `block_predicate` for silent modes (`human_control`, `closed`) while `make_router_node` refreshes
-  live mode and routes silent turns straight to `END` with zero LLM/retrieval/tool/SSE reply activity
-  and `job.completed` (`status="done"`) still delivered; `responder` sets `assistance_requested` from
-  `active` on handoff; `MessageService` binds jobs and appends inbound messages only after
-  `jobs.create()` returns `created=True` (no duplicate/orphan rows on repeated `Idempotency-Key` or
-  `409`), refreshes live mode before `graph.astream()`, persists `handoff.requested` before SSE
-  publish, and records `message.final` (including buffered approval holding replies) fail-soft.
-  `get_conversation_manager` ([`deps.py`](../src/felops/api/deps.py)) exposes the port without
-  importing Postgres vendors (`POST .../mode` belongs to Task `4.3`). Live-verified against Postgres 16,
-  Qdrant, TEI BGE-M3, Mock Backend webhooks, and DeepSeek (`tests/integration/test_conversations_live.py`
-  3/3 passed; live Docker HTTP smoke check passed 100%).
+  uses conditional `expected_modes={ACTIVE}` under a distinct `conv:`-prefixed (seed `42`) Postgres
+  transaction advisory lock (`InMemoryConversationRepository` has contract parity with upfront
+  validation and ref-counted locks). `guardrails_in` skips `block_predicate` for silent modes
+  (`human_control`, `closed`), `make_router_node` refreshes live mode and routes silent turns straight
+  to `END` with zero LLM/retrieval/tool/SSE reply activity and `job.completed` (`status="done"`) still
+  delivered, and `make_responder_node` + `run_graph_job` enforce live silence for mid-flight takeovers
+  and `resume_approval` runs while settling `approval.resolved` and `job.completed`. `responder` sets
+  `assistance_requested` from `active` on handoff; `MessageService` appends inbound messages
+  (atomically binding the job) only after `jobs.create()` returns `created=True` with
+  `BaseException`/shielded cancellation cleanup (no duplicate, orphan, or wedged `queued` jobs),
+  binds `resume_approval` jobs only after `paused_job` finalizes, drains `_flush_buffered`
+  incrementally without duplicating `approval.required` or retrying timed-out approval webhooks on
+  cancellation, persists `handoff.requested` before SSE publish, and records `message.final`
+  fail-soft. `get_conversation_manager` ([`deps.py`](../src/felops/api/deps.py)) exposes the port
+  without importing Postgres vendors (`POST .../mode` belongs to Task `4.3`). Live-verified against
+  Postgres 16, Qdrant, TEI BGE-M3, Mock Backend webhooks, and DeepSeek
+  (`tests/integration/test_conversations_live.py` 3/3 passed in 18.87s; live Docker HTTP smoke check
+  passed 100%; offline CI suite `2963 passed, 34 skipped, 53 deselected`).
 - **Wiring** ([`container.py`](../src/felops/app/container.py), [`main.py`](../src/felops/api/main.py)):
   the file prompt store when the prompts root exists, LiteLLM when a real key and provider are set,
   TEI embeddings and Qdrant when their URLs are set, `PostgresPool` (`Container.postgres`) and
