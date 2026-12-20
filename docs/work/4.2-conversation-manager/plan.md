@@ -73,15 +73,16 @@ No HTTP routes are added in Task `4.2` (`POST /workspaces/{workspace_id}/convers
 
 ### Slice 2 — Postgres schema `0005_conversations.sql` & `PostgresConversationRepository` (`gamalosama1/task-4.2`)
 
-- [ ] **In Progress** · **Depends on:** Slice 1 · **Satisfies:** `AC-2`, `AC-8 (partial)`
+- [x] **Done** · **Depends on:** Slice 1 · **Satisfies:** `AC-2`, `AC-8 (partial)`
 - **Scope:** Add `0005_conversations.sql`, implement `PostgresConversationRepository` with transactional advisory locks and full in-memory parity, export lazily from `adapters/postgres/__init__.py`, and add unit tests covering migration discovery, lazy imports, and SQL/validation behavior.
 - **Areas:** `src/felops/adapters/postgres/sql/0005_conversations.sql`, `src/felops/adapters/postgres/conversations.py`, `src/felops/adapters/postgres/__init__.py`, `tests/unit/adapters/test_postgres_conversations.py`.
 - **Verification:** `uv run ruff check .`, `uv run lint-imports`, `uv run pytest tests/unit/adapters/test_postgres_conversations.py tests/unit/adapters/test_postgres_migrations.py -v`.
 - **Worker tier:** `antigravity` (heavy/complex).
+- **Session notes:** Antigravity implemented `0005_conversations.sql`, `PostgresConversationRepository` (with `conv:`-prefixed advisory locks, conflict checks before thread creation, and atomic rollback on concurrent job-binding mismatch), lazy `__getattr__` export, and offline unit tests. Coordinator review passed with zero defects (`ruff` clean, `lint-imports` 7/7 kept, `16 passed in 0.56s`).
 
 ### Slice 3 — Orchestrator, `MessageService` & `Container` wiring (`gamalosama1/task-4.2`)
 
-- [ ] **Pending** · **Depends on:** Slice 2 · **Satisfies:** `AC-3`, `AC-4`, `AC-5`, `AC-6`, `AC-7`
+- [ ] **In Progress** · **Depends on:** Slice 2 · **Satisfies:** `AC-3`, `AC-4`, `AC-5`, `AC-6`, `AC-7`
 - **Scope:** Wire `conversation_manager` through `guardrails_in`, `make_router_node`, `responder`, `build_graph`, `run_graph_job`, `MessageService`, and `Container`. Add/expand unit tests covering silent takeover/closed bypass, live mode refresh, context preservation, handoff persistence before SSE publish, idempotency/409 protection, and job bindings.
 - **Areas:** `src/felops/orchestrator/nodes/guardrails.py`, `src/felops/orchestrator/nodes/router.py`, `src/felops/orchestrator/nodes/__init__.py`, `src/felops/orchestrator/nodes/responder.py`, `src/felops/orchestrator/graph.py`, `src/felops/services/message_service.py`, `src/felops/app/container.py`, `tests/unit/orchestrator/`, `tests/unit/services/test_message_service.py`.
 - **Verification:** `uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live"`.
