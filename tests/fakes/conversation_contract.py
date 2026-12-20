@@ -117,28 +117,53 @@ async def assert_set_mode_transition_matrix(
                 assert stored.mode is current
                 assert stored.mode_updated_by == "setup"
 
+    # Optional actor (Backend {mode}-only caller): None succeeds; blank rejects.
+    optional_thread, optional_changed = await repo.set_mode(
+        ctx, "conv-optional-actor", ConversationMode.HUMAN_CONTROL
+    )
+    assert optional_changed is True
+    assert optional_thread.mode is ConversationMode.HUMAN_CONTROL
+    assert optional_thread.mode_updated_by is None
+    assert optional_thread.mode_updated_at is not None
+    stored_opt = await repo.get_thread(ctx, "conv-optional-actor")
+    assert stored_opt is not None
+    assert stored_opt.mode_updated_by is None
+    with pytest.raises(ValueError):
+        await repo.set_mode(
+            ctx, "conv-optional-actor", ConversationMode.CLOSED, actor="   "
+        )
+
 
 async def assert_set_mode_forbids_regression_to_assistance_requested(
     repo: ConversationRepository,
     ctx_factory: Callable[[], WorkspaceContext],
 ) -> None:
     ctx = ctx_factory()
-    for current in (ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED):
+    for current, disallowed_targets in (
+        (
+            ConversationMode.HUMAN_CONTROL,
+            (ConversationMode.ACTIVE, ConversationMode.ASSISTANCE_REQUESTED),
+        ),
+        (
+            ConversationMode.CLOSED,
+            (
+                ConversationMode.ACTIVE,
+                ConversationMode.HUMAN_CONTROL,
+                ConversationMode.ASSISTANCE_REQUESTED,
+            ),
+        ),
+    ):
         conversation_id = f"conv-no-regress-{current.value}"
         await repo.ensure_thread(ctx, conversation_id)
         await repo.set_mode(ctx, conversation_id, current, actor="operator")
-        with pytest.raises(InvalidModeTransitionError) as exc_info:
-            await repo.set_mode(
-                ctx,
-                conversation_id,
-                ConversationMode.ASSISTANCE_REQUESTED,
-                actor="ai",
-            )
-        assert exc_info.value.current is current
-        assert exc_info.value.target is ConversationMode.ASSISTANCE_REQUESTED
-        stored = await repo.get_thread(ctx, conversation_id)
-        assert stored is not None
-        assert stored.mode is current
+        for target in disallowed_targets:
+            with pytest.raises(InvalidModeTransitionError) as exc_info:
+                await repo.set_mode(ctx, conversation_id, target, actor="ai")
+            assert exc_info.value.current is current
+            assert exc_info.value.target is target
+            stored = await repo.get_thread(ctx, conversation_id)
+            assert stored is not None
+            assert stored.mode is current
 
 
 async def assert_set_mode_expected_modes_guard(

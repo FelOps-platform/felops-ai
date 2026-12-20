@@ -236,8 +236,8 @@ class TestSilentConversationModes:
     async def test_async_refreshes_active_mode_and_runs_block_predicate(self):
         cm = ConversationManager()
         ctx = WorkspaceContext(workspace_id="ws-test")
-        await cm.set_mode(ctx, "conv-resume", ConversationMode.HUMAN_CONTROL, actor="op-1")
-        await cm.set_mode(ctx, "conv-resume", ConversationMode.ACTIVE, actor="op-1")
+        await cm.request_assistance(ctx, "conv-resume", actor="system")
+        await cm.set_mode(ctx, "conv-resume", ConversationMode.ACTIVE)
 
         node = make_guardrails_in_node(
             block_predicate=lambda text: "forbidden" in text,
@@ -247,7 +247,7 @@ class TestSilentConversationModes:
             workspace_id="ws-test",
             agent_id="agent-test",
             conversation_id="conv-resume",
-            conversation_mode="human_control",
+            conversation_mode="assistance_requested",
             messages=[HumanMessage(content="forbidden text")],
         )
         update = await node(state)

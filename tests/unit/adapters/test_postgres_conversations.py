@@ -480,8 +480,14 @@ async def test_set_mode_missing_and_existing_branch_matrix() -> None:
     )
     assert c4 is False and t4.mode is ConversationMode.HUMAN_CONTROL
 
-    # Disallowed transition from HUMAN_CONTROL and CLOSED -> raises without UPDATE.
-    for locked_mode in (ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED):
+    # Disallowed one-way transitions from HUMAN_CONTROL and CLOSED -> raises without UPDATE.
+    for locked_mode, target in (
+        (ConversationMode.HUMAN_CONTROL, ConversationMode.ACTIVE),
+        (ConversationMode.HUMAN_CONTROL, ConversationMode.ASSISTANCE_REQUESTED),
+        (ConversationMode.CLOSED, ConversationMode.ACTIVE),
+        (ConversationMode.CLOSED, ConversationMode.HUMAN_CONTROL),
+        (ConversationMode.CLOSED, ConversationMode.ASSISTANCE_REQUESTED),
+    ):
         def disallow_handler(query: str, params: dict[str, Any], m=locked_mode):
             if "pg_advisory_xact_lock" in query:
                 return 1, None, []
@@ -494,12 +500,38 @@ async def test_set_mode_missing_and_existing_branch_matrix() -> None:
             await PostgresConversationRepository(pool_bad).set_mode(  # type: ignore[arg-type]
                 ctx,
                 "conv-1",
-                ConversationMode.ASSISTANCE_REQUESTED,
+                target,
                 actor="ai",
             )
         assert exc_info.value.current is locked_mode
-        assert exc_info.value.target is ConversationMode.ASSISTANCE_REQUESTED
+        assert exc_info.value.target is target
         assert pool_bad.conn.rollbacks == 1
+
+    # Optional actor=None passes NULL safely to SQL.
+    def optional_actor_handler(query: str, params: dict[str, Any]):
+        if "pg_advisory_xact_lock" in query:
+            return 1, None, []
+        if "SELECT workspace_id, conversation_id, agent_id" in query:
+            return 1, _thread_row(mode="active", agent_id=None), []
+        if "UPDATE conversations" in query:
+            assert params["actor"] is None
+            return (
+                1,
+                _thread_row(
+                    mode="human_control",
+                    mode_updated_by=None,
+                    mode_updated_at=datetime.now(timezone.utc),
+                ),
+                [],
+            )
+        raise AssertionError(f"Unexpected SQL: {query}")
+
+    pool_opt = _FakePool(optional_actor_handler)
+    t_opt, c_opt = await PostgresConversationRepository(pool_opt).set_mode(  # type: ignore[arg-type]
+        ctx, "conv-1", ConversationMode.HUMAN_CONTROL
+    )
+    assert c_opt is True and t_opt.mode is ConversationMode.HUMAN_CONTROL
+    assert t_opt.mode_updated_by is None
 
     # Allowed transition updates mode and fills agent_id with COALESCE.
     def allowed_handler(query: str, params: dict[str, Any]):

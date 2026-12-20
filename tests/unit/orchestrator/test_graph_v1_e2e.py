@@ -286,7 +286,12 @@ async def test_graph_with_conversation_manager_silences_and_resumes_with_checkpo
     assert llm.requests == []
     assert retriever.calls == []
 
-    # Re-open to active without block predicate to confirm checkpoint retains prior message.
+    # One-way MVP: human_control cannot revert; assistance_requested can dismiss to active.
+    from felops.domain.conversation import InvalidModeTransitionError
+
+    with pytest.raises(InvalidModeTransitionError):
+        await cm.set_mode(ctx, "cm-flow", ConversationMode.ACTIVE, actor="op-1")
+
     resumed_graph = build_graph(
         checkpointer=graph.checkpointer,
         llm=llm,
@@ -294,10 +299,13 @@ async def test_graph_with_conversation_manager_silences_and_resumes_with_checkpo
         retriever=retriever,
         conversation_manager=cm,
     )
-    await cm.set_mode(ctx, "cm-flow", ConversationMode.ACTIVE, actor="op-1")
-    resumed_state, _ = _state("How much does standard delivery cost?", thread="cm-flow")
-    resumed_state.conversation_mode = "human_control"
-    resumed_result = await resumed_graph.ainvoke(resumed_state, config=config)
+    await cm.request_assistance(ctx, "cm-active", actor="system")
+    await cm.set_mode(ctx, "cm-active", ConversationMode.ACTIVE)
+    resumed_state, active_config = _state(
+        "How much does standard delivery cost?", thread="cm-active"
+    )
+    resumed_state.conversation_mode = "assistance_requested"
+    resumed_result = await resumed_graph.ainvoke(resumed_state, config=active_config)
 
     assert resumed_result["conversation_mode"] == "active"
     assert len(llm.requests) == 1
@@ -305,10 +313,7 @@ async def test_graph_with_conversation_manager_silences_and_resumes_with_checkpo
     human_texts = [
         m.content for m in resumed_result["messages"] if isinstance(m, HumanMessage)
     ]
-    assert human_texts == [
-        "Customer question during takeover",
-        "How much does standard delivery cost?",
-    ]
+    assert human_texts == ["How much does standard delivery cost?"]
 
 
 @pytest.mark.asyncio

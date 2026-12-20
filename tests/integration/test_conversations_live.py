@@ -39,7 +39,7 @@ from felops.api.routes.jobs import router as jobs_router
 from felops.api.routes.messages import router as messages_router
 from felops.app.container import Container, init_container, startup_container
 from felops.app.settings import Settings
-from felops.domain.conversation import ConversationMode
+from felops.domain.conversation import ConversationMode, InvalidModeTransitionError
 from felops.domain.events import EventEnvelope, EventType
 from felops.domain.job import JobStatus
 from felops.domain.retrieval_types import RetrievedChunk
@@ -832,12 +832,12 @@ async def test_live_deepseek_takeover_silence_restart_and_context_preserving_res
                 assert len([m for m in checkpoint if isinstance(m, AIMessage)]) == 1
 
                 await container_1.conversation_manager.set_mode(
-                    ctx, conv, ConversationMode.HUMAN_CONTROL, actor="omar_farouk"
+                    ctx, conv, ConversationMode.HUMAN_CONTROL
                 )
                 row = await _fetch_thread_row(dsn, ws, conv)
                 assert row is not None
                 assert row["mode"] == "human_control"
-                assert row["mode_updated_by"] == "omar_farouk"
+                assert row["mode_updated_by"] is None
 
                 tool_calls_before_silence = len(mock_app.state.mock_backend.tool_calls)
                 retriever_calls_before_silence = len(retriever.calls)
@@ -861,7 +861,7 @@ async def test_live_deepseek_takeover_silence_restart_and_context_preserving_res
                 row_2 = await _fetch_thread_row(dsn, ws, conv)
                 assert row_2 is not None
                 assert row_2["mode"] == "human_control"
-                assert row_2["mode_updated_by"] == "omar_farouk"
+                assert row_2["mode_updated_by"] is None
                 assert row_2["last_job_id"] == job_2
                 checkpoint = await _checkpoint_messages(container_1, ws, conv)
                 assert [m.content for m in checkpoint if isinstance(m, HumanMessage)] == [
@@ -908,13 +908,13 @@ async def test_live_deepseek_takeover_silence_restart_and_context_preserving_res
             thread_restart = await container_2.conversation_manager.get_thread(ctx, conv)
             assert thread_restart is not None
             assert thread_restart.mode is ConversationMode.HUMAN_CONTROL
-            assert thread_restart.mode_updated_by == "omar_farouk"
+            assert thread_restart.mode_updated_by is None
             assert thread_restart.active_sub_agent_id == "customer_support"
             assert thread_restart.last_job_id == job_3
             row_restart = await _fetch_thread_row(dsn, ws, conv)
             assert row_restart is not None
             assert row_restart["mode"] == "human_control"
-            assert row_restart["mode_updated_by"] == "omar_farouk"
+            assert row_restart["mode_updated_by"] is None
             assert row_restart["active_sub_agent_id"] == "customer_support"
             assert row_restart["last_job_id"] == job_3
             checkpoint = await _checkpoint_messages(container_2, ws, conv)
@@ -959,13 +959,27 @@ async def test_live_deepseek_takeover_silence_restart_and_context_preserving_res
                 ]
                 assert len([m for m in checkpoint if isinstance(m, AIMessage)]) == 1
 
+                # One-way MVP §8: human_control cannot return to active; it may only close.
+                with pytest.raises(InvalidModeTransitionError):
+                    await container_2.conversation_manager.set_mode(
+                        ctx, conv, ConversationMode.ACTIVE, actor="omar_farouk"
+                    )
+                still_hc = await _fetch_thread_row(dsn, ws, conv)
+                assert still_hc is not None
+                assert still_hc["mode"] == "human_control"
+
                 await container_2.conversation_manager.set_mode(
-                    ctx, conv, ConversationMode.ACTIVE, actor="omar_farouk"
+                    ctx, conv, ConversationMode.CLOSED, actor="omar_farouk"
                 )
-                row_active = await _fetch_thread_row(dsn, ws, conv)
-                assert row_active is not None
-                assert row_active["mode"] == "active"
-                assert row_active["mode_updated_by"] == "omar_farouk"
+                for target in (ConversationMode.ACTIVE, ConversationMode.HUMAN_CONTROL):
+                    with pytest.raises(InvalidModeTransitionError):
+                        await container_2.conversation_manager.set_mode(
+                            ctx, conv, target, actor="omar_farouk"
+                        )
+                row_closed = await _fetch_thread_row(dsn, ws, conv)
+                assert row_closed is not None
+                assert row_closed["mode"] == "closed"
+                assert row_closed["mode_updated_by"] == "omar_farouk"
 
                 job_5, events_5, webhooks_5 = await _post_turn(
                     client_2,
@@ -976,41 +990,23 @@ async def test_live_deepseek_takeover_silence_restart_and_context_preserving_res
                     agent_id=agent_id,
                     content=turn_5,
                     tools=[],
-                    role=(
-                        "You are a customer support assistant for Dar Nour. "
-                        "Use the customer details shared earlier in this conversation "
-                        "to answer follow-up questions."
-                    ),
-                    response_format=(
-                        "Return one JSON object with confidence 0.95, citations [1], "
-                        "and a concise answer that repeats the exact details the "
-                        "customer shared earlier in this conversation."
-                    ),
                 )
                 _assert_job_completed_webhooks(
                     webhooks_5, workspace_id=ws, job_id=job_5
                 )
+                _assert_silent_turn_events(events_5, job_5)
                 assert len(mock_app.state.mock_backend.tool_calls) == tool_calls_before_silence
-                finals_5 = [
-                    event
-                    for event in events_5
-                    if event.type is EventType.MESSAGE_FINAL and event.job_id == job_5
-                ]
-                assert finals_5
-                final_text_5 = finals_5[-1].data["text"]
-                assert isinstance(final_text_5, str)
-                assert "palm street" in final_text_5.lower()
-                assert len(retriever.calls) > retriever_calls_before_silence
+                assert len(retriever.calls) == retriever_calls_before_silence
 
                 row_5 = await _fetch_thread_row(dsn, ws, conv)
                 assert row_5 is not None
-                assert row_5["mode"] == "active"
+                assert row_5["mode"] == "closed"
                 assert row_5["mode_updated_by"] == "omar_farouk"
                 assert row_5["active_sub_agent_id"] == "customer_support"
                 assert row_5["last_job_id"] == job_5
                 thread_5 = await container_2.conversation_manager.get_thread(ctx, conv)
                 assert thread_5 is not None
-                assert thread_5.mode is ConversationMode.ACTIVE
+                assert thread_5.mode is ConversationMode.CLOSED
                 assert thread_5.mode_updated_by == "omar_farouk"
                 assert thread_5.active_sub_agent_id == "customer_support"
                 assert thread_5.last_job_id == job_5
@@ -1027,7 +1023,7 @@ async def test_live_deepseek_takeover_silence_restart_and_context_preserving_res
                     turn_4,
                     turn_5,
                 ]
-                assert len([m for m in checkpoint if isinstance(m, AIMessage)]) == 2
+                assert len([m for m in checkpoint if isinstance(m, AIMessage)]) == 1
     finally:
         await _shutdown_container(container_1)
         await _shutdown_container(container_2)
@@ -1109,6 +1105,39 @@ async def test_live_handoff_assistance_requested_takeover_race_closed_and_isolat
                 assert bound_1 is not None
                 assert bound_1.conversation_id == conv
 
+                # assistance_requested -> active dismisses the flag before human takeover.
+                await container.conversation_manager.set_mode(
+                    ctx_1, conv, ConversationMode.ACTIVE
+                )
+                dismissed_row = await _fetch_thread_row(dsn, ws_1, conv)
+                assert dismissed_row is not None
+                assert dismissed_row["mode"] == "active"
+                assert dismissed_row["mode_updated_by"] is None
+
+                job_after_dismiss, events_after_dismiss, webhooks_after_dismiss = await _post_turn(
+                    client,
+                    container,
+                    mock_app,
+                    workspace_id=ws_1,
+                    conversation_id=conv,
+                    agent_id=agent_id,
+                    content="Hello",
+                    tools=[],
+                )
+                ws_1_job_ids.append(job_after_dismiss)
+                _assert_job_completed_webhooks(
+                    webhooks_after_dismiss, workspace_id=ws_1, job_id=job_after_dismiss
+                )
+                dismiss_finals = [
+                    event
+                    for event in events_after_dismiss
+                    if event.type is EventType.MESSAGE_FINAL
+                    and event.job_id == job_after_dismiss
+                ]
+                assert dismiss_finals
+                assert isinstance(dismiss_finals[-1].data["text"], str)
+
+                # Now take over into human_control; late request_assistance must not regress.
                 await container.conversation_manager.set_mode(
                     ctx_1, conv, ConversationMode.HUMAN_CONTROL, actor="omar_farouk"
                 )
@@ -1137,7 +1166,7 @@ async def test_live_handoff_assistance_requested_takeover_race_closed_and_isolat
                 ai_before_closed = len(
                     [m for m in checkpoint_before_closed if isinstance(m, AIMessage)]
                 )
-                assert ai_before_closed == 1
+                assert ai_before_closed == 2
 
                 job_closed, events_closed, webhooks_closed = await _post_turn(
                     client,
@@ -1177,48 +1206,14 @@ async def test_live_handoff_assistance_requested_takeover_race_closed_and_isolat
                     for m in checkpoint_after_closed
                 )
 
-                await container.conversation_manager.set_mode(
-                    ctx_1, conv, ConversationMode.ACTIVE, actor="omar_farouk"
-                )
-                active_row = await _fetch_thread_row(dsn, ws_1, conv)
-                assert active_row is not None
-                assert active_row["mode"] == "active"
-
-                job_reopen, events_reopen, webhooks_reopen = await _post_turn(
-                    client,
-                    container,
-                    mock_app,
-                    workspace_id=ws_1,
-                    conversation_id=conv,
-                    agent_id=agent_id,
-                    content="Hello",
-                    tools=[],
-                )
-                ws_1_job_ids.append(job_reopen)
-                _assert_job_completed_webhooks(
-                    webhooks_reopen, workspace_id=ws_1, job_id=job_reopen
-                )
-                reopen_finals = [
-                    event
-                    for event in events_reopen
-                    if event.type is EventType.MESSAGE_FINAL
-                    and event.job_id == job_reopen
-                ]
-                assert reopen_finals
-                reopen_text = reopen_finals[-1].data["text"]
-                assert isinstance(reopen_text, str) and reopen_text.strip()
-                row_reopen = await _fetch_thread_row(dsn, ws_1, conv)
-                assert row_reopen is not None
-                assert row_reopen["mode"] == "active"
-                assert row_reopen["last_job_id"] == job_reopen
-                checkpoint_after_reopen = await _checkpoint_messages(container, ws_1, conv)
-                assert any(
-                    isinstance(m, HumanMessage) and m.content == "Hello"
-                    for m in checkpoint_after_reopen
-                )
-                assert len(
-                    [m for m in checkpoint_after_reopen if isinstance(m, AIMessage)]
-                ) == ai_before_closed + 1
+                for target in (ConversationMode.ACTIVE, ConversationMode.HUMAN_CONTROL):
+                    with pytest.raises(InvalidModeTransitionError):
+                        await container.conversation_manager.set_mode(
+                            ctx_1, conv, target, actor="omar_farouk"
+                        )
+                still_closed = await _fetch_thread_row(dsn, ws_1, conv)
+                assert still_closed is not None
+                assert still_closed["mode"] == "closed"
 
                 assert await container.conversation_manager.get_thread(ctx_2, conv) is None
                 for job_id in ws_1_job_ids:
@@ -1228,13 +1223,6 @@ async def test_live_handoff_assistance_requested_takeover_race_closed_and_isolat
                         )
                         is None
                     )
-
-                await container.conversation_manager.set_mode(
-                    ctx_1, conv, ConversationMode.HUMAN_CONTROL, actor="omar_farouk"
-                )
-                human_row = await _fetch_thread_row(dsn, ws_1, conv)
-                assert human_row is not None
-                assert human_row["mode"] == "human_control"
 
                 ws_2_content = "Hello from workspace two"
                 job_ws2, events_ws2, webhooks_ws2 = await _post_turn(
@@ -1288,9 +1276,9 @@ async def test_live_handoff_assistance_requested_takeover_race_closed_and_isolat
 
                 ws_1_thread_final = await container.conversation_manager.get_thread(ctx_1, conv)
                 assert ws_1_thread_final is not None
-                assert ws_1_thread_final.mode is ConversationMode.HUMAN_CONTROL
+                assert ws_1_thread_final.mode is ConversationMode.CLOSED
                 assert ws_1_thread_final.workspace_id == ws_1
-                assert ws_1_thread_final.last_job_id == job_reopen
+                assert ws_1_thread_final.last_job_id == job_closed
                 assert ws_1_thread_final.mode_updated_by == "omar_farouk"
     finally:
         await _shutdown_container(container)

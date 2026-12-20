@@ -155,6 +155,16 @@ async def test_missing_thread_set_mode_creates_target_mode(
     assert stored.mode is ConversationMode.HUMAN_CONTROL
 
 
+@pytest.mark.asyncio
+async def test_manager_set_mode_allows_omitted_actor(
+    manager: ConversationManager, ctx: WorkspaceContext
+) -> None:
+    thread = await manager.set_mode(ctx, "conv-no-actor", ConversationMode.HUMAN_CONTROL)
+    assert thread.mode is ConversationMode.HUMAN_CONTROL
+    assert thread.mode_updated_by is None
+    assert thread.mode_updated_at is not None
+
+
 # ConversationManager
 
 

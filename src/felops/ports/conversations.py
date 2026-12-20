@@ -45,15 +45,17 @@ class ConversationRepository(Protocol):
         conversation_id: str,
         mode: ConversationMode,
         *,
-        actor: str,
+        actor: str | None = None,
         expected_modes: frozenset[ConversationMode] | None = None,
         agent_id: str | None = None,
     ) -> tuple[Thread, bool]:
         """Atomically transition the thread to ``mode``.
 
-        Returns ``(thread, changed)``.  When ``expected_modes`` is supplied and
-        the current mode is not in it, the thread is returned unchanged with
-        ``changed=False``.  Disallowed transitions raise
+        Returns ``(thread, changed)``.  ``actor`` is optional (``None`` is
+        allowed for ``{mode}``-only Backend callers; blank strings are rejected).
+        When ``expected_modes`` is supplied and the current mode is not in it,
+        the thread is returned unchanged with ``changed=False``.  Disallowed
+        transitions raise
         :class:`~felops.domain.conversation.InvalidModeTransitionError`.
 
         A missing thread is created in ``mode`` when ``expected_modes`` is
@@ -105,10 +107,10 @@ class ConversationManagerPort(Protocol):
         conversation_id: str,
         mode: ConversationMode,
         *,
-        actor: str,
+        actor: str | None = None,
         agent_id: str | None = None,
     ) -> Thread:
-        """Transition the thread to ``mode`` and return it."""
+        """Transition the thread to ``mode`` and return it (``actor`` optional)."""
 
     async def request_assistance(
         self,

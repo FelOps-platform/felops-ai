@@ -46,7 +46,8 @@ SILENT_CONVERSATION_MODES: frozenset[ConversationMode] = frozenset(
     }
 )
 
-# Current mode -> target modes it may transition to.
+# Current mode -> target modes it may transition to (one-way MVP alignment with
+# Backend contract §8: human_control may only close; closed is terminal).
 ALLOWED_MODE_TRANSITIONS: dict[ConversationMode, frozenset[ConversationMode]] = {
     ConversationMode.ACTIVE: frozenset(
         {
@@ -67,15 +68,12 @@ ALLOWED_MODE_TRANSITIONS: dict[ConversationMode, frozenset[ConversationMode]] = 
     ConversationMode.HUMAN_CONTROL: frozenset(
         {
             ConversationMode.HUMAN_CONTROL,
-            ConversationMode.ACTIVE,
             ConversationMode.CLOSED,
         }
     ),
     ConversationMode.CLOSED: frozenset(
         {
             ConversationMode.CLOSED,
-            ConversationMode.ACTIVE,
-            ConversationMode.HUMAN_CONTROL,
         }
     ),
 }

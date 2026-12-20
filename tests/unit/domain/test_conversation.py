@@ -55,8 +55,8 @@ class TestModeTransitions:
         assert ALLOWED_MODE_TRANSITIONS == {
             active: frozenset({active, assistance, human, closed}),
             assistance: frozenset({assistance, active, human, closed}),
-            human: frozenset({human, active, closed}),
-            closed: frozenset({closed, active, human}),
+            human: frozenset({human, closed}),
+            closed: frozenset({closed}),
         }
 
     @pytest.mark.parametrize(
@@ -71,11 +71,8 @@ class TestModeTransitions:
             (ConversationMode.ASSISTANCE_REQUESTED, ConversationMode.HUMAN_CONTROL),
             (ConversationMode.ASSISTANCE_REQUESTED, ConversationMode.CLOSED),
             (ConversationMode.HUMAN_CONTROL, ConversationMode.HUMAN_CONTROL),
-            (ConversationMode.HUMAN_CONTROL, ConversationMode.ACTIVE),
             (ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED),
             (ConversationMode.CLOSED, ConversationMode.CLOSED),
-            (ConversationMode.CLOSED, ConversationMode.ACTIVE),
-            (ConversationMode.CLOSED, ConversationMode.HUMAN_CONTROL),
         ],
     )
     def test_allowed_transitions(
@@ -86,11 +83,14 @@ class TestModeTransitions:
     @pytest.mark.parametrize(
         ("current", "target"),
         [
+            (ConversationMode.HUMAN_CONTROL, ConversationMode.ACTIVE),
             (ConversationMode.HUMAN_CONTROL, ConversationMode.ASSISTANCE_REQUESTED),
+            (ConversationMode.CLOSED, ConversationMode.ACTIVE),
+            (ConversationMode.CLOSED, ConversationMode.HUMAN_CONTROL),
             (ConversationMode.CLOSED, ConversationMode.ASSISTANCE_REQUESTED),
         ],
     )
-    def test_human_control_and_closed_cannot_regress_to_assistance_requested(
+    def test_human_control_and_closed_are_one_way(
         self, current: ConversationMode, target: ConversationMode
     ) -> None:
         assert validate_mode_transition(current, target) is False

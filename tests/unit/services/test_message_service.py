@@ -2064,49 +2064,43 @@ async def test_human_control_silence_preserves_history_and_resume_restores_conte
     assert bound_thread.conversation_id == "conv-hc"
     assert bound_thread.last_job_id == job1.job_id
 
-    # Switch back to active on a graph without block_predicate; verify prior takeover
-    # message is present in LLM request context and assistant reply is stored.
-    resumed_graph = build_graph(
-        checkpointer=graph.checkpointer,
-        llm=llm,
-        retriever=retriever,
-        conversation_manager=cm,
-    )
-    resumed_service = MessageService(
-        resumed_graph, event_sender=sender, conversation_manager=cm
-    )
-    await cm.set_mode(ctx, "conv-hc", ConversationMode.ACTIVE, actor="operator-1")
-    job2 = await resumed_service.submit_message(
+    # One-way MVP contract §8: human_control cannot return to active; thread stays silent.
+    from felops.domain.conversation import InvalidModeTransitionError
+
+    with pytest.raises(InvalidModeTransitionError):
+        await cm.set_mode(ctx, "conv-hc", ConversationMode.ACTIVE, actor="operator-1")
+    hc_thread = await cm.get_thread(ctx, "conv-hc")
+    assert hc_thread is not None
+    assert hc_thread.mode is ConversationMode.HUMAN_CONTROL
+
+    # Transitioning human_control -> closed succeeds and stays silent.
+    closed_thread = await cm.set_mode(ctx, "conv-hc", ConversationMode.CLOSED)
+    assert closed_thread.mode is ConversationMode.CLOSED
+    assert closed_thread.mode_updated_by is None
+    job2 = await service.submit_message(
         _make_command(
             conversation_id="conv-hc",
             idempotency_key="hc-2",
             content="How much does standard delivery cost?",
         )
     )
-    await _drain_tasks(resumed_service)
+    await _drain_tasks(service)
 
     assert job2.status is JobStatus.DONE
-    assert len(llm.requests) == 1
-    llm_messages = llm.requests[0].messages  # type: ignore[attr-defined]
-    assert any("My order #1042 arrived damaged" in m.content for m in llm_messages)
-    assert any("How much does standard delivery cost?" in m.content for m in llm_messages)
-
-    resumed_snapshot = await resumed_graph.aget_state(thread_cfg)
+    assert llm.requests == []
+    assert retriever.calls == []
+    hc_snapshot = await graph.aget_state(thread_cfg)
     assert [
-        m.content for m in resumed_snapshot.values["messages"] if isinstance(m, HumanMessage)
+        m.content for m in hc_snapshot.values["messages"] if isinstance(m, HumanMessage)
     ] == [
         "My order #1042 arrived damaged",
         "How much does standard delivery cost?",
     ]
-    ai_after_resume = [
-        m for m in resumed_snapshot.values["messages"] if isinstance(m, AIMessage)
-    ]
-    assert len(ai_after_resume) == 1
-    assert ai_after_resume[0].content == "Standard delivery costs AED 25."
-    bound_after_resume = await cm.get_thread_for_job(ctx, job2.job_id)
-    assert bound_after_resume is not None
-    assert bound_after_resume.conversation_id == "conv-hc"
-    assert bound_after_resume.last_job_id == job2.job_id
+    assert not any(isinstance(m, AIMessage) for m in hc_snapshot.values["messages"])
+    bound_after_close = await cm.get_thread_for_job(ctx, job2.job_id)
+    assert bound_after_close is not None
+    assert bound_after_close.conversation_id == "conv-hc"
+    assert bound_after_close.last_job_id == job2.job_id
 
 
 @pytest.mark.asyncio
@@ -2223,10 +2217,24 @@ async def test_closed_mode_silences_and_reopens_cleanly() -> None:
     ] == ["Is my return still valid?"]
     assert not any(isinstance(m, AIMessage) for m in snapshot_closed.values["messages"])
 
-    await cm.set_mode(ctx, "conv-closed", ConversationMode.ACTIVE, actor="operator-1")
+    # One-way MVP contract §8: closed is terminal (cannot return to active or human_control).
+    from felops.domain.conversation import InvalidModeTransitionError
+
+    for target in (ConversationMode.ACTIVE, ConversationMode.HUMAN_CONTROL):
+        with pytest.raises(InvalidModeTransitionError):
+            await cm.set_mode(ctx, "conv-closed", target, actor="operator-1")
+    still_closed = await cm.get_thread(ctx, "conv-closed")
+    assert still_closed is not None
+    assert still_closed.mode is ConversationMode.CLOSED
+
+    # ASSISTANCE_REQUESTED can still dismiss back to ACTIVE before human takeover.
+    await cm.request_assistance(ctx, "conv-dismiss", actor="system")
+    dismissed = await cm.set_mode(ctx, "conv-dismiss", ConversationMode.ACTIVE)
+    assert dismissed.mode is ConversationMode.ACTIVE
+    assert dismissed.mode_updated_by is None
     job2 = await service.submit_message(
         _make_command(
-            conversation_id="conv-closed",
+            conversation_id="conv-dismiss",
             idempotency_key="closed-2",
             content="What is your return policy?",
         )
@@ -2235,17 +2243,14 @@ async def test_closed_mode_silences_and_reopens_cleanly() -> None:
 
     assert job2.status is JobStatus.DONE
     assert len(llm.requests) == 1
-    bound_reopened = await cm.get_thread_for_job(ctx, job2.job_id)
-    assert bound_reopened is not None
-    assert bound_reopened.conversation_id == "conv-closed"
-    assert bound_reopened.last_job_id == job2.job_id
-    snapshot_reopened = await graph.aget_state(thread_cfg)
+    bound_dismissed = await cm.get_thread_for_job(ctx, job2.job_id)
+    assert bound_dismissed is not None
+    assert bound_dismissed.conversation_id == "conv-dismiss"
+    assert bound_dismissed.last_job_id == job2.job_id
+    snapshot_reopened = await graph.aget_state(make_thread_config("ws-1", "conv-dismiss"))
     assert [
         m.content for m in snapshot_reopened.values["messages"] if isinstance(m, HumanMessage)
-    ] == [
-        "Is my return still valid?",
-        "What is your return policy?",
-    ]
+    ] == ["What is your return policy?"]
     assert (
         len([m for m in snapshot_reopened.values["messages"] if isinstance(m, AIMessage)])
         == 1

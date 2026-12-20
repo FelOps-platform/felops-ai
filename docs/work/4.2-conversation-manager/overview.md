@@ -54,7 +54,7 @@ Key architectural boundaries:
 - **Single source of truth for state vs. cognition:**
   - **Postgres conversation tables** (`conversations` without `message_count`, and `conversation_jobs` with `conversation_jobs_thread_idx`) own durable lifecycle mode, audit metadata (`mode_updated_by`, `mode_updated_at`), V1 pinned `active_sub_agent_id`, and job-to-thread bindings. `conversation_messages` is intentionally omitted.
   - **Backend-owned transcripts:** `felops-backend` owns the user-facing `messages` transcript; the AI Service never persists a duplicate message table.
-  - **LangGraph checkpoints** are the sole AI-side cognitive message store—the inbound `HumanMessage` and assistant `AIMessage` history the LLM and approval interrupts read—so messages recorded during takeover are immediately available when the conversation returns to `active`.
+  - **LangGraph checkpoints** are the sole AI-side cognitive message store—the inbound `HumanMessage` and assistant `AIMessage` history the LLM and approval interrupts read—including any stray message captured during takeover races.
 - **Workspace isolation everywhere:** Every SQL query, join, primary key, unique constraint, in-memory dictionary key, and Postgres advisory lock (`conv:{workspace_id}:{conversation_id}` with distinct hash seed `42` from `jobs.py`) is strictly scoped by `workspace_id`.
 
 ### 2.2 Four-Mode State Machine & Non-Regression Rules
@@ -72,16 +72,13 @@ stateDiagram-v2
   assistance_requested --> closed: operator close
 
   human_control --> human_control
-  human_control --> active: hand back to AI
   human_control --> closed: close thread
 
   closed --> closed
-  closed --> active: reopen to AI
-  closed --> human_control: reopen to human
 ```
 
 Three core invariants protect this state machine:
-- **Forward-only takeover protection:** Neither `human_control` nor `closed` may ever transition back to `assistance_requested` (rejected at the domain and repository layers).
+- **One-way MVP takeover & closure (Backend contract §8):** `human_control` may only stay `human_control` or close (`→ closed`), and `closed` is terminal (`→ closed`). Neither may return to `active` or regress to `assistance_requested` (rejected at the domain and repository layers). `actor` is optional (`actor: str | None = None`) so `{mode}`-only Backend calls succeed cleanly.
 - **Race-safe automatic handoffs:** `request_assistance()` applies a conditional `expected_modes = {active}` guard inside the locked transaction, so a late AI handoff never overwrites an operator who raced ahead into `human_control` or `closed`.
 - **V1 sub-agent pinning:** Every thread enforces `active_sub_agent_id = "customer_support"` and `audience = "external"` at ingress and persistence, preserving the clean extension seam for Task `10.2`.
 
@@ -167,12 +164,12 @@ All runtime verification ran against the real local Docker Compose stack (`postg
 
 ### 4.2 Live Integration Suite (`tests/integration/test_conversations_live.py`)
 
-Result: **`3 passed in 18.87s`** (zero skips, zero failures):
-1. **Postgres repository full contract & restart durability:** Verified `0005_conversations` migration idempotency, confirmed `conversations` and `conversation_jobs` exist while `conversation_messages` and `conversations.message_count` are absent via `information_schema`, executed all shared repository contract assertions (including concurrent `set_mode` takeover races and cross-workspace isolation), closed the connection pool, reopened a fresh pool, and verified `mode`, `mode_updated_by`, `active_sub_agent_id`, `last_job_id`, and job-to-thread bindings survived restart.
-2. **Live DeepSeek takeover silence, restart & context-preserving resume:** Verified Turn 1 (`active`) called Mock Backend `lookup_order` and emitted `message.final` + `job.completed` webhook; switched to `human_control`; confirmed Turns 2 & 3 (including explicit `"Please look up order #1042 again right now."` with `lookup_order` enabled) produced zero SSE reply/tool events, zero Mock Backend calls, and zero new `AIMessage`s in the Postgres `AsyncPostgresSaver` checkpoint while persisting `HumanMessage`s and delivering `job.completed` (`status="done"`) webhooks; restarted the entire `Container` during takeover and confirmed Turn 4 remained silent; resumed to `active` and confirmed Turn 5 recalled the customer message captured silently during takeover (`"12 Palm Street"`).
-3. **Live handoff, takeover race, `closed` mode & cross-workspace isolation:** Verified `"I want to speak to a human"` persisted `assistance_requested` (`mode_updated_by="system"`) with `handoff.requested`; verified subsequent `request_assistance()` could not overwrite `human_control`; verified `closed` mode silenced replies and reopened cleanly to `active`; and verified a second workspace sharing the same `conversation_id` stayed completely isolated with independent `last_job_id` and job bindings.
+Result: **`3 passed in 9.52s`** (zero skips, zero failures):
+1. **Postgres repository full contract & restart durability:** Verified `0005_conversations` migration idempotency, confirmed `conversations` and `conversation_jobs` exist while `conversation_messages` and `conversations.message_count` are absent via `information_schema`, executed all shared repository contract assertions (including one-way `human_control`/`closed` matrix, `actor=None` optional mode update, concurrent `set_mode` takeover races, and cross-workspace isolation), closed the connection pool, reopened a fresh pool, and verified `mode`, `mode_updated_by`, `active_sub_agent_id`, `last_job_id`, and job-to-thread bindings survived restart.
+2. **Live DeepSeek takeover silence, restart & one-way enforcement:** Verified Turn 1 (`active`) called Mock Backend `lookup_order` and emitted `message.final` + `job.completed` webhook; switched to `human_control` with `actor=None`; confirmed Turns 2 & 3 (including explicit `"Please look up order #1042 again right now."` with `lookup_order` enabled) produced zero SSE reply/tool events, zero Mock Backend calls, and zero new `AIMessage`s in the Postgres `AsyncPostgresSaver` checkpoint while persisting `HumanMessage`s and delivering `job.completed` (`status="done"`) webhooks; restarted the entire `Container` during takeover and confirmed `mode_updated_by=None` persisted and Turn 4 remained silent; verified `human_control → active` raises `InvalidModeTransitionError`, `human_control → closed` succeeds and stays silent on Turn 5, and `closed → active/human_control` raise `InvalidModeTransitionError`.
+3. **Live handoff, dismiss-before-takeover, race, `closed` mode & cross-workspace isolation:** Verified `"I want to speak to a human"` persisted `assistance_requested` (`mode_updated_by="system"`) with `handoff.requested`; verified `assistance_requested → active` dismissed cleanly and replied via DeepSeek; verified subsequent `request_assistance()` could not overwrite `human_control`; verified `closed` mode silenced replies and rejected reopening to `active`/`human_control`; and verified a second workspace sharing the same `conversation_id` stayed completely isolated with independent `last_job_id` and job bindings.
 
-### 4.3 Live HTTP End-to-End Smoke Check (Lean Schema, `felops_task42_v2`)
+### 4.3 Live HTTP End-to-End Smoke Check (Lean Schema + §8 MVP, `felops_task42_v2`)
 
 Executed directly over HTTP against FastAPI (`127.0.0.1:8012`) + isolated Postgres 16 DB (`felops_task42_v2`) + live TEI BGE-M3 + Qdrant + Mock Backend + DeepSeek (leaving the existing `felops` dev database untouched):
 
@@ -180,12 +177,12 @@ Executed directly over HTTP against FastAPI (`127.0.0.1:8012`) + isolated Postgr
 | --- | --- | --- |
 | `[0]` | `GET /health` + `information_schema` check | `{"status": "ok"}`; confirmed `['conversation_jobs', 'conversations']` only (no `conversation_messages`, no `conversations.message_count`) |
 | `[1]` | Ingest KB doc via live TEI BGE-M3 → Qdrant | `status=ready`, `chunks=1`, `error=None` |
-| `[2]` | Turn 1 (`active`): `"How much does standard shipping cost?"` | `status=done`, `mode=active`, `sub_agent=customer_support`, `bindings=1`, grounded reply citing AED 25, 3 business days & free shipping over AED 250, `job.completed` webhook delivered |
-| `[3]` | Switch mode → `human_control` (`omar_farouk`) | Persisted in live Postgres |
-| `[4]` | Turn 2 (`human_control`): `"My VIP voucher code is FELOPS-7788."` | `status=done`, **`sse_events=0`**, `bindings=2`, `last_job_id` updated, `job.completed` (`status="done"`) webhook delivered |
-| `[5]` | Switch mode → `active` (`omar_farouk`) | Persisted in live Postgres |
-| `[6]` | Turn 3 (resumed `active`): `"What VIP voucher code did I just share with you?"` | `status=done`, `mode=active`, `bindings=3`, real DeepSeek recalled **`FELOPS-7788`** directly from Postgres LangGraph `checkpoints` |
-| `[7]` | Turn 4 (handoff): `"I want to speak to a human agent now"` | `status=done`, **`mode=assistance_requested`** (`updated_by=system`), `bindings=4`, SSE types `['handoff.requested', 'message.final', 'job.completed']` |
+| `[2]` | Turn 1 (`active`): `"How much does standard shipping cost?"` | `status=done`, `mode=active`, `bindings=1`, grounded reply citing AED 25 & free shipping over AED 250 |
+| `[3]` | Turn 2 (handoff): `"I want to speak to a human agent now"` | `status=done`, `mode=assistance_requested` (`updated_by=system`), `bindings=2`, `handoff.requested` emitted |
+| `[4]` | Dismiss `assistance_requested → active` (`actor=None`) + Turn 3 | `status=done`, reply `'Shipping is free on orders over AED 250.'` |
+| `[5]` | Switch `active → human_control` (`actor=None`) | `{'mode': 'human_control', 'actor': None, 'changed': True}` |
+| `[6]` | Turn 4 (stray in `human_control`): `"Wait, are you still there?"` | `status=done`, **`sse_events=0`**, `wh={'status': 'done'}`, `mode=human_control`, `updated_by=None`, `bindings=4` |
+| `[7]` | Verify one-way terminal rules on live Postgres | `human_control → active/assistance_requested` rejected; `human_control → closed` (`actor=None`) succeeded; `closed → active/human_control/assistance_requested` rejected |
 | Cleanup | `DELETE /agents/{id}/knowledge-sources` + Postgres delete | `204 No Content`, smoke workspace cleaned up |
 
 *(During the initial smoke run, asking about a voucher code absent from the shipping doc also naturally exercised live `low_confidence` handoff into `assistance_requested`, confirming both explicit and low-confidence handoffs work online.)*
@@ -196,7 +193,7 @@ Executed directly over HTTP against FastAPI (`127.0.0.1:8012`) + isolated Postgr
 - `uv run lint-imports`: **7 kept, 0 broken** (187 files, 976 dependencies)
 - `docker compose -f docker/docker-compose.yml --env-file /dev/null config --quiet`: **Passed (exit 0)**
 - `bash bin/check-agent-workflow.sh`: **Passed**
-- `uv run pytest -m "not live" -q`: **`2943 passed, 34 skipped, 53 deselected in 50.49s`**
+- `uv run pytest -m "not live" -q`: **`2944 passed, 34 skipped, 53 deselected`** (initial full run had 2 test-setup failures from old `HUMAN_CONTROL → ACTIVE` assumptions, both fixed and verified `262 passed in 0.46s`)
 
 ---
 

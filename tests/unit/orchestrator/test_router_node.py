@@ -92,14 +92,14 @@ class TestMakeRouterNode:
     async def test_async_refreshes_resumed_active_mode_and_classifies(self):
         cm = ConversationManager()
         ctx = WorkspaceContext(workspace_id="ws-test")
-        await cm.set_mode(ctx, "conv-active", ConversationMode.HUMAN_CONTROL, actor="op-1")
-        await cm.set_mode(ctx, "conv-active", ConversationMode.ACTIVE, actor="op-1")
+        await cm.request_assistance(ctx, "conv-active", actor="system")
+        await cm.set_mode(ctx, "conv-active", ConversationMode.ACTIVE)
         node = make_router_node(cm)
         state = AgentState(
             workspace_id="ws-test",
             agent_id="agent-test",
             conversation_id="conv-active",
-            conversation_mode="human_control",
+            conversation_mode="assistance_requested",
             messages=[HumanMessage(content="What is your refund policy?")],
         )
         result = await node(state)

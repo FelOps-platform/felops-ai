@@ -149,12 +149,12 @@ class InMemoryConversationRepository:
         conversation_id: str,
         mode: ConversationMode,
         *,
-        actor: str,
+        actor: str | None = None,
         expected_modes: frozenset[ConversationMode] | None = None,
         agent_id: str | None = None,
     ) -> tuple[Thread, bool]:
         clean_conv = _clean_required(conversation_id, "conversation_id")
-        clean_actor = _clean_required(actor, "actor")
+        clean_actor = _clean_optional(actor, "actor")
         clean_agent = _clean_optional(agent_id, "agent_id")
         target = ConversationMode(mode)
         expected = (
@@ -285,11 +285,11 @@ class ConversationManager:
         conversation_id: str,
         mode: ConversationMode,
         *,
-        actor: str,
+        actor: str | None = None,
         agent_id: str | None = None,
     ) -> Thread:
         clean_conv = _clean_required(conversation_id, "conversation_id")
-        clean_actor = _clean_required(actor, "actor")
+        clean_actor = _clean_optional(actor, "actor")
         clean_agent = _clean_optional(agent_id, "agent_id")
         thread, _ = await self._repo.set_mode(
             ctx,

@@ -160,8 +160,10 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   V1 pinned `active_sub_agent_id="customer_support"`, `audience="external"`) and job-to-thread bindings.
   `conversation_messages` is intentionally omitted: `felops-backend` owns the user-facing `messages`
   transcript and LangGraph `checkpoints` is the sole AI-side cognitive message store.
-  `ALLOWED_MODE_TRANSITIONS` prevents `human_control` and `closed` from regressing to
-  `assistance_requested`, and `request_assistance()` uses conditional `expected_modes={ACTIVE}` under
+  `ALLOWED_MODE_TRANSITIONS` aligns with Backend contract §8 for MVP: `human_control` may only stay
+  `human_control` or close (`→ closed`), `closed` is terminal (`→ closed`), neither may regress to
+  `assistance_requested`, and `set_mode(..., actor=None)` accepts `{mode}`-only Backend calls.
+  `request_assistance()` uses conditional `expected_modes={ACTIVE}` under
   a distinct `conv:`-prefixed (seed `42`) Postgres transaction advisory lock
   (`InMemoryConversationRepository` has contract parity with upfront validation and ref-counted
   locks). `guardrails_in` skips `block_predicate` for silent modes (`human_control`, `closed`),
@@ -180,8 +182,8 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   ([`deps.py`](../src/felops/api/deps.py)) exposes the port without importing Postgres vendors
   (`POST .../mode` belongs to Task `4.3`). Live-verified against Postgres 16 (`felops_task42_v2`),
   Qdrant, TEI BGE-M3, Mock Backend webhooks, and DeepSeek (`tests/integration/test_conversations_live.py`
-  3/3 passed in 13.27s; live HTTP smoke check passed 100%; `lint-imports` 7/7 kept across 187 files
-  and 976 dependencies; offline CI suite `2943 passed, 34 skipped, 53 deselected`).
+  3/3 passed in 9.52s; live HTTP §8 MVP smoke check passed 100%; `lint-imports` 7/7 kept across 187
+  files and 976 dependencies; offline CI suite `2944 passed, 34 skipped, 53 deselected`).
 - **Wiring** ([`container.py`](../src/felops/app/container.py), [`main.py`](../src/felops/api/main.py)):
   the file prompt store when the prompts root exists, LiteLLM when a real key and provider are set,
   TEI embeddings and Qdrant when their URLs are set, `PostgresPool` (`Container.postgres`) and
