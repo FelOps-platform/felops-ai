@@ -22,7 +22,7 @@ from pydantic import ValidationError
 from felops.domain._freeze import unfreeze_value
 from felops.domain.agent import AgentRef, HandoffReason
 from felops.domain.plan import Plan, PlanStep
-from felops.domain.prompts import format_agent_instructions, render_wizard_block
+from felops.domain.prompts import format_agent_instructions, render_slots, render_wizard_block
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentState
 from felops.domain.tools import ProposedToolCall, ToolCall, ToolSpec, render_template
@@ -1091,25 +1091,66 @@ def make_reasoner_node(
         )
         wizard_block = ""
         wizard_version: str | None = None
+        used_wizard_template = False
         if state.agent_config is not None:
             wizard_template, wizard_version = _resolve_optional_prompt(
                 prompt_store, state.sub_agent_id, "wizard_block"
             )
-            wizard_block = (
-                render_wizard_block(wizard_template, state.agent_config)
-                if wizard_template
-                else format_agent_instructions(state.agent_config)
+            if wizard_template:
+                wizard_block = render_wizard_block(wizard_template, state.agent_config)
+                used_wizard_template = bool(wizard_block)
+            else:
+                wizard_block = format_agent_instructions(state.agent_config)
+        tool_block_rendered = ""
+        tool_block_version: str | None = None
+        if (
+            can_call_tools
+            and effective_specs
+            and active_plan_tool_step is None
+            and not clarification_only
+        ):
+            raw_tool_block, candidate_tool_version = _resolve_optional_prompt(
+                prompt_store, state.sub_agent_id, "tool_block"
             )
+            if raw_tool_block:
+                tool_ids = ", ".join(spec.tool_id for spec in effective_specs)
+                rendered = render_slots(
+                    raw_tool_block, {"tool_ids": tool_ids}, label="tool_block"
+                )
+                if rendered:
+                    tool_block_rendered = rendered
+                    tool_block_version = candidate_tool_version
+
+        base_versions: dict[str, str] = {}
+        if default_version:
+            base_versions["default"] = default_version
+        if persona_version:
+            base_versions["persona"] = persona_version
+        if used_wizard_template and wizard_version:
+            base_versions["wizard_block"] = wizard_version
+
+        tool_block_state = {"used": False}
+
+        def _with_prompt_versions(update: dict[str, Any]) -> dict[str, Any]:
+            resolved = dict(base_versions)
+            if tool_block_state["used"] and tool_block_version:
+                resolved["tool_block"] = tool_block_version
+            if not resolved:
+                return update
+            return {**update, "prompt_versions": {**state.prompt_versions, **resolved}}
+
         logger.debug(
-            "reasoner prompts resolved: default=%s persona=%s wizard_block=%s",
+            "reasoner prompts resolved: default=%s persona=%s wizard_block=%s tool_block=%s",
             default_version,
             persona_version,
-            wizard_version,
+            wizard_version if used_wizard_template else None,
+            tool_block_version,
         )
 
         stream_state = {"sent_delta": False}
 
         async def _run_once(*, include_tools: bool) -> dict[str, Any]:
+            tool_block_state["used"] = False
             prompt_sections = [base_rules]
             if persona:
                 prompt_sections.append(persona)
@@ -1127,7 +1168,11 @@ def make_reasoner_node(
                 )
             else:
                 if include_tools:
-                    prompt_sections.append(_format_tool_use_instruction(effective_specs))
+                    if tool_block_rendered:
+                        prompt_sections.append(tool_block_rendered)
+                        tool_block_state["used"] = True
+                    else:
+                        prompt_sections.append(_format_tool_use_instruction(effective_specs))
                 elif tool_registry is not None and not has_succeeded_tool:
                     prompt_sections.append(_NO_LIVE_TOOLS_INSTRUCTION)
                 prompt_sections.append(
@@ -1304,7 +1349,8 @@ def make_reasoner_node(
                     getattr(exc, "code", None),
                 )
                 assert state.plan is not None
-                return _plan_step_failed_update(state.plan)
+                tool_block_state["used"] = False
+                return _with_prompt_versions(_plan_step_failed_update(state.plan))
             if stream_state["sent_delta"]:
                 raise
             try:
@@ -1323,14 +1369,19 @@ def make_reasoner_node(
                 result = None
 
         if result is None:
+            tool_block_state["used"] = False
             if has_succeeded_tool:
-                return _fallback_after_succeeded_tools(
-                    executed_calls,
-                    tool_registry,
-                    state.locale,
-                    clear_proposal=clear_proposal,
+                return _with_prompt_versions(
+                    _fallback_after_succeeded_tools(
+                        executed_calls,
+                        tool_registry,
+                        state.locale,
+                        clear_proposal=clear_proposal,
+                    )
                 )
-            return _no_answer(task_decline=False, clear_proposal=clear_proposal)
+            return _with_prompt_versions(
+                _no_answer(task_decline=False, clear_proposal=clear_proposal)
+            )
 
         if active_plan_tool_step is not None:
             if (
@@ -1338,10 +1389,11 @@ def make_reasoner_node(
                 and result.get("needs_clarification") is not True
             ):
                 assert state.plan is not None
-                return _plan_step_failed_update(state.plan)
+                tool_block_state["used"] = False
+                return _with_prompt_versions(_plan_step_failed_update(state.plan))
             if result.get("needs_clarification") is True:
-                return {**result, "plan_started_at": None}
-        return result
+                return _with_prompt_versions({**result, "plan_started_at": None})
+        return _with_prompt_versions(result)
 
     return reasoner_node
 

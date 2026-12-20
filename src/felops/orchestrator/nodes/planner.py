@@ -416,20 +416,34 @@ async def _handle_initial_entry(
         logger.warning("planner failed with %s", type(exc).__name__)
         return _low_confidence_no_plan()
 
+    result_versions = dict(result.prompt_versions)
+    if not result_versions and result.prompt_version:
+        result_versions["planner"] = result.prompt_version
+    merged_versions = (
+        {**state.prompt_versions, **result_versions}
+        if result_versions
+        else None
+    )
+
+    def _with_versions(update: dict[str, Any]) -> dict[str, Any]:
+        if merged_versions is not None:
+            return {**update, "prompt_versions": merged_versions}
+        return update
+
     if result.rejection_reason == "out_of_effective_set":
-        return {
+        return _with_versions({
             **_empty_no_plan(),
             "policy_decision": Decision(
                 decision=PolicyDecision.DENY,
                 reason="out_of_effective_set",
             ),
-        }
+        })
     if result.rejection_reason is not None:
         logger.warning("planner rejected plan: reason=%s", result.rejection_reason)
-        return _low_confidence_no_plan()
+        return _with_versions(_low_confidence_no_plan())
 
     if not result.plan.steps:
-        return _empty_no_plan()
+        return _with_versions(_empty_no_plan())
 
     live_effective_ids = _non_deprecated_effective_ids(tool_registry, state)
     validation_err, bounded_steps = _validate_bounded_steps(
@@ -440,18 +454,18 @@ async def _handle_initial_entry(
         tool_registry=tool_registry,
     )
     if validation_err == "out_of_effective_set":
-        return {
+        return _with_versions({
             **_empty_no_plan(),
             "policy_decision": Decision(
                 decision=PolicyDecision.DENY,
                 reason="out_of_effective_set",
             ),
-        }
+        })
     if validation_err is not None:
         logger.warning("planner node rejected bounded steps: %s", validation_err)
-        return _low_confidence_no_plan()
+        return _with_versions(_low_confidence_no_plan())
     if not bounded_steps:
-        return _empty_no_plan()
+        return _with_versions(_empty_no_plan())
 
     initial_plan = Plan(steps=bounded_steps, cursor=0)
     plan_created_event = TraceEvent(
@@ -465,17 +479,20 @@ async def _handle_initial_entry(
         for key, value in _sanitize_step_args(result.step_arguments).items()
         if key in kept_ids
     }
+    initial_updates: dict[str, Any] = {
+        "plan_step_args": step_args,
+        "plan_started_at": started_at,
+        "plan_elapsed_seconds": 0.0,
+    }
+    if merged_versions is not None:
+        initial_updates["prompt_versions"] = merged_versions
     return _dispatch_step(
         state,
         initial_plan,
         step_args,
         tool_registry=tool_registry,
         has_retriever=has_retriever,
-        initial_updates={
-            "plan_step_args": step_args,
-            "plan_started_at": started_at,
-            "plan_elapsed_seconds": 0.0,
-        },
+        initial_updates=initial_updates,
         extra_trace=[plan_created_event],
     )
 

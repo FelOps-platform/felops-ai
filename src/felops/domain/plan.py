@@ -143,6 +143,7 @@ class PlanResult(BaseModel, frozen=True):
     step_arguments: dict[str, dict[str, Any]] = Field(default_factory=dict)
     rejection_reason: PlanRejectionReason | None = None
     prompt_version: str | None = None
+    prompt_versions: dict[str, str] = Field(default_factory=dict)
 
 
 __all__ = [

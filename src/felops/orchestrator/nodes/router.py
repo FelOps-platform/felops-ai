@@ -27,13 +27,18 @@ Import rule: only felops.domain and felops.ports are imported here.
 
 from __future__ import annotations
 
+import logging
 import re
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
 
 from felops.domain.agent import HandoffReason
 from felops.domain.state import AgentState
 from felops.orchestrator.nodes._message_utils import latest_human_text
+from felops.ports.prompts import PromptNotFound, PromptStore
+
+logger = logging.getLogger(__name__)
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
@@ -288,7 +293,20 @@ def _looks_like_question(text: str) -> bool:
     return _starts_with_any(text, _LEADING_QUESTION_TERMS)
 
 
-def router(state: AgentState) -> dict[str, Any]:
+def _resolve_router_version(
+    prompt_store: PromptStore | None, sub_agent_id: str | None
+) -> str | None:
+    if prompt_store is None:
+        return None
+    try:
+        resolved = prompt_store.resolve("router", sub_agent_id)
+    except PromptNotFound:
+        logger.debug("router prompt missing: router")
+        return None
+    return resolved.version if resolved.template.strip() else None
+
+
+def _classify_route(state: AgentState) -> dict[str, Any]:
     """Classify the latest human turn into a graph route."""
     if state.conversation_mode == "human_control":
         return {"route": "human_control"}
@@ -315,3 +333,27 @@ def router(state: AgentState) -> dict[str, Any]:
         return {"route": "greeting"}
 
     return {"route": "question"}
+
+
+def make_router_node(
+    prompt_store: PromptStore | None = None,
+) -> Callable[[AgentState], dict[str, Any]]:
+    """Create a deterministic router node that resolves ``router`` prompt version.
+
+    Routing remains rule-based until Task 4.7; the recorded ``router`` hash tracks
+    template resolution by ``sub_agent_id`` rather than active LLM usage.
+    """
+
+    def router_node(state: AgentState) -> dict[str, Any]:
+        update = _classify_route(state)
+        if update["route"] == "human_control":
+            return update
+        version = _resolve_router_version(prompt_store, state.sub_agent_id)
+        if version is not None:
+            update["prompt_versions"] = {**state.prompt_versions, "router": version}
+        return update
+
+    return router_node
+
+
+router = make_router_node()

@@ -20,6 +20,7 @@ Import rule: only ``felops.domain`` and ``felops.ports`` (plus ``langchain_core`
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -34,6 +35,9 @@ from felops.orchestrator.nodes._message_utils import (
     is_arabic_conversation,
     latest_human_text,
 )
+from felops.ports.prompts import PromptNotFound, PromptStore
+
+logger = logging.getLogger(__name__)
 
 # P0 canned reply — preserved when LLM is not configured and no draft/fallback applies.
 CANNED_REPLY = "I received your message. (stub reply — LLM not wired yet)"
@@ -272,11 +276,29 @@ def _select_reply(
     return _localized("low_confidence", is_arabic=is_arabic), []
 
 
+def _resolve_responder_version(
+    prompt_store: PromptStore | None, sub_agent_id: str | None
+) -> str | None:
+    if prompt_store is None:
+        return None
+    try:
+        resolved = prompt_store.resolve("responder", sub_agent_id)
+    except PromptNotFound:
+        logger.debug("responder prompt missing: responder")
+        return None
+    return resolved.version if resolved.template.strip() else None
+
+
 def make_responder_node(
     *,
     llm_configured: bool = False,
+    prompt_store: PromptStore | None = None,
 ) -> Callable[[AgentState], dict[str, Any]]:
-    """Create a responder node with P0 stub or P1 fallback behavior."""
+    """Create a responder node with P0 stub or P1 fallback behavior.
+
+    Response selection remains deterministic; the recorded ``responder`` hash tracks
+    template resolution by ``sub_agent_id`` rather than active LLM synthesis.
+    """
 
     def responder_node(state: AgentState) -> dict[str, Any]:
         """Append a finalized AIMessage and record trace events.
@@ -329,11 +351,25 @@ def make_responder_node(
             )
         )
 
-        return {
+        update: dict[str, Any] = {
             "messages": [reply],
             "execution_trace": trace_events,
             "handoff": handoff,
         }
+        version = _resolve_responder_version(prompt_store, state.sub_agent_id)
+        merged_versions = dict(state.prompt_versions)
+        if version is not None:
+            merged_versions["responder"] = version
+            update["prompt_versions"] = merged_versions
+        if merged_versions:
+            update["prompt_version_history"] = [
+                {
+                    "message_id": message_id,
+                    "sub_agent_id": state.sub_agent_id,
+                    "versions": merged_versions,
+                }
+            ]
+        return update
 
     return responder_node
 

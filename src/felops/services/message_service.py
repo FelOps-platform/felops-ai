@@ -319,6 +319,7 @@ async def run_graph_job(
     buffered_approval_events: list[TraceEvent] = []
     pending_approval_webhook: EventEnvelope | None = None
     pending_terminal_webhook: EventEnvelope | None = None
+    latest_prompt_versions: dict[str, str] = {}
 
     async def _flush_buffered() -> None:
         nonlocal final_published, pending_approval_webhook
@@ -395,6 +396,12 @@ async def run_graph_job(
             if mode == "updates":
                 if not isinstance(payload, dict):
                     continue
+                for node_name, node_output in payload.items():
+                    if node_name == "__interrupt__" or not isinstance(node_output, dict):
+                        continue
+                    versions = node_output.get("prompt_versions")
+                    if isinstance(versions, dict) and versions:
+                        latest_prompt_versions = dict(versions)
                 trace_events, has_approval_required = _collect_update_trace_events(payload)
                 if payload.get("__interrupt__"):
                     approval_id = _extract_approval_id_from_interrupts(
@@ -496,7 +503,12 @@ async def run_graph_job(
             )
             await _send_webhook(event_sender, pending_terminal_webhook)
             pending_terminal_webhook = None
-        logger.info("Job %s completed with status=%s.", job.job_id, job.status.value)
+        logger.info(
+            "Job %s completed with status=%s prompt_versions=%s.",
+            job.job_id,
+            job.status.value,
+            latest_prompt_versions,
+        )
     except asyncio.CancelledError:
         if (
             job.status in {JobStatus.DONE, JobStatus.FAILED}
