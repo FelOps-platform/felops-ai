@@ -211,10 +211,14 @@ async def _cleanup_workspaces(dsn: str, workspace_ids: Sequence[str]) -> None:
     try:
         await pool.open()
         async with pool.connection() as conn, conn.cursor() as cur:
-            try:
-                await cur.execute("DELETE FROM jobs WHERE workspace_id = ANY(%s)", (unique_ws,))
-            except psycopg.errors.UndefinedTable:
-                pass
+            for table in ("jobs", "idempotency_ledger"):
+                try:
+                    await cur.execute(
+                        f"DELETE FROM {table} WHERE workspace_id = ANY(%s)",
+                        (unique_ws,),
+                    )
+                except psycopg.errors.UndefinedTable:
+                    pass
             for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
                 for ws in unique_ws:
                     try:

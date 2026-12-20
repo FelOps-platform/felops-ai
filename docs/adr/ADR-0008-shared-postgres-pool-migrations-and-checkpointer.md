@@ -20,7 +20,7 @@ Without one shared Postgres driver, connection pool lifecycle, and migration con
   - `row_factory=dict_row` provides consistent named-column row access across adapters.
   - Pool bounds (`min_size`, `max_size`, `connect_timeout`, `pool_timeout`, `max_idle`, `max_lifetime`) and URL scheme validation fail fast before opening sockets, and the redacted DSN exposes no password in `repr()`, logs, or exceptions.
   - In FastAPI `lifespan`, register `postgres.close` **first** on `AsyncExitStack` so LIFO teardown runs `message_service.shutdown()` (cancelling and awaiting in-flight graph tasks) strictly **before** closing the Postgres pool.
-- **Lightweight forward-only SQL migrations + LangGraph-owned `setup()`:** Track FelOps-owned tables (`jobs`, `idempotency_ledger`, `knowledge_sources`, `events`) via numbered `.sql` files applied by a small runner:
+- **Lightweight forward-only SQL migrations + LangGraph-owned `setup()`:** Track FelOps-owned tables (`jobs`, `idempotency_ledger`, `knowledge_sources`, `conversations`, `conversation_jobs`, `events`) via numbered `.sql` files applied by a small runner (`conversation_messages` is intentionally excluded because Backend Postgres owns UI transcripts and LangGraph `checkpoints` owns AI cognitive message history):
   - Stores applied versions in `felops_schema_migrations` (`version`, `name`, `checksum`, `applied_at`).
   - Serializes concurrent startup or CLI runs with PostgreSQL advisory locks (`pg_advisory_lock` / `pg_advisory_unlock`).
   - Verifies SHA-256 checksums of previously applied files, raising `MigrationChecksumError` on drift.

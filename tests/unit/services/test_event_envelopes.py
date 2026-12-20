@@ -35,7 +35,7 @@ from felops.services.message_service import MessageService, SubmitMessageCommand
 from felops.services.policy import PolicyEngine
 from felops.services.tool_registry import ToolRegistry, load_subagent_specs
 from tests.fakes.retriever import FakeRetriever
-from tests.fakes.scripted_llm import ScriptedLLM, answer_step, tool_step
+from tests.fakes.scripted_llm import ScriptedLLM, answer_step, raw_step, tool_step
 
 _ROOT = Path(__file__).resolve().parents[3]
 _ENVELOPE_FIELDS = {
@@ -266,7 +266,7 @@ async def test_graph_v2_and_message_service_emit_once_with_complete_envelopes(
         policy_evaluator=PolicyEngine(registry),
         tool_executor=Executor(registry, _Connector()),
     )
-    command = _command(channel, "Where is my order #1042?", with_tools=True)
+    command = _command(channel, "How can I track my order #1042?", with_tools=True)
     job, events = await _run(graph, command, EventType.JOB_COMPLETED)
 
     types = [e.type for e in events]
@@ -327,7 +327,21 @@ async def test_init_container_wired_graph_emits_tool_events_once(
 
     llm = ScriptedLLM(
         [
-            tool_step("lookup_order", {"order_number": "#1042"}, call_id="call-ctr"),
+            raw_step(
+                json.dumps(
+                    {
+                        "steps": [
+                            {
+                                "step_id": "step_1",
+                                "description": "Look up order #1042",
+                                "tool_id": "lookup_order",
+                                "depends_on": [],
+                                "arguments": {"order_number": "#1042"},
+                            }
+                        ]
+                    }
+                )
+            ),
             answer_step("Order #1042 has shipped (TRK8812).", confidence=0.95),
         ]
     )
@@ -345,6 +359,7 @@ async def test_init_container_wired_graph_emits_tool_events_once(
         service=container.message_service,
     )
     types = [e.type for e in events]
+    assert types.count(EventType.PLAN_CREATED) == 1
     assert types.count(EventType.TOOL_STARTED) == 1
     assert types.count(EventType.TOOL_COMPLETED) == 1
     _assert_complete(events, job)
@@ -463,7 +478,7 @@ async def test_multi_turn_monotonic_seq_replay_and_workspace_isolation() -> None
         graph,
         _command(
             "widget",
-            "Where is my order #1042?",
+            "How can I track my order #1042?",
             workspace_id="ws-1",
             conversation_id="conv-shared",
             idempotency_key="k-1",
@@ -476,7 +491,7 @@ async def test_multi_turn_monotonic_seq_replay_and_workspace_isolation() -> None
         graph,
         _command(
             "widget",
-            "Where is my order #1042 again?",
+            "How can I track my order #1042 again?",
             workspace_id="ws-1",
             conversation_id="conv-shared",
             idempotency_key="k-2",
@@ -519,7 +534,7 @@ async def test_multi_turn_monotonic_seq_replay_and_workspace_isolation() -> None
         graph,
         _command(
             "whatsapp",
-            "Where is my order #1042?",
+            "How can I track my order #1042?",
             workspace_id="ws-2",
             conversation_id="conv-shared",
             idempotency_key="k-ws2",

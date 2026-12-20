@@ -16,7 +16,9 @@ Rule precedence:
 4. Explicit action/task imperatives → ``task`` (P1 cannot execute them).
    Polite request forms aimed at the agent ("Can you cancel my order?",
    "ممكن تعديل عنواني؟") are requests, not capability questions, so they
-   route ``task`` even though they carry a question mark.
+   route ``task`` even though they carry a question mark.  Customer-specific
+   live status lookups ("Where is my order #1042?", "ما حالة طلبي؟") are
+   requests too, so they route ``task`` despite their question form.
 5. Greeting/small-talk only when no question or task intent is present.
 6. Everything else, including policy questions, → ``question``.
 
@@ -204,6 +206,57 @@ _LEADING_QUESTION_TERMS: tuple[str, ...] = (
 )
 
 
+# Customer-specific live status lookups.  Asking where "my order #1042" is or
+# for the status of a specific order, invoice, case or ticket is an action
+# request (Design §8.2), so it must reach the planner even when phrased as a
+# question.  The patterns require a concrete entity noun, so policy/capability
+# and how-to questions ("Where do you ship?", "How can I track my order?",
+# "What is the refund order policy?") stay on the question route.
+_ARABIC_LOOKUP_NOUN = (
+    r"[وفبكل]{0,3}(?:ال)?"
+    r"(?:طلب(?:ي|ك|ه|ها)?"
+    r"|فاتور(?:ة|تي|تك|ته|تها)"
+    r"|قضي(?:ة|تي|تك|ته|تها)"
+    r"|تذكر(?:ة|تي|تك|ته|تها))"
+)
+
+_EN_ENTITY_META_EXCLUSION = (
+    r"(?!\s+(?:number|id|confirmation|policy|lifecycle|meaning|processing|cancellation|shipped)\b)"
+)
+
+_ARABIC_GREETING_LEAD = (
+    r"(?:(?:مرحبا|مرحباً|أهلا|اهلا|أهلاً|السلام\s+عليكم|صباح\s+الخير|مساء\s+الخير)"
+    r"[\s،,!]+)*"
+)
+
+_STATUS_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?<!\w)where(?:['’]s|\s+is)\s+(?:(?:my|the)\s+)?"
+        rf"(?:order|invoice|case|ticket)(?!\w){_EN_ENTITY_META_EXCLUSION}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<!\w)what(?:['’]s|\s+is)\s+(?:the\s+)?status\s+of\s+"
+        rf"(?:(?:my|the)\s+)?(?:order|invoice|case|ticket)(?!\w){_EN_ENTITY_META_EXCLUSION}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<!\w)what(?:['’]s|\s+is)\s+(?:(?:my|the)\s+)?"
+        r"(?:order|invoice|case|ticket)\s+status(?!\w)(?!\s+(?:policy|lifecycle|meaning)\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?<!\w)(?:أين|اين|وين)\s+{_ARABIC_LOOKUP_NOUN}(?!\w)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"^\s*{_ARABIC_GREETING_LEAD}(?:(?:من\s+فضلك|لو\s+سمحت)\s+)?"
+        rf"(?:ما\s+(?:هي\s+)?)?حالة\s+{_ARABIC_LOOKUP_NOUN}(?!\w)",
+        re.IGNORECASE,
+    ),
+)
+
+
 def _is_arabic_term(term: str) -> bool:
     return _ARABIC_RE.search(term) is not None
 
@@ -273,6 +326,10 @@ def _is_polite_request(text: str) -> bool:
     return _POLITE_REQUEST_RE.search(text) is not None
 
 
+def _is_status_lookup(text: str) -> bool:
+    return any(pattern.search(text) is not None for pattern in _STATUS_LOOKUP_PATTERNS)
+
+
 def _normalize(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text).strip()
 
@@ -325,8 +382,11 @@ def _classify_route(state: AgentState) -> dict[str, Any]:
             "handoff": HandoffReason.ASSISTANCE_REQUESTED,
         }
 
+    is_status_lookup = _is_status_lookup(lowered)
     has_task_intent = _contains_any(lowered, _TASK_TERMS)
-    if has_task_intent and (not is_question or _is_polite_request(lowered)):
+    if is_status_lookup or (
+        has_task_intent and (not is_question or _is_polite_request(lowered))
+    ):
         return {"route": "task"}
 
     if not is_question and _contains_any(lowered, _GREETING_TERMS):

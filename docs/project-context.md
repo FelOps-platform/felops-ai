@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Tasks 3.2 [#164], 3.4 [#166], 3.5 [#163], 3.6 [#135], 3.8 [#165], 3.10 [#168](https://github.com/FelOps-platform/felops-ai/pull/168), 3.11 [#167], and Task 3.12 [#169](https://github.com/FelOps-platform/felops-ai/pull/169) offline + live verification, 18 December 2026)
+## Verified technical state (updated for Phase 3 finalization — Tasks 3.1–3.12 offline + live Docker stack verification, 19 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -94,18 +94,25 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   repositories. The offline `uv run pytest -m "not live"` command deselects live tests; running
   `tests/integration/test_knowledge_sources_live.py` directly skips only if Postgres, Qdrant, or TEI
   is unreachable, and passed 3/3 against live Postgres 16 (migration `0004_knowledge_sources.sql`),
-  live Qdrant, live TEI BGE-M3, and real FastAPI lifespan restart.
+  live Qdrant (`QdrantVectorStore._ensure_collection` recovers idempotently from concurrent `409`
+  collection-creation conflicts after confirming the collection exists), live TEI BGE-M3, and real
+  FastAPI lifespan restart.
 - **Graph v2** ([`graph.py`](../src/felops/orchestrator/graph.py), [`nodes/`](../src/felops/orchestrator/nodes/)):
   `guardrails_in → router → planner / retriever / reasoner → tool_selector → policy_check → (approval_request → approval_gate | executor | responder)`.
   A blocked input goes straight to the responder; `human_control` ends silently; `question` goes
   `retriever → reasoner`; task requests route through `planner` (`make_planner_node`) when a
   `PlannerPort` is wired, falling back to legacy `reasoner` routing when `planner=None` (or to
-  `responder` if tools are unavailable). The router recognizes "refund order" requests as tasks
-  while policy questions remain `question`. Planner v0 emits `plan.created` once with at most two
-  steps. Dispatch uses `tool_selector` for independent steps with valid arguments, `reasoner`
-  locked to the active step for dependent or incomplete arguments, and `retriever` for knowledge
-  steps. The `max_plan_duration_seconds` budget excludes approval pauses (`45s` default); failures
-  hand off as `tool_failed` without replanning ([`domain/plan.py`](../src/felops/domain/plan.py),
+  `responder` if tools are unavailable). The router recognizes "refund order" requests and customer-specific EN/AR live status lookups
+  (e.g. `"Where is my order #1042?"`, `"أين طلبي رقم #1042؟"`, invoice/case/ticket status) as tasks
+  so they reach `planner` and emit `plan.created` (Design §8.2), while policy/how-to questions
+  remain `question`. Planner v0 emits `plan.created` once with at most two steps, keeps matched
+  tools with missing required args as `"arguments": null` (so `reasoner` asks a clarifying question
+  instead of returning an empty plan), and retries once on a transient `retryable=True` `LLMError`
+  inside `plan_timeout_seconds`. Dispatch uses `tool_selector` for independent steps with valid
+  arguments, `reasoner` locked to the active step for dependent or incomplete arguments, and
+  `retriever` for knowledge steps. The `max_plan_duration_seconds` budget excludes approval pauses
+  (`45s` default); failures hand off as `tool_failed` without replanning
+  ([`domain/plan.py`](../src/felops/domain/plan.py),
   [`nodes/planner.py`](../src/felops/orchestrator/nodes/planner.py),
   [`nodes/_plan_utils.py`](../src/felops/orchestrator/nodes/_plan_utils.py)).
   `reasoner` proposes at most `tools.max_steps` calls per turn over `ToolRegistryPort.effective_for`
@@ -283,7 +290,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   config check on pushes and pull requests to `dev` and `main`. CI sets no `LLM__API_KEY`, so the
   `live` tests skip ([`test_litellm_live.py`](../tests/unit/adapters/test_litellm_live.py)).
 
-## Execution Plan progress (local git and GitHub, 18 December 2026)
+## Execution Plan progress (local git and GitHub, 19 December 2026)
 
 Task names follow the Execution Plan at `ffa6fa3`. States come from GitHub issues and pull requests:
 Done is a closed issue with a merged PR; In review is an open PR; Not started is an open issue with
@@ -340,7 +347,7 @@ was not read.
 | 2.9 | Retrieval eval seed | Done ([brief](work/2.9-retrieval-eval-seed/brief.md), [plan](work/2.9-retrieval-eval-seed/plan.md)) | [#31](https://github.com/FelOps-platform/felops-ai/issues/31) | [#160](https://github.com/FelOps-platform/felops-ai/pull/160) |
 | 2.10 | Catalog sync | Done ([brief](work/2.10-catalog-sync/brief.md), [plan](work/2.10-catalog-sync/plan.md)) | [#142](https://github.com/FelOps-platform/felops-ai/issues/142) | [#158](https://github.com/FelOps-platform/felops-ai/pull/158) |
 
-**P3, Approval and resume:** ten done (Task 3.1 [#162](https://github.com/FelOps-platform/felops-ai/pull/162), Task 3.2 [#164](https://github.com/FelOps-platform/felops-ai/pull/164), Task 3.3 [#133](https://github.com/FelOps-platform/felops-ai/pull/133), Task 3.4 [#166](https://github.com/FelOps-platform/felops-ai/pull/166), Task 3.5 [#163](https://github.com/FelOps-platform/felops-ai/pull/163), Task 3.6 [#135](https://github.com/FelOps-platform/felops-ai/pull/135), Task 3.8 [#165](https://github.com/FelOps-platform/felops-ai/pull/165), Task 3.10 [#168](https://github.com/FelOps-platform/felops-ai/pull/168), Task 3.11 [#167](https://github.com/FelOps-platform/felops-ai/pull/167), and Task 3.12 [#169](https://github.com/FelOps-platform/felops-ai/pull/169)), one not started, one superseded.
+**P3, Approval and resume:** eleven implemented and live-verified (Task 3.1 [#162](https://github.com/FelOps-platform/felops-ai/pull/162), Task 3.2 [#164](https://github.com/FelOps-platform/felops-ai/pull/164), Task 3.3 [#133](https://github.com/FelOps-platform/felops-ai/pull/133), Task 3.4 [#166](https://github.com/FelOps-platform/felops-ai/pull/166), Task 3.5 [#163](https://github.com/FelOps-platform/felops-ai/pull/163), Task 3.6 [#135](https://github.com/FelOps-platform/felops-ai/pull/135), Task 3.8 [#165](https://github.com/FelOps-platform/felops-ai/pull/165), Task 3.9 live-verified in [post-p3-finalization](work/post-p3-finalization/plan.md) with issue [#40](https://github.com/FelOps-platform/felops-ai/issues/40) open until PR merge, Task 3.10 [#168](https://github.com/FelOps-platform/felops-ai/pull/168), Task 3.11 [#167](https://github.com/FelOps-platform/felops-ai/pull/167), and Task 3.12 [#169](https://github.com/FelOps-platform/felops-ai/pull/169)), one superseded.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
@@ -352,7 +359,7 @@ was not read.
 | 3.6 | Idempotency ledger | Done ([brief](work/3.6-idempotency-ledger/brief.md), [plan](work/3.6-idempotency-ledger/plan.md)) | [#37](https://github.com/FelOps-platform/felops-ai/issues/37) | [#135](https://github.com/FelOps-platform/felops-ai/pull/135) |
 | 3.7 | Tool outcome handling (the issue still says Verifier v0, marked superseded) | Superseded | [#38](https://github.com/FelOps-platform/felops-ai/issues/38) | [#136](https://github.com/FelOps-platform/felops-ai/pull/136) (closed) |
 | 3.8 | Planner v0 | Done ([brief](work/3.8-planner-v0/brief.md), [plan](work/3.8-planner-v0/plan.md), [ADR-0010](adr/ADR-0010-bounded-planner-v0-port-and-hybrid-dispatch.md)) | [#39](https://github.com/FelOps-platform/felops-ai/issues/39) | [#165](https://github.com/FelOps-platform/felops-ai/pull/165) |
-| 3.9 | Tool failure path (post-approval end-to-end verified in 3.4 [#166]) | Not started | [#40](https://github.com/FelOps-platform/felops-ai/issues/40) | – |
+| 3.9 | Tool failure path | Verified ([post-p3 plan](work/post-p3-finalization/plan.md), [report](work/post-p3-finalization/phase-3-review-report.md); post-approval `connector_not_connected` + `provider_error` verified live) | [#40](https://github.com/FelOps-platform/felops-ai/issues/40) (close on merge) | Pending (`gamal/finalize-phase-3`) |
 | 3.10 | Webhook sender | Done ([brief](work/3.10-backend-webhook-sender/brief.md), [plan](work/3.10-backend-webhook-sender/plan.md)) | [#41](https://github.com/FelOps-platform/felops-ai/issues/41) | [#168](https://github.com/FelOps-platform/felops-ai/pull/168) |
 | 3.11 | Ingestion status machine | Done ([brief](work/3.11-ingestion-status/brief.md), [plan](work/3.11-ingestion-status/plan.md)) | [#42](https://github.com/FelOps-platform/felops-ai/issues/42) | [#167](https://github.com/FelOps-platform/felops-ai/pull/167) |
 | 3.12 | Heading-aware chunking | Done ([brief](work/3.12-heading-aware-chunking/brief.md), [plan](work/3.12-heading-aware-chunking/plan.md), [review](work/3.12-heading-aware-chunking/review-pr-169.md)) | [#43](https://github.com/FelOps-platform/felops-ai/issues/43) | [#169](https://github.com/FelOps-platform/felops-ai/pull/169) |
@@ -369,6 +376,7 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
 ## Known gaps
 
 - **Orphaned jobs after an ungraceful crash:** a process crash can leave `queued` / `running` rows behind, and startup does not resume or fail them yet; recovery is Task `5.8`.
+- **Single-replica ingestion serialization:** per-source locking in `KnowledgeSourceService` uses an in-process `asyncio.Lock` (matching Execution Plan §1's single-process V1 assumption); multi-replica deployments will need a Postgres lease or advisory lock before horizontal scaling.
 - **Backend webhook handler coordination:** the AI Service now sends `job.completed`, `approval.required`, and `ingestion.status` to `POST /webhooks/ai` (matching the mock sink, which validates and deduplicates by `event_id`). The real Backend handler must accept `job.completed` with `data.status: "done" | "failed"` and optional `data.error`, and empty/`null` `conversation_id` on `ingestion.status` (plus `processing` status and ingest `job_id` from Task `3.11`). `docs/new_version/ai-service-contract.md` was left unchanged; its Backend copy may need the `job.completed` failure shape and `usage.recorded` emission (Task `5.4`).
 - **Catalog sync built; full `config:validate` diagnostics still pending:** Task 2.10 `#158` adds
   the `PUT /catalog` push and the startup `GET /catalog?full=true` pull with fail-soft seeding (see
