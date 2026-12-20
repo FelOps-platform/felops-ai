@@ -4,7 +4,7 @@
 
 - **V1 scope: each agent contains exactly one sub-agent, customer-support** (external, customer-facing, action-capable via tools). V1 ships no multi-sub-agent orchestration, no internal employee sub-agents and no sub-agent selection logic. Both are a later refactor, not a redesign. V1 ships only the seams: `AgentRef` in state and events, `SubAgentRegistry`, `SubAgentResolver`, a per-sub-agent persona (Prompt Registry), a per-sub-agent effective tool set (Tool Registry), and a documented graph insertion point (§4.1, §4.2, §6.6).
 - **AI repo owns:** orchestration (LangGraph), retrieval and ingestion, model access, policy, guardrails, evaluation. **Backend repo owns:** auth, workspaces, config persistence, billing, channel delivery, connectors, connections and credentials, OAuth, tool verification, internal MCP/provider handlers, and the system catalog.
-- **Interface:** REST for config and control (one dependency reads the workspace context from the `/workspaces/{workspace_id}` path parameter), async jobs with webhooks for plan execution, and SSE for tokens and trace events. The backend stores every agent config and sends it with each request. The AI repo holds only derived state: the system catalog copy, indexes, effective tool sets, checkpoints (with the run's copy of `agent_config`), traces, events, jobs and the idempotency ledger.
+- **Interface:** REST for config and control (one dependency reads the workspace context from the `/workspaces/{workspace_id}` path parameter), async jobs with webhooks for plan execution, and SSE for tokens and trace events. The backend stores every agent config and sends it with each request. The AI repo holds only derived and operational state: the system catalog copy, indexes, effective tool sets, checkpoints (with the run's copy of `agent_config` and AI cognitive message history), conversation control rows (`conversations`, `conversation_jobs`), traces, events, jobs and the idempotency ledger. Message transcripts are owned by the Backend Postgres `messages` table (no `conversation_messages` table in the AI repo).
 
 **Terminology (used consistently in this document)**
 
@@ -44,7 +44,7 @@ flowchart TB
 
   ORCH --> MG["Model Gateway"] --> LLM["openai | anthropic | gemini | vLLM local"]
   RT --> VS[("Qdrant: dense + sparse")]
-  ORCH --> PG[("Postgres: checkpoints, traces, events, jobs, idempotency ledger")]
+  ORCH --> PG[("Postgres: checkpoints, conversations, conversation_jobs, traces, events, jobs, idempotency ledger")]
 
   EX --> TR["Tool Registry"] --> CONN_ADAPTER["Backend Tool Connector (REST)"]
   CONN_ADAPTER -->|"POST /internal/.../tools/call"| GW
@@ -111,7 +111,7 @@ flowchart LR
 | Parsing | `pdfplumber` + `pypdfium2` + external Vision LLM (`LiteLLMVisionClient`) for PDF (`LightweightPdfParser`, Part 1 `#152`), `python-docx` + `lxml` + `Pillow` + optional `LiteLLMVisionClient` for DOCX (`LightweightDocxParser`, Part 2 `#156`), and `trafilatura` for web URLs (`TrafilaturaUrlParser`, Task 2.8); pluggable behind `DocumentParser` | Ingestion extraction | Permissive CPU-only V1 with direct Arabic/EN DOCX and web URL Markdown extraction plus Arabic/scanned Vision OCR; Docling and heavier parsers remain swappable via config ([ADR-0007](../adr/ADR-0007-lightweight-pdf-vision-and-image-store.md)) |
 | Job runner | asyncio background tasks, Postgres `jobs` table | Async plans and ingestion | No broker needed at dev scale. Job state survives restarts. |
 | Events | Postgres `events` table + in-process bus | Ordered per-conversation events, SSE and replay | One less service. `seq` gives ordering and `Last-Event-ID` replay. |
-| State store | PostgreSQL | Checkpoints, traces, events, jobs, idempotency ledger, catalog copy | One transactional store for graph state and ledger |
+| State store | PostgreSQL | Checkpoints, conversations, conversation_jobs, traces, events, jobs, idempotency ledger, catalog copy (no `conversation_messages`; Backend owns UI transcript) | One transactional store for graph state, control mode, and ledger |
 | Observability | Langfuse, structured JSON logs | Traces, LLM spans, cost, error logs | Langfuse for prompt and LLM-level inspection |
 | Evaluation | pytest-based harness, Ragas metrics, Langfuse datasets | Retrieval, trajectory, tool-call evals | Runs in CI and on sampled production traces |
 | Guardrails | Presidio, Pydantic validators, local classifier model | PII, injection, output checks | Deterministic checks first, model checks second |
@@ -133,8 +133,8 @@ Modules marked **(§5)** implement a Protocol shown in §5. Their remaining meth
 | **Backend Tool Connector** | Calls `POST /internal/workspaces/{workspace_id}/tools/call` with `AI_IDENTITY_TOKEN`, omits `conversationId` for preview reads, and polls bounded `202 running` responses. Never handles credentials. A call to a disconnected connector returns `connector_not_connected`. | `call(request: ToolCallRequest, ctx: WorkspaceContext) -> ToolResult` · adapts `Connector` (§5) | Tool transport and backend contract are decoupled from orchestration. | Executor, Backend REST API (`tools/call`) |
 | **Executor** | Runs authorized calls with an idempotency key. Backend handles transient provider errors and retries; emits `tool.*` events. | `execute(call) -> ToolOutcome`, `ledger.get(key)` | No duplicate executions on redelivery. | Tool Registry, Backend Tool Connector, Postgres |
 | **Policy Engine** | Returns `allow`, `require_approval` or `deny` from allowlist (the active sub-agent's effective tool set), the tool's `requires_approval` flag (the user's setting), args (e.g. amount), actor. The AI repo adds no risk classification. | `evaluate(call, agent_ref, agent_config) -> Decision` | Governance in one auditable place. Last line of defense against out-of-set calls. | Tool Registry, Executor, approval gate |
-| **Memory** | Short-term window plus rolling summary. Long-term customer facts, workspace-scoped. | `read(scope, q)`, `write(scope, items)`, `summarize(thread)` · `MemoryStore` (§5) | Context continuity across turns and channels at bounded token cost. | Conversation Manager, Retriever, Embedding |
-| **Conversation Manager** | Thread state and mode: Active / Assistance requested / Human control / Closed. Message ordering, job-to-thread mapping. Holds `Thread.active_sub_agent_id` (V1: constant). | `append(msg)`, `set_mode(mode, actor)`, `get_thread(id)` | Agent is silenced under human control and resumes cleanly. Thread ownership is ready for sub-agent pinning. | Orchestrator, Memory, API layer |
+| **Memory** | Short-term window plus rolling summary (reads `AgentState.messages` from LangGraph `checkpoints`, not a `conversation_messages` table; compacts evicted turns with `RemoveMessage` safely because Backend owns the verbatim transcript). Long-term customer facts, workspace-scoped. | `read(scope, q)`, `write(scope, items)`, `summarize(thread)` · `MemoryStore` (§5) | Context continuity across turns and channels at bounded token cost. | Orchestrator (checkpoints), Conversation Manager, Retriever, Embedding |
+| **Conversation Manager** | Thread control state and mode: Active / Assistance requested / Human control / Closed. MVP one-way takeover aligned with Backend contract §8 (`human_control → {human_control, closed}`, `closed → {closed}`). Job-to-thread mapping (`conversation_jobs`). Holds `Thread.active_sub_agent_id` (V1: constant). Does **not** store message transcripts (owned by Backend `messages`; AI cognitive history lives in LangGraph `checkpoints`). | `set_mode(mode, actor=None)`, `request_assistance(id)`, `get_thread(id)`, `bind_job(id, job_id)`, `get_thread_for_job(job_id)` | Agent is silenced under human control/closure (including in-flight/race safety net). Thread ownership is ready for sub-agent pinning. | Orchestrator, Memory, API layer |
 | **Ingestion Pipeline** | Fetch, parse, clean, chunk, embed, upsert. Files come from a presigned S3 URL. Status machine, content-hash dedupe. | `ingest(source)`, `retry(source_id, ref)` (requires a fresh non-blank `ref`), `delete(source_id)`, `purge(agent_id)`, `status(source_id)` | Idempotent, resumable, per-source failure isolation. | Parsers, Embedding, VectorStore, backend webhook |
 | **Evaluation Harness** | Offline and CI suites: retrieval (Recall@k, MRR, nDCG), tool-call correctness, trajectory, groundedness. Samples production traces. | `run_suite(name, cfg)`, `compare(run_a, run_b)` | Every swap in §5 is gated by measured regression. | All modules, Langfuse, CI |
 | **Guardrails** | Input: injection, PII. Output: groundedness, cross-workspace leakage, language, forbidden content. | `check_input(msg)`, `check_output(draft, ctx)` | Enforces the agent's constraints deterministically. | Orchestrator, Model Gateway, Retriever |
@@ -305,7 +305,7 @@ sub_agents: {enabled: [customer_support], resolver: static}
 | **Strategy** | `RetrievalStrategy`, model routing policy, chunking strategy per source type, sub-agent resolution policy (`SubAgentResolver`). |
 | **Factory** | Registry builds adapters from config (`build_llm(cfg)`, `build_vector_store(cfg)`), cached per workspace config version. |
 | **Adapter** | LiteLLM to `LLMProvider`. `BackendConnector` (REST `tools/call`) to `Connector`. Qdrant client to `VectorStore`. |
-| **Repository** | Checkpoints, traces, events, jobs, idempotency ledger, catalog copy. Postgres hidden behind interfaces. |
+| **Repository** | Checkpoints, conversations, conversation_jobs, traces, events, jobs, idempotency ledger, catalog copy. Postgres hidden behind interfaces. |
 | **Chain of Responsibility** | Policy rules (allowlist, requires_approval, amount threshold, rate limit). Guardrail checks. Gateway fallback chain. |
 
 ---
@@ -362,7 +362,7 @@ flowchart TD
   %% SEAM (§6.6): a future sub_agent_selector node is inserted on the edge GI --> R. Not built in V1.
   GI -->|pass| R[router]
   GI -->|blocked| RS[responder]
-  R -->|"mode = human_control"| END1([END: forward only])
+  R -->|"mode = human_control | closed"| END1([END: silent safety net])
   R -->|"intent = question"| RT[retriever]
   R -->|"intent = task"| PL[planner]
   R -->|"greeting / needs clarification"| RS
@@ -394,7 +394,7 @@ flowchart TD
 |---|---|
 | START → guardrails(in) | always |
 | guardrails(in) → router / responder | pass / blocked (refusal text). **The pass edge is the sub-agent selection insertion point (§6.6).** |
-| router → END | conversation mode is Human control; message is forwarded, no agent reply |
+| router → END | conversation mode is `human_control` or `closed`; no agent reply (MVP safety net if a stray/in-flight message arrives after Backend stops forwarding) |
 | router → retriever / planner / responder | intent is question / task / greeting or ambiguous |
 | planner → retriever / tool_selector | next plan step is knowledge / tool |
 | retriever → reasoner | always |
@@ -470,7 +470,7 @@ In every path below, `{workspace_id}` is the workspace id, and `{id}` under `/ag
 | GET | `/workspaces/{workspace_id}/conversations/{id}/events` | Header `Last-Event-ID` | SSE stream (§7.2) | stream |
 | GET | `/workspaces/{workspace_id}/jobs/{job_id}` | n/a | `{status: queued\|running\|waiting_approval\|done\|failed}` | no |
 | GET | `/workspaces/{workspace_id}/conversations/{id}/trace` | n/a | Ordered trace events | no |
-| POST | `/workspaces/{workspace_id}/conversations/{id}/mode` | `{mode: human_control\|active\|closed, actor}` | `200` | no |
+| POST | `/workspaces/{workspace_id}/conversations/{id}/mode` | `{mode: human_control\|active\|closed, actor?}` (`actor` optional; MVP: `human_control` / `closed` one-way) | `200` | no |
 | POST | `/workspaces/{workspace_id}/approvals/{id}/decision` | `{decision, approver_id, note?, agent_config}` | `202 {job_id}` | yes |
 | POST | `{backend}/webhooks/ai` | `job.completed`, `approval.required`, `ingestion.status`, `usage.recorded` | `2xx` | n/a |
 
@@ -539,7 +539,7 @@ Draft persistence ("Save draft") is backend-side. AI validation is stateless. Ag
 | 10 | Trace shows Done | Backend verifies invoice creation and returns success with invoice details. Failure triggers §6.5 case 2. | `tool.completed` |
 | 11 | Sara receives the invoice confirmation | Responder emits `message.final` as a proactive turn on the same thread. Backend delivers it through the channel adapter. | `message.final`, `job.completed` |
 
-Takeover, as in "Human takeover — Omar Farouk joined": `POST /workspaces/{workspace_id}/conversations/{id}/mode` sets Human control. The router stops agent replies, and the AI keeps appending inbound messages to the thread for context.
+Takeover, as in "Human takeover — Omar Farouk joined": `POST /workspaces/{workspace_id}/conversations/{id}/mode` sets `human_control` (`actor` optional). For MVP (aligned with Backend contract §8), `human_control` and `closed` are one-way (no return to `active`; Backend stops forwarding messages once set), and the AI Service retains silence guards across `guardrails_in`, `router → END`, `responder`, and `run_graph_job` for any stray, in-flight, or post-approval takeover turn.
 
 ### 8.3 Approvals queue
 
