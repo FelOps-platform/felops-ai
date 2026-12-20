@@ -398,7 +398,7 @@ was not read.
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
-| 4.2 | Conversation Manager | Verified ([brief](work/4.2-conversation-manager/brief.md), [plan](work/4.2-conversation-manager/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#45](https://github.com/FelOps-platform/felops-ai/issues/45) (close on merge) | Pending (`gamalosama1/task-4.2`) |
+| 4.2 | Conversation Manager | Verified ([brief](work/4.2-conversation-manager/brief.md), [plan](work/4.2-conversation-manager/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#45](https://github.com/FelOps-platform/felops-ai/issues/45) (close on merge) | Pending (`gamal/feature/4.2-conversation-manager`) |
 
 ## In flight
 

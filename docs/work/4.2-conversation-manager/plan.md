@@ -63,7 +63,7 @@ No HTTP routes are added in Task `4.2` (`POST /workspaces/{workspace_id}/convers
 
 ## 4. Delivery roadmap
 
-### Slice 1 — Domain, ports, service & in-memory repository (`gamalosama1/task-4.2`)
+### Slice 1 — Domain, ports, service & in-memory repository (`gamal/feature/4.2-conversation-manager`)
 
 - [x] **Done** · **Depends on:** None · **Satisfies:** `AC-1`, `AC-2 (partial)`
 - **Scope:** Add `domain/conversation.py`, register `ConversationMode` in `domain/state.py`, add `ports/conversations.py`, implement `InMemoryConversationRepository` and `ConversationManager` in `services/conversation_manager.py`, add shared contract suite `tests/fakes/conversation_contract.py`, and add domain/service unit tests.
@@ -72,7 +72,7 @@ No HTTP routes are added in Task `4.2` (`POST /workspaces/{workspace_id}/convers
 - **Worker tier:** `opencode` (moderate).
 - **Session notes:** OpenCode implemented domain/ports/service/in-memory repo and shared contract tests (also updating the `STATE_TYPES` length check in `tests/unit/domain/test_state.py` from 14 to 15 and ensuring failed job-binding conflicts create no orphan thread). Coordinator review caught a misleading `ALLOWED_MODE_TRANSITIONS` comment (and clarified `MANUAL_CONVERSATION_MODES`), missing non-blank validators on `Thread.mode_updated_by` and `Thread.last_job_id`, and `created_at > updated_at` microsecond ordering on missing-thread creation. Returned to the same worker; all 3 fixes were applied and verified (`ruff` clean, `lint-imports` 7/7 kept, `167 passed in 0.34s`).
 
-### Slice 2 — Postgres schema `0005_conversations.sql` & `PostgresConversationRepository` (`gamalosama1/task-4.2`)
+### Slice 2 — Postgres schema `0005_conversations.sql` & `PostgresConversationRepository` (`gamal/feature/4.2-conversation-manager`)
 
 - [x] **Done** · **Depends on:** Slice 1 · **Satisfies:** `AC-2`, `AC-8 (partial)`
 - **Scope:** Add `0005_conversations.sql`, implement `PostgresConversationRepository` with transactional advisory locks and full in-memory parity, export lazily from `adapters/postgres/__init__.py`, and add unit tests covering migration discovery, lazy imports, and SQL/validation behavior.
@@ -81,14 +81,14 @@ No HTTP routes are added in Task `4.2` (`POST /workspaces/{workspace_id}/convers
 - **Worker tier:** `antigravity` (heavy/complex).
 - **Session notes:** Antigravity implemented `0005_conversations.sql`, `PostgresConversationRepository` (with `conv:`-prefixed advisory locks, conflict checks before thread creation, and atomic rollback on concurrent job-binding mismatch), lazy `__getattr__` export, and offline unit tests. Coordinator review passed with zero defects (`ruff` clean, `lint-imports` 7/7 kept, `16 passed in 0.56s`).
 
-### Slice 2 refactor — single AI-side message store (`gamalosama1/task-4.2`)
+### Slice 2 refactor — single AI-side message store (`gamal/feature/4.2-conversation-manager`)
 
 - [x] **Done** · **Depends on:** Slice 2 · **Satisfies:** `AC-2`, `AC-3`, `AC-7`
 - **Scope:** Drop `conversation_messages` and `conversations.message_count` from `0005_conversations.sql` and all repository/service/test surfaces, leaving only `conversations` and `conversation_jobs` (+ `conversation_jobs_thread_idx`). `felops-backend` owns the user-facing `messages` transcript and LangGraph `checkpoints` is the sole AI cognitive message store.
 - **Areas:** `src/felops/adapters/postgres/sql/0005_conversations.sql`, `src/felops/domain/conversation.py`, `src/felops/ports/conversations.py`, `src/felops/adapters/postgres/conversations.py`, `src/felops/services/conversation_manager.py`, `src/felops/services/message_service.py`, `tests/integration/test_conversations_live.py`.
 - **Session notes:** `MessageService.submit_message()` binds the job and resolves thread mode / `active_sub_agent_id` in one atomic `conversation_manager.bind_job(...)` call. `run_graph_job` checks live silent mode on `MESSAGE_FINAL` without writing to a duplicate messages table. Live integration checks assert `conversation_messages` and `message_count` are absent and rely on Postgres `AsyncPostgresSaver` checkpoints for cognitive history.
 
-### Slice 3 — Orchestrator, `MessageService` & `Container` wiring (`gamalosama1/task-4.2`)
+### Slice 3 — Orchestrator, `MessageService` & `Container` wiring (`gamal/feature/4.2-conversation-manager`)
 
 - [x] **Done** · **Depends on:** Slice 2 · **Satisfies:** `AC-3`, `AC-4`, `AC-5`, `AC-6`, `AC-7`
 - **Scope:** Wire `conversation_manager` through `guardrails_in`, `make_router_node`, `responder`, `build_graph`, `run_graph_job`, `MessageService`, and `Container`. Add/expand unit tests covering silent takeover/closed bypass, live mode refresh, context preservation, handoff persistence before SSE publish, idempotency/409 protection, and job bindings.
@@ -97,7 +97,7 @@ No HTTP routes are added in Task `4.2` (`POST /workspaces/{workspace_id}/convers
 - **Worker tier:** `antigravity` (heavy/complex).
 - **Session notes:** Antigravity wired `ConversationManagerPort` across `guardrails_in`, `make_router_node`, `responder`, `build_graph`, `run_graph_job`, `MessageService`, and `Container` (with lazy `PostgresConversationRepository` import). Coordinator review verified silent bypass in `human_control`/`closed`, live mode and `sub_agent_id` refresh, persist-before-publish handoff, live silent-mode checking and SSE/webhook flushing, idempotency/409 safety, and fail-soft error handling (`ruff` clean, `lint-imports` 7/7 kept, `372` targeted tests and `2939` offline tests passed).
 
-### Slice 4 — API DI accessor & container/deps unit tests (`gamalosama1/task-4.2`)
+### Slice 4 — API DI accessor & container/deps unit tests (`gamal/feature/4.2-conversation-manager`)
 
 - [x] **Done** · **Depends on:** Slice 3 · **Satisfies:** `AC-8 (partial)`
 - **Scope:** Add `get_conversation_manager` to `api/deps.py` without importing Postgres vendors, and add unit tests for `deps.py` and `Container` wiring.
@@ -106,7 +106,7 @@ No HTTP routes are added in Task `4.2` (`POST /workspaces/{workspace_id}/convers
 - **Worker tier:** `codex` (simple).
 - **Session notes:** Codex added `get_conversation_manager` in `api/deps.py`, failure/import-isolation tests in `tests/unit/api/test_deps_conversation_manager.py`, and container wiring tests (default, injected repo, injected manager, fake Postgres pool) in `tests/unit/app/test_container_conversation_manager.py`. Coordinator review passed cleanly (`ruff` clean, `lint-imports` 7/7 kept, `24 passed in 2.01s`).
 
-### Slice 5 — Live & online E2E integration suite & Docker stack verification (`gamalosama1/task-4.2`)
+### Slice 5 — Live & online E2E integration suite & Docker stack verification (`gamal/feature/4.2-conversation-manager`)
 
 - [x] **Done** · **Depends on:** Slice 4 · **Satisfies:** `AC-8`, `AC-9`
 - **Scope:** Add `tests/integration/test_conversations_live.py` covering live Postgres 16 contract + restart durability, live DeepSeek takeover silence + context-preserving resume + MockBackend webhooks, and live handoff/race/closed/isolation behavior. Boot local Docker stack reusing existing `felops_teidata` volume (no BGE-M3 redownload), run live suite + live HTTP/Qdrant/TEI smoke checks, run all offline gates, and update `docs/project-context.md`.
@@ -117,7 +117,7 @@ No HTTP routes are added in Task `4.2` (`POST /workspaces/{workspace_id}/convers
 
 ### Fresh-eyes review & resolution
 
-An independent read-only Antigravity reviewer audited the full `origin/dev...HEAD` diff and returned `Changes requested` (`2 P1`, `5 P2`, `4 Nits`), with zero `P0` blockers. All findings were resolved on `gamalosama1/task-4.2` and re-verified live and offline:
+An independent read-only Antigravity reviewer audited the full `origin/dev...HEAD` diff and returned `Changes requested` (`2 P1`, `5 P2`, `4 Nits`), with zero `P0` blockers. All findings were resolved on `gamal/feature/4.2-conversation-manager` and re-verified live and offline:
 
 - **P1 #1 (`submit_message` cancellation safety):** Replaced `except Exception:` with `except BaseException:` around the post-`jobs.create()` setup block in `src/felops/services/message_service.py` and delegated cleanup to shielded `_fail_unstarted_job` so `asyncio.CancelledError` never leaves a job wedged in `queued` (`409`).
 - **P1 #2 (In-flight and post-approval takeover silence):** Added live `conversation_manager` mode checks to `make_responder_node` (`responder.py`), wired through `build_graph` (`graph.py`), and added live silent-mode suppression in `run_graph_job()` (`message_service.py`) so mid-flight and `resume_approval` runs in `human_control` or `closed` suppress `AIMessage`, `message.delta`, `message.final`, and `handoff.requested` while settling `approval.resolved` and `job.completed`.
