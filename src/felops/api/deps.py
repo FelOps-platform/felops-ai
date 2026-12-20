@@ -10,6 +10,7 @@ from langgraph.graph.state import CompiledStateGraph
 from felops.app.settings import Settings
 from felops.domain.workspace import WorkspaceContext, coerce_domain_id, workspace_ctx_var
 from felops.ports.connector import Connector
+from felops.ports.conversations import ConversationManagerPort
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.jobs import JobRepository
 from felops.ports.tools import ToolRegistryPort
@@ -184,3 +185,13 @@ def get_jobs(request: Request) -> JobRepository:
     if jobs is None:
         raise RuntimeError("JobRepository has not been initialized in the container.")
     return jobs
+
+
+def get_conversation_manager(request: Request) -> ConversationManagerPort:
+    container = getattr(request.app.state, "container", None)
+    if container is None:
+        raise RuntimeError("Container has not been initialized on app.state.")
+    manager = getattr(container, "conversation_manager", None)
+    if manager is None:
+        raise RuntimeError("ConversationManager has not been initialized in the container.")
+    return manager

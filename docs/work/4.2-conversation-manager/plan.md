@@ -91,15 +91,16 @@ No HTTP routes are added in Task `4.2` (`POST /workspaces/{workspace_id}/convers
 
 ### Slice 4 — API DI accessor & container/deps unit tests (`gamalosama1/task-4.2`)
 
-- [ ] **In Progress** · **Depends on:** Slice 3 · **Satisfies:** `AC-8 (partial)`
+- [x] **Done** · **Depends on:** Slice 3 · **Satisfies:** `AC-8 (partial)`
 - **Scope:** Add `get_conversation_manager` to `api/deps.py` without importing Postgres vendors, and add unit tests for `deps.py` and `Container` wiring.
-- **Areas:** `src/felops/api/deps.py`, `tests/unit/api/test_deps_conversation_manager.py`, `tests/unit/app/test_container.py`.
+- **Areas:** `src/felops/api/deps.py`, `tests/unit/api/test_deps_conversation_manager.py`, `tests/unit/app/test_container_conversation_manager.py`.
 - **Verification:** `uv run ruff check .`, `uv run lint-imports`, `uv run pytest -m "not live"`.
 - **Worker tier:** `codex` (simple).
+- **Session notes:** Codex added `get_conversation_manager` in `api/deps.py`, failure/import-isolation tests in `tests/unit/api/test_deps_conversation_manager.py`, and container wiring tests (default, injected repo, injected manager, fake Postgres pool) in `tests/unit/app/test_container_conversation_manager.py`. Coordinator review passed cleanly (`ruff` clean, `lint-imports` 7/7 kept, `24 passed in 2.01s`).
 
 ### Slice 5 — Live & online E2E integration suite & Docker stack verification (`gamalosama1/task-4.2`)
 
-- [ ] **Pending** · **Depends on:** Slice 4 · **Satisfies:** `AC-8`, `AC-9`
+- [ ] **In Progress** · **Depends on:** Slice 4 · **Satisfies:** `AC-8`, `AC-9`
 - **Scope:** Add `tests/integration/test_conversations_live.py` covering live Postgres 16 contract + restart durability, live DeepSeek takeover silence + context-preserving resume + MockBackend webhooks, and live handoff/race/closed/isolation behavior. Boot local Docker stack reusing existing `felops_teidata` volume (no BGE-M3 redownload), run live suite + live HTTP/Qdrant/TEI smoke checks, run all offline gates, and update `docs/project-context.md`.
 - **Areas:** `tests/integration/test_conversations_live.py`, `docs/project-context.md`.
 - **Verification:** Live `pytest tests/integration/test_conversations_live.py -v -s`, live stack smoke check against `http://localhost:8000`, plus all CI checks.
