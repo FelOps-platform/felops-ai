@@ -595,97 +595,66 @@ def test_deny_approval_reasons_en_and_ar() -> None:
         _assert_no_handoff_event(ar_result)
 
 
-def test_handoff_transitions_active_mode_to_assistance_requested() -> None:
+def test_handoff_mode_updates() -> None:
     node = make_responder_node(llm_configured=True)
-    for state in (
+    for st in (
         _state(handoff=HandoffReason.ASSISTANCE_REQUESTED, conversation_mode="active"),
         _state(handoff=HandoffReason.TOOL_FAILED, conversation_mode="active"),
-        _state(
-            messages=[HumanMessage(content="Unanswerable question?")],
-            conversation_mode="active",
-        ),
+        _state(messages=[HumanMessage(content="Unanswerable?")], conversation_mode="active"),
     ):
-        result = node(state)
-        assert result["conversation_mode"] == "assistance_requested"
-
-
-def test_handoff_never_overwrites_human_control_or_closed() -> None:
-    node = make_responder_node(llm_configured=True)
+        assert node(st)["conversation_mode"] == "assistance_requested"
     for mode in ("human_control", "closed"):
-        result = node(
-            _state(handoff=HandoffReason.ASSISTANCE_REQUESTED, conversation_mode=mode)
-        )
-        assert "conversation_mode" not in result
-
-
-def test_non_handoff_does_not_set_conversation_mode() -> None:
-    node = make_responder_node(llm_configured=True)
-    result = node(_state(route="greeting", conversation_mode="active"))
-    assert "conversation_mode" not in result
+        res = node(_state(handoff=HandoffReason.ASSISTANCE_REQUESTED, conversation_mode=mode))
+        assert "conversation_mode" not in res
+    assert "conversation_mode" not in node(_state(route="greeting", conversation_mode="active"))
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "live_mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED]
-)
-async def test_async_responder_suppresses_reply_and_handoff_when_live_mode_is_silent(
-    live_mode: ConversationMode,
-) -> None:
-    cm = ConversationManager()
-    ctx = WorkspaceContext(workspace_id="ws-1")
+@pytest.mark.parametrize("live_mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED])
+async def test_async_responder_silent_active_and_fail_closed(live_mode: ConversationMode) -> None:
+    cm, ctx = ConversationManager(), WorkspaceContext(workspace_id="ws-1")
     await cm.set_mode(ctx, "conv-silent", live_mode, actor="operator-1")
     node = make_responder_node(llm_configured=True, conversation_manager=cm)
-    state = _state(
-        handoff=HandoffReason.ASSISTANCE_REQUESTED,
-        draft_answer="Should never be emitted",
-        conversation_mode="active",
-    ).model_copy(update={"conversation_id": "conv-silent"})
-
-    result = await node(state)
-    assert result == {
+    silent = await node(
+        _state(
+            handoff=HandoffReason.ASSISTANCE_REQUESTED,
+            draft_answer="Should never be emitted",
+            conversation_mode="active",
+        ).model_copy(update={"conversation_id": "conv-silent"})
+    )
+    assert silent == {
         "conversation_mode": live_mode.value,
         "handoff": None,
         "sub_agent_id": "customer_support",
     }
-    assert "messages" not in result
-    assert "execution_trace" not in result
+    assert "messages" not in silent and "execution_trace" not in silent
 
+    if live_mode is ConversationMode.HUMAN_CONTROL:
+        await cm.get_or_create_thread(ctx, "conv-active")
+        ho = await node(
+            _state(
+                handoff=HandoffReason.ASSISTANCE_REQUESTED, conversation_mode="active"
+            ).model_copy(update={"conversation_id": "conv-active"})
+        )
+        _assert_contract(ho)
+        _assert_handoff_event(ho, reason=HandoffReason.ASSISTANCE_REQUESTED)
+        assert (ho["conversation_mode"], ho["sub_agent_id"]) == (
+            "assistance_requested",
+            "customer_support",
+        )
+        gr = await node(
+            _state(route="greeting", conversation_mode="active").model_copy(
+                update={"conversation_id": "conv-active"}
+            )
+        )
+        _assert_contract(gr)
+        _assert_no_handoff_event(gr)
+        assert (gr["conversation_mode"], gr["sub_agent_id"]) == ("active", "customer_support")
 
-@pytest.mark.asyncio
-async def test_async_responder_preserves_active_transitions_and_sub_agent() -> None:
-    cm = ConversationManager()
-    ctx = WorkspaceContext(workspace_id="ws-1")
-    await cm.get_or_create_thread(ctx, "conv-active")
-    node = make_responder_node(llm_configured=True, conversation_manager=cm)
+        class _FailingCM(ConversationManager):
+            async def get_thread(self, ctx, conversation_id):  # noqa: ANN001
+                raise RuntimeError("db down")
 
-    handoff_state = _state(
-        handoff=HandoffReason.ASSISTANCE_REQUESTED,
-        conversation_mode="active",
-    ).model_copy(update={"conversation_id": "conv-active"})
-    handoff_result = await node(handoff_state)
-    _assert_contract(handoff_result)
-    _assert_handoff_event(handoff_result, reason=HandoffReason.ASSISTANCE_REQUESTED)
-    assert handoff_result["conversation_mode"] == "assistance_requested"
-    assert handoff_result["sub_agent_id"] == "customer_support"
-
-    greeting_state = _state(
-        route="greeting",
-        conversation_mode="active",
-    ).model_copy(update={"conversation_id": "conv-active"})
-    greeting_result = await node(greeting_state)
-    _assert_contract(greeting_result)
-    _assert_no_handoff_event(greeting_result)
-    assert greeting_result["conversation_mode"] == "active"
-    assert greeting_result["sub_agent_id"] == "customer_support"
-
-
-@pytest.mark.asyncio
-async def test_async_responder_fails_closed_when_get_thread_raises() -> None:
-    class _FailingCM(ConversationManager):
-        async def get_thread(self, ctx, conversation_id):  # noqa: ANN001
-            raise RuntimeError("db down")
-
-    node = make_responder_node(llm_configured=True, conversation_manager=_FailingCM())
-    state = _state(route="greeting").model_copy(update={"conversation_id": "conv-err"})
-    with pytest.raises(RuntimeError, match="db down"):
-        await node(state)
+        err_node = make_responder_node(llm_configured=True, conversation_manager=_FailingCM())
+        with pytest.raises(RuntimeError, match="db down"):
+            await err_node(_state(route="greeting").model_copy(update={"conversation_id": "c-err"}))

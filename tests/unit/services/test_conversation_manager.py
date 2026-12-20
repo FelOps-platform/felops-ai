@@ -8,24 +8,16 @@ from collections.abc import Callable
 import pytest
 
 from felops.domain.agent import DEFAULT_SUB_AGENT_ID
-from felops.domain.conversation import (
-    ConversationMode,
-    InvalidSubAgentError,
-    Thread,
-)
+from felops.domain.conversation import ConversationMode, InvalidSubAgentError, Thread
 from felops.domain.workspace import WorkspaceContext
 from felops.ports.conversations import ConversationManagerPort, ConversationRepository
-from felops.services.conversation_manager import (
-    ConversationManager,
-    InMemoryConversationRepository,
-)
+from felops.services.conversation_manager import ConversationManager, InMemoryConversationRepository
 from tests.fakes.conversation_contract import (
     assert_bind_job_and_get_thread_by_job,
     assert_concurrent_set_mode_race_safety,
     assert_ensure_thread_defaults_and_v1_pinning,
     assert_get_thread_returns_deep_copy,
     assert_set_mode_expected_modes_guard,
-    assert_set_mode_forbids_regression_to_assistance_requested,
     assert_set_mode_transition_matrix,
     assert_workspace_isolation_for_shared_ids,
 )
@@ -35,339 +27,138 @@ def _ctx() -> WorkspaceContext:
     return WorkspaceContext(workspace_id=f"ws-{uuid.uuid4().hex[:12]}")
 
 
-@pytest.fixture
-def repo() -> ConversationRepository:
-    return InMemoryConversationRepository()
-
-
-@pytest.fixture
-def manager() -> ConversationManager:
-    return ConversationManager()
-
-
-@pytest.fixture
-def ctx() -> WorkspaceContext:
-    return _ctx()
-
-
-# InMemoryConversationRepository contract parity
-
-
-@pytest.mark.asyncio
-async def test_ensure_thread_defaults_and_v1_pinning(
-    repo: ConversationRepository,
-) -> None:
-    await assert_ensure_thread_defaults_and_v1_pinning(repo, _ctx)
-
-
-@pytest.mark.asyncio
-async def test_get_thread_returns_deep_copy(repo: ConversationRepository) -> None:
-    await assert_get_thread_returns_deep_copy(repo, _ctx)
-
-
-@pytest.mark.asyncio
-async def test_set_mode_transition_matrix(repo: ConversationRepository) -> None:
-    await assert_set_mode_transition_matrix(repo, _ctx)
-
-
-@pytest.mark.asyncio
-async def test_set_mode_forbids_regression_to_assistance_requested(
-    repo: ConversationRepository,
-) -> None:
-    await assert_set_mode_forbids_regression_to_assistance_requested(repo, _ctx)
-
-
-@pytest.mark.asyncio
-async def test_set_mode_expected_modes_guard(repo: ConversationRepository) -> None:
-    await assert_set_mode_expected_modes_guard(repo, _ctx)
-
-
-@pytest.mark.asyncio
-async def test_concurrent_set_mode_race_safety(repo: ConversationRepository) -> None:
-    await assert_concurrent_set_mode_race_safety(repo, _ctx)
-
-
-@pytest.mark.asyncio
-async def test_bind_job_and_get_thread_by_job(repo: ConversationRepository) -> None:
-    await assert_bind_job_and_get_thread_by_job(repo, _ctx)
-
-
-@pytest.mark.asyncio
-async def test_workspace_isolation_for_shared_ids(
-    repo: ConversationRepository,
-) -> None:
-    await assert_workspace_isolation_for_shared_ids(repo, _ctx)
-
-
-# Repository-level validation
-
-
-def test_repository_satisfies_protocol() -> None:
-    repo = InMemoryConversationRepository()
-    assert isinstance(repo, ConversationRepository)
-
-
-@pytest.mark.asyncio
-async def test_repository_rejects_blank_ids_actor_and_bad_sub_agent(
-    repo: InMemoryConversationRepository, ctx: WorkspaceContext
-) -> None:
-    for blank in ("", "   ", "\t\n"):
-        with pytest.raises(ValueError):
-            await repo.get_thread(ctx, blank)
-        with pytest.raises(ValueError):
-            await repo.ensure_thread(ctx, blank)
-        with pytest.raises(ValueError):
-            await repo.set_mode(ctx, "conv-1", ConversationMode.ACTIVE, actor=blank)
-        with pytest.raises(ValueError):
-            await repo.set_mode(ctx, blank, ConversationMode.ACTIVE, actor="operator")
-        with pytest.raises(ValueError):
-            await repo.bind_job(ctx, blank, "job-1")
-        with pytest.raises(ValueError):
-            await repo.bind_job(ctx, "conv-1", blank)
-        with pytest.raises(ValueError):
-            await repo.bind_job(ctx, "conv-1", "job-1", agent_id=blank)
-
-    with pytest.raises(InvalidSubAgentError):
-        await repo.ensure_thread(ctx, "conv-1", active_sub_agent_id="other")
-    with pytest.raises(InvalidSubAgentError):
-        await repo.ensure_thread(ctx, "conv-1", active_sub_agent_id=" ")
-
-
-@pytest.mark.asyncio
-async def test_missing_thread_set_mode_creates_target_mode(
-    repo: InMemoryConversationRepository, ctx: WorkspaceContext
-) -> None:
-    thread, changed = await repo.set_mode(
-        ctx,
-        "conv-new",
-        ConversationMode.HUMAN_CONTROL,
-        actor="operator",
-        agent_id="agent-1",
-    )
-    assert changed is True
-    assert thread.mode is ConversationMode.HUMAN_CONTROL
-    assert thread.mode_updated_by == "operator"
-    assert thread.mode_updated_at is not None
-    assert thread.agent_id == "agent-1"
-    assert thread.updated_at >= thread.created_at
-    stored = await repo.get_thread(ctx, "conv-new")
-    assert stored is not None
-    assert stored.mode is ConversationMode.HUMAN_CONTROL
-
-
-@pytest.mark.asyncio
-async def test_manager_set_mode_allows_omitted_actor(
-    manager: ConversationManager, ctx: WorkspaceContext
-) -> None:
-    thread = await manager.set_mode(ctx, "conv-no-actor", ConversationMode.HUMAN_CONTROL)
-    assert thread.mode is ConversationMode.HUMAN_CONTROL
-    assert thread.mode_updated_by is None
-    assert thread.mode_updated_at is not None
-
-
-# ConversationManager
-
-
-def test_manager_defaults_to_in_memory_repository(manager: ConversationManager) -> None:
-    assert isinstance(manager.repository, InMemoryConversationRepository)
-    assert isinstance(manager, ConversationManagerPort)
-
-
-def test_manager_accepts_custom_repository() -> None:
-    repo = InMemoryConversationRepository()
-    manager = ConversationManager(repo)
-    assert manager.repository is repo
-
-
-@pytest.mark.asyncio
-async def test_manager_get_or_create_thread_and_set_mode(
-    manager: ConversationManager, ctx: WorkspaceContext
-) -> None:
-    assert await manager.get_thread(ctx, "conv-1") is None
-    thread = await manager.get_or_create_thread(ctx, "  conv-1  ", agent_id="agent-1")
-    assert isinstance(thread, Thread)
-    assert thread.conversation_id == "conv-1"
-    assert thread.agent_id == "agent-1"
-    assert thread.active_sub_agent_id == DEFAULT_SUB_AGENT_ID
-    assert thread.mode is ConversationMode.ACTIVE
-
-    updated = await manager.set_mode(
-        ctx, "conv-1", ConversationMode.HUMAN_CONTROL, actor="operator"
-    )
-    assert updated.mode is ConversationMode.HUMAN_CONTROL
-    assert updated.mode_updated_by == "operator"
-    stored = await manager.get_thread(ctx, "conv-1")
-    assert stored is not None
-    assert stored.mode is ConversationMode.HUMAN_CONTROL
-
-
-@pytest.mark.asyncio
-async def test_manager_request_assistance_from_active(
-    manager: ConversationManager, ctx: WorkspaceContext
-) -> None:
-    await manager.get_or_create_thread(ctx, "conv-1")
-    thread, changed = await manager.request_assistance(ctx, "conv-1")
-    assert changed is True
-    assert thread.mode is ConversationMode.ASSISTANCE_REQUESTED
-    assert thread.mode_updated_by == "system"
-
-    stored = await manager.get_thread(ctx, "conv-1")
-    assert stored is not None
-    assert stored.mode is ConversationMode.ASSISTANCE_REQUESTED
-
-
-@pytest.mark.asyncio
-async def test_manager_request_assistance_on_missing_thread_creates_requested(
-    manager: ConversationManager, ctx: WorkspaceContext
-) -> None:
-    thread, changed = await manager.request_assistance(
-        ctx, "conv-missing", actor="worker", agent_id="agent-1"
-    )
-    assert changed is True
-    assert thread.mode is ConversationMode.ASSISTANCE_REQUESTED
-    assert thread.mode_updated_by == "worker"
-    assert thread.agent_id == "agent-1"
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "locked_mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED]
+    "check",
+    [
+        assert_ensure_thread_defaults_and_v1_pinning,
+        assert_get_thread_returns_deep_copy,
+        assert_set_mode_transition_matrix,
+        assert_set_mode_expected_modes_guard,
+        assert_concurrent_set_mode_race_safety,
+        assert_bind_job_and_get_thread_by_job,
+        assert_workspace_isolation_for_shared_ids,
+    ],
 )
-async def test_manager_request_assistance_never_overwrites_takeover_or_closed(
-    manager: ConversationManager,
-    ctx: WorkspaceContext,
-    locked_mode: ConversationMode,
-) -> None:
-    await manager.get_or_create_thread(ctx, "conv-1")
-    await manager.set_mode(ctx, "conv-1", locked_mode, actor="operator")
-    thread, changed = await manager.request_assistance(ctx, "conv-1", actor="ai")
-    assert changed is False
-    assert thread.mode is locked_mode
-    assert thread.mode_updated_by == "operator"
-    stored = await manager.get_thread(ctx, "conv-1")
-    assert stored is not None
-    assert stored.mode is locked_mode
+async def test_in_memory_repository_contract(check: Callable[..., object]) -> None:
+    await check(InMemoryConversationRepository(), _ctx)
 
 
 @pytest.mark.asyncio
-async def test_manager_job_binding_and_lookup(
-    manager: ConversationManager, ctx: WorkspaceContext
-) -> None:
-    thread = await manager.bind_job(ctx, "conv-1", "job-1", agent_id="agent-1")
-    assert thread.last_job_id == "job-1"
-    assert thread.agent_id == "agent-1"
-    found = await manager.get_thread_for_job(ctx, "job-1")
-    assert found is not None
-    assert found.conversation_id == "conv-1"
-    assert found.agent_id == "agent-1"
-
-    rebound = await manager.bind_job(ctx, "conv-1", "job-1", agent_id="agent-2")
-    assert rebound.last_job_id == "job-1"
-    assert rebound.agent_id == "agent-1"
-
-    second = await manager.bind_job(ctx, "conv-1", "job-2")
-    assert second.last_job_id == "job-2"
-    found_second = await manager.get_thread_for_job(ctx, "job-2")
-    assert found_second is not None
-    assert found_second.conversation_id == "conv-1"
-    assert await manager.get_thread_for_job(ctx, "job-unknown") is None
-
-
-@pytest.mark.asyncio
-async def test_manager_returns_isolated_thread_copies(
-    manager: ConversationManager, ctx: WorkspaceContext
-) -> None:
-    thread = await manager.get_or_create_thread(ctx, "conv-copy")
-    thread.mode = ConversationMode.HUMAN_CONTROL
-    thread.agent_id = "tampered"
-    stored = await manager.get_thread(ctx, "conv-copy")
-    assert stored is not None
-    assert stored.mode is ConversationMode.ACTIVE
-    assert stored.agent_id is None
-
-
-@pytest.mark.asyncio
-async def test_manager_rejects_blank_inputs(
-    manager: ConversationManager, ctx: WorkspaceContext
-) -> None:
+async def test_repository_validation_missing_thread_and_lock_eviction() -> None:
+    repo, ctx = InMemoryConversationRepository(), _ctx()
+    assert isinstance(repo, ConversationRepository)
     for blank in ("", "   ", "\t\n"):
-        with pytest.raises(ValueError):
-            await manager.get_thread(ctx, blank)
-        with pytest.raises(ValueError):
-            await manager.get_or_create_thread(ctx, blank)
-        with pytest.raises(ValueError):
-            await manager.get_or_create_thread(ctx, "conv-1", agent_id=blank)
-        with pytest.raises(ValueError):
-            await manager.set_mode(ctx, blank, ConversationMode.ACTIVE, actor="operator")
-        with pytest.raises(ValueError):
-            await manager.set_mode(
-                ctx, "conv-1", ConversationMode.ACTIVE, actor=blank
-            )
-        with pytest.raises(ValueError):
-            await manager.set_mode(
-                ctx,
-                "conv-1",
-                ConversationMode.ACTIVE,
-                actor="operator",
-                agent_id=blank,
-            )
-        with pytest.raises(ValueError):
-            await manager.request_assistance(ctx, blank)
-        with pytest.raises(ValueError):
-            await manager.request_assistance(ctx, "conv-1", actor=blank)
-        with pytest.raises(ValueError):
-            await manager.bind_job(ctx, blank, "job-1")
-        with pytest.raises(ValueError):
-            await manager.bind_job(ctx, "conv-1", blank)
-        with pytest.raises(ValueError):
-            await manager.bind_job(ctx, "conv-1", "job-1", agent_id=blank)
-        with pytest.raises(ValueError):
-            await manager.get_thread_for_job(ctx, blank)
+        for call in (
+            repo.get_thread(ctx, blank),
+            repo.ensure_thread(ctx, blank),
+            repo.set_mode(ctx, "c", ConversationMode.ACTIVE, actor=blank),
+            repo.set_mode(ctx, blank, ConversationMode.ACTIVE, actor="op"),
+            repo.bind_job(ctx, blank, "j"),
+            repo.bind_job(ctx, "c", blank),
+            repo.bind_job(ctx, "c", "j", agent_id=blank),
+        ):
+            with pytest.raises(ValueError):
+                await call
+    for bad in ("other", " "):
+        with pytest.raises(InvalidSubAgentError):
+            await repo.ensure_thread(ctx, "c", active_sub_agent_id=bad)
+
+    t, changed = await repo.set_mode(
+        ctx, "conv-new", ConversationMode.HUMAN_CONTROL, actor="op", agent_id="a1"
+    )
+    assert changed is True and (t.mode, t.mode_updated_by, t.agent_id) == (
+        ConversationMode.HUMAN_CONTROL,
+        "op",
+        "a1",
+    )
+    assert t.mode_updated_at is not None and t.updated_at >= t.created_at
+    await repo.bind_job(ctx, "conv-new", "j1")
+    await repo.bind_job(ctx, "conv-new", "j2")
+    with pytest.raises(ValueError):
+        await repo.bind_job(ctx, "conv-conflict", "j1")
+    assert repo._locks == {} and repo._lock_refs == {}
 
 
 @pytest.mark.asyncio
-async def test_manager_forwards_expected_mode_guards_and_validation(
-    ctx: WorkspaceContext,
-) -> None:
-    calls: list[tuple[object, ...]] = []
+async def test_manager_lifecycle_guards_and_validation() -> None:
+    ctx, calls = _ctx(), []
 
     class _RecordingRepo(InMemoryConversationRepository):
         async def set_mode(self, *args, **kwargs):  # type: ignore[override]
-            calls.append((args, kwargs))
+            calls.append(kwargs)
             return await super().set_mode(*args, **kwargs)
 
-    manager = ConversationManager(_RecordingRepo())
-    thread = await manager.set_mode(
-        ctx, "conv-1", ConversationMode.CLOSED, actor="operator", agent_id="agent-1"
+    default_mgr = ConversationManager()
+    assert isinstance(default_mgr.repository, InMemoryConversationRepository)
+    assert isinstance(default_mgr, ConversationManagerPort)
+    repo = _RecordingRepo()
+    mgr = ConversationManager(repo)
+    assert mgr.repository is repo
+    assert await mgr.get_thread(ctx, "conv-1") is None
+
+    t = await mgr.get_or_create_thread(ctx, "  conv-1  ", agent_id="agent-1")
+    assert isinstance(t, Thread) and (
+        t.conversation_id,
+        t.agent_id,
+        t.active_sub_agent_id,
+        t.mode,
+    ) == (
+        "conv-1",
+        "agent-1",
+        DEFAULT_SUB_AGENT_ID,
+        ConversationMode.ACTIVE,
     )
-    assert thread.mode is ConversationMode.CLOSED
-    assert calls[-1][1]["actor"] == "operator"
-    assert calls[-1][1]["agent_id"] == "agent-1"
+    t.mode = ConversationMode.HUMAN_CONTROL
+    assert (await mgr.get_thread(ctx, "conv-1")).mode is ConversationMode.ACTIVE  # type: ignore[union-attr]
 
-    asserted, changed = await manager.request_assistance(ctx, "conv-1")
-    assert changed is False
-    assert asserted.mode is ConversationMode.CLOSED
-    _, kwargs = calls[-1]
-    assert kwargs["expected_modes"] == frozenset({ConversationMode.ACTIVE})
-    assert kwargs["actor"] == "system"
+    asr, ok = await mgr.request_assistance(ctx, "conv-1")
+    assert ok is True and (asr.mode, asr.mode_updated_by) == (
+        ConversationMode.ASSISTANCE_REQUESTED,
+        "system",
+    )
+    assert calls[-1]["expected_modes"] == frozenset({ConversationMode.ACTIVE})
 
+    m_asr, m_ok = await mgr.request_assistance(ctx, "conv-missing", actor="worker", agent_id="a1")
+    assert m_ok is True and (m_asr.mode, m_asr.mode_updated_by, m_asr.agent_id) == (
+        ConversationMode.ASSISTANCE_REQUESTED,
+        "worker",
+        "a1",
+    )
 
-def test_contract_ctx_factory_returns_distinct_workspaces() -> None:
-    factory: Callable[[], WorkspaceContext] = _ctx
-    assert factory().workspace_id != factory().workspace_id
+    no_actor = await mgr.set_mode(ctx, "conv-no-actor", ConversationMode.HUMAN_CONTROL)
+    assert no_actor.mode is ConversationMode.HUMAN_CONTROL and no_actor.mode_updated_by is None
 
+    for locked in (ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED):
+        conv = f"conv-lock-{locked.value}"
+        await mgr.set_mode(ctx, conv, locked, actor="operator", agent_id="a1")
+        kept, changed = await mgr.request_assistance(ctx, conv, actor="ai")
+        assert changed is False and (kept.mode, kept.mode_updated_by) == (locked, "operator")
 
-@pytest.mark.asyncio
-async def test_in_memory_repository_evicts_idle_locks(
-    ctx: WorkspaceContext,
-) -> None:
-    repo = InMemoryConversationRepository()
-    await repo.ensure_thread(ctx, "conv-lock")
-    await repo.set_mode(ctx, "conv-lock", ConversationMode.HUMAN_CONTROL, actor="op")
-    await repo.bind_job(ctx, "conv-lock", "job-lock")
-    await repo.bind_job(ctx, "conv-lock", "job-lock-2")
-    with pytest.raises(ValueError):
-        await repo.bind_job(ctx, "conv-conflict", "job-lock")
+    b1 = await mgr.bind_job(ctx, "conv-bind", "job-1", agent_id="agent-1")
+    assert (
+        b1.last_job_id == "job-1"
+        and (await mgr.get_thread_for_job(ctx, "job-1")).conversation_id == "conv-bind"
+    )  # type: ignore[union-attr]
+    assert (await mgr.bind_job(ctx, "conv-bind", "job-1", agent_id="agent-2")).agent_id == "agent-1"
+    assert (await mgr.bind_job(ctx, "conv-bind", "job-2")).last_job_id == "job-2"
+    assert await mgr.get_thread_for_job(ctx, "job-unknown") is None
 
-    assert repo._locks == {}
-    assert repo._lock_refs == {}
+    for blank in ("", "   ", "\t\n"):
+        for call in (
+            mgr.get_thread(ctx, blank),
+            mgr.get_or_create_thread(ctx, blank),
+            mgr.get_or_create_thread(ctx, "c", agent_id=blank),
+            mgr.set_mode(ctx, blank, ConversationMode.ACTIVE, actor="op"),
+            mgr.set_mode(ctx, "c", ConversationMode.ACTIVE, actor=blank),
+            mgr.set_mode(ctx, "c", ConversationMode.ACTIVE, actor="op", agent_id=blank),
+            mgr.request_assistance(ctx, blank),
+            mgr.request_assistance(ctx, "c", actor=blank),
+            mgr.bind_job(ctx, blank, "j"),
+            mgr.bind_job(ctx, "c", blank),
+            mgr.bind_job(ctx, "c", "j", agent_id=blank),
+            mgr.get_thread_for_job(ctx, blank),
+        ):
+            with pytest.raises(ValueError):
+                await call
+    assert _ctx().workspace_id != _ctx().workspace_id

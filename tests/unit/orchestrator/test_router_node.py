@@ -62,72 +62,42 @@ class TestHumanControl:
 
 class TestMakeRouterNode:
     def test_returns_sync_router_when_no_conversation_manager(self):
-        assert make_router_node() is router
-        assert make_router_node(None) is router
+        assert make_router_node() is router and make_router_node(None) is router
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED]
-    )
+    @pytest.mark.parametrize("mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED])
     async def test_async_refreshes_silent_mode_and_sub_agent_id(self, mode: ConversationMode):
-        cm = ConversationManager()
-        ctx = WorkspaceContext(workspace_id="ws-test")
+        cm, ctx = ConversationManager(), WorkspaceContext(workspace_id="ws-test")
         await cm.set_mode(ctx, "conv-silent", mode, actor="op-1")
-        node = make_router_node(cm)
-        state = AgentState(
-            workspace_id="ws-test",
-            agent_id="agent-test",
-            conversation_id="conv-silent",
-            conversation_mode="active",
-            messages=[HumanMessage(content="I want to speak to a human")],
+        state = _state("I want to speak to a human", conversation_mode="active").model_copy(
+            update={"conversation_id": "conv-silent"}
         )
-        result = await node(state)
-        assert result == {
+        assert await make_router_node(cm)(state) == {
             "route": "human_control",
             "conversation_mode": mode.value,
             "sub_agent_id": DEFAULT_SUB_AGENT_ID,
         }
 
     @pytest.mark.asyncio
-    async def test_async_refreshes_resumed_active_mode_and_classifies(self):
-        cm = ConversationManager()
-        ctx = WorkspaceContext(workspace_id="ws-test")
+    async def test_async_refreshes_active_and_falls_back_when_missing_or_blank(self):
+        cm, ctx = ConversationManager(), WorkspaceContext(workspace_id="ws-test")
         await cm.request_assistance(ctx, "conv-active", actor="system")
         await cm.set_mode(ctx, "conv-active", ConversationMode.ACTIVE)
         node = make_router_node(cm)
-        state = AgentState(
-            workspace_id="ws-test",
-            agent_id="agent-test",
-            conversation_id="conv-active",
-            conversation_mode="assistance_requested",
-            messages=[HumanMessage(content="What is your refund policy?")],
-        )
-        result = await node(state)
-        assert result == {
+        active = _state(
+            "What is your refund policy?", conversation_mode="assistance_requested"
+        ).model_copy(update={"conversation_id": "conv-active"})
+        assert await node(active) == {
             "route": "question",
             "conversation_mode": ConversationMode.ACTIVE.value,
             "sub_agent_id": DEFAULT_SUB_AGENT_ID,
         }
-
-    @pytest.mark.asyncio
-    async def test_async_missing_thread_and_blank_conv_fall_back_to_state(self):
-        cm = ConversationManager()
-        node = make_router_node(cm)
-        missing = AgentState(
-            workspace_id="ws-test",
-            agent_id="agent-test",
-            conversation_id="conv-missing",
-            conversation_mode="closed",
-            messages=[HumanMessage(content="What is your refund policy?")],
+        missing = _state("What is your refund policy?", conversation_mode="closed").model_copy(
+            update={"conversation_id": "conv-missing"}
         )
         assert await node(missing) == {"route": "human_control"}
-
-        blank = AgentState(
-            workspace_id="ws-test",
-            agent_id="agent-test",
-            conversation_id="  ",
-            conversation_mode="active",
-            messages=[HumanMessage(content="hello")],
+        blank = _state("hello", conversation_mode="active").model_copy(
+            update={"conversation_id": "  "}
         )
         assert await node(blank) == {"route": "greeting"}
 

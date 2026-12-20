@@ -212,10 +212,9 @@ async def test_multi_turn_graph_resets_low_confidence_state_across_turns():
     assert second_result["messages"][-1].content == "Hello! How can I help you today?"
 
 
-@pytest.mark.asyncio
-async def test_closed_mode_exits_silently_without_llm_retrieval_or_guardrail_refusal():
-    retriever = FakeRetriever()
-    retriever.seed(
+def _delivery_retriever() -> FakeRetriever:
+    r = FakeRetriever()
+    r.seed(
         [
             RetrievedChunk(
                 chunk_id="delivery-1",
@@ -228,7 +227,12 @@ async def test_closed_mode_exits_silently_without_llm_retrieval_or_guardrail_ref
         workspace_id="ws-e2e",
         agent_id="agent-e2e",
     )
-    llm = JsonAnswerLLM()
+    return r
+
+
+@pytest.mark.asyncio
+async def test_closed_mode_exits_silently_without_llm_retrieval_or_guardrail_refusal():
+    retriever, llm = _delivery_retriever(), JsonAnswerLLM()
     graph = build_graph(
         llm=llm,
         prompt_store=FilePromptStore(ROOT / "prompts"),
@@ -238,35 +242,24 @@ async def test_closed_mode_exits_silently_without_llm_retrieval_or_guardrail_ref
     state, config = _state("What is the return window?", thread="closed-mode")
     state.conversation_mode = "closed"
     result = await graph.ainvoke(state, config=config)
-
-    assert result["route"] == "human_control"
-    assert result["guardrails_blocked"] is False
-    assert not any(isinstance(message, AIMessage) for message in result["messages"])
-    assert not any(event.event_type == "message.final" for event in result["execution_trace"])
-    assert not any(event.event_type == "retrieval.completed" for event in result["execution_trace"])
-    assert llm.requests == []
-    assert retriever.calls == []
+    assert result["route"] == "human_control" and result["guardrails_blocked"] is False
+    assert not any(isinstance(m, AIMessage) for m in result["messages"])
+    assert not any(
+        e.event_type in {"message.final", "retrieval.completed"} for e in result["execution_trace"]
+    )
+    assert llm.requests == [] and retriever.calls == []
 
 
 @pytest.mark.asyncio
 async def test_graph_with_conversation_manager_silences_and_resumes_with_checkpoint_history():
-    cm = ConversationManager()
-    ctx = WorkspaceContext(workspace_id="ws-e2e")
-    retriever = FakeRetriever()
-    retriever.seed(
-        [
-            RetrievedChunk(
-                chunk_id="delivery-1",
-                source_id="shipping-delivery",
-                content="Standard delivery costs AED 25.",
-                score=0.95,
-                metadata={"source_name": "Shipping and delivery"},
-            )
-        ],
-        workspace_id="ws-e2e",
-        agent_id="agent-e2e",
+    from felops.domain.conversation import InvalidModeTransitionError
+
+    cm, ctx, retriever, llm = (
+        ConversationManager(),
+        WorkspaceContext(workspace_id="ws-e2e"),
+        _delivery_retriever(),
+        JsonAnswerLLM(),
     )
-    llm = JsonAnswerLLM()
     graph = build_graph(
         llm=llm,
         prompt_store=FilePromptStore(ROOT / "prompts"),
@@ -277,17 +270,14 @@ async def test_graph_with_conversation_manager_silences_and_resumes_with_checkpo
     await cm.set_mode(ctx, "cm-flow", ConversationMode.HUMAN_CONTROL, actor="op-1")
     silent_state, config = _state("Customer question during takeover", thread="cm-flow")
     silent_result = await graph.ainvoke(silent_state, config=config)
-
-    assert silent_result["conversation_mode"] == "human_control"
-    assert silent_result["route"] == "human_control"
+    assert (silent_result["conversation_mode"], silent_result["route"]) == (
+        "human_control",
+        "human_control",
+    )
     assert silent_result["guardrails_blocked"] is False
     assert not any(isinstance(m, AIMessage) for m in silent_result["messages"])
     assert not any(e.event_type == "message.final" for e in silent_result["execution_trace"])
-    assert llm.requests == []
-    assert retriever.calls == []
-
-    # One-way MVP: human_control cannot revert; assistance_requested can dismiss to active.
-    from felops.domain.conversation import InvalidModeTransitionError
+    assert llm.requests == [] and retriever.calls == []
 
     with pytest.raises(InvalidModeTransitionError):
         await cm.set_mode(ctx, "cm-flow", ConversationMode.ACTIVE, actor="op-1")
@@ -301,19 +291,14 @@ async def test_graph_with_conversation_manager_silences_and_resumes_with_checkpo
     )
     await cm.request_assistance(ctx, "cm-active", actor="system")
     await cm.set_mode(ctx, "cm-active", ConversationMode.ACTIVE)
-    resumed_state, active_config = _state(
-        "How much does standard delivery cost?", thread="cm-active"
-    )
+    resumed_state, active_cfg = _state("How much does standard delivery cost?", thread="cm-active")
     resumed_state.conversation_mode = "assistance_requested"
-    resumed_result = await resumed_graph.ainvoke(resumed_state, config=active_config)
-
-    assert resumed_result["conversation_mode"] == "active"
-    assert len(llm.requests) == 1
-    assert any(isinstance(m, AIMessage) for m in resumed_result["messages"])
-    human_texts = [
-        m.content for m in resumed_result["messages"] if isinstance(m, HumanMessage)
+    resumed = await resumed_graph.ainvoke(resumed_state, config=active_cfg)
+    assert resumed["conversation_mode"] == "active" and len(llm.requests) == 1
+    assert any(isinstance(m, AIMessage) for m in resumed["messages"])
+    assert [m.content for m in resumed["messages"] if isinstance(m, HumanMessage)] == [
+        "How much does standard delivery cost?"
     ]
-    assert human_texts == ["How much does standard delivery cost?"]
 
 
 @pytest.mark.asyncio
@@ -322,8 +307,7 @@ async def test_graph_with_conversation_manager_fails_closed_when_get_thread_rais
         async def get_thread(self, ctx, conversation_id):  # noqa: ANN001
             raise RuntimeError("db down")
 
-    llm = JsonAnswerLLM()
-    retriever = FakeRetriever()
+    llm, retriever = JsonAnswerLLM(), FakeRetriever()
     graph = build_graph(
         llm=llm,
         prompt_store=FilePromptStore(ROOT / "prompts"),
@@ -333,6 +317,4 @@ async def test_graph_with_conversation_manager_fails_closed_when_get_thread_rais
     state, config = _state("How much does standard delivery cost?", thread="cm-fail-closed")
     with pytest.raises(RuntimeError, match="db down"):
         await graph.ainvoke(state, config=config)
-
-    assert llm.requests == []
-    assert retriever.calls == []
+    assert llm.requests == [] and retriever.calls == []
