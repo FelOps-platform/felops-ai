@@ -100,11 +100,12 @@ No HTTP routes are added in Task `4.2` (`POST /workspaces/{workspace_id}/convers
 
 ### Slice 5 — Live & online E2E integration suite & Docker stack verification (`gamalosama1/task-4.2`)
 
-- [ ] **In Progress** · **Depends on:** Slice 4 · **Satisfies:** `AC-8`, `AC-9`
+- [x] **Done** · **Depends on:** Slice 4 · **Satisfies:** `AC-8`, `AC-9`
 - **Scope:** Add `tests/integration/test_conversations_live.py` covering live Postgres 16 contract + restart durability, live DeepSeek takeover silence + context-preserving resume + MockBackend webhooks, and live handoff/race/closed/isolation behavior. Boot local Docker stack reusing existing `felops_teidata` volume (no BGE-M3 redownload), run live suite + live HTTP/Qdrant/TEI smoke checks, run all offline gates, and update `docs/project-context.md`.
 - **Areas:** `tests/integration/test_conversations_live.py`, `docs/project-context.md`.
 - **Verification:** Live `pytest tests/integration/test_conversations_live.py -v -s`, live stack smoke check against `http://localhost:8000`, plus all CI checks.
 - **Worker tier:** `opencode` (moderate) + coordinator live verification.
+- **Session notes:** OpenCode created `tests/integration/test_conversations_live.py`; coordinator review caught `repo_1.set_mode(...)` tuple unpacking, strengthened Turn 3 takeover tool-suppression (`lookup_order` enabled), and added a Turn 1 `get_thread_for_job` assertion — all 3 fixed by the same worker. Live Docker stack booted reusing `felops_teidata` (`tei-cpu` healthy in 16s, zero redownload; `api` applied `0005_conversations` and synced 6 tools). Live suite `tests/integration/test_conversations_live.py` passed **3/3 in 12.98s**; live HTTP/TEI BGE-M3/Qdrant/Postgres 16/Mock Backend/DeepSeek smoke check passed 100% (Turn 1 grounded AED 25, Turn 2 `human_control` silent with `sse_events=0` + `job.completed` webhook, Turn 3 resumed active recalling `FELOPS-7788`, Turn 4 handoff transitioning `active → assistance_requested` with `handoff.requested`, cleanup `204`); offline CI gates all passed (`ruff`, `lint-imports` 7/7, Compose config check, `check-agent-workflow.sh`, `pytest -m "not live"`: `2981 passed, 2 skipped, 53 deselected in 111.42s`).
 
 ## 5. Risks, deploy order & rollback
 

@@ -146,10 +146,30 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   [`0003_idempotency_ledger.sql`](../src/felops/adapters/postgres/sql/0003_idempotency_ledger.sql)
   (`idempotency_ledger` table with `PRIMARY KEY (workspace_id, idem_key)` and a `created_at` index), and
   [`0004_knowledge_sources.sql`](../src/felops/adapters/postgres/sql/0004_knowledge_sources.sql)
-  (durable `knowledge_sources` table with status invariants and an agent-purge index). Postgres
+  (durable `knowledge_sources` table with status invariants and an agent-purge index), and
+  [`0005_conversations.sql`](../src/felops/adapters/postgres/sql/0005_conversations.sql)
+  (`conversations`, `conversation_messages`, and `conversation_jobs` tables for Task `4.2`). Postgres
   vendors (`psycopg`, `psycopg_pool`,
   `langgraph_checkpoint_postgres`) are forbidden across `services`, `orchestrator`, `domain`,
   `ports`, and `api` via `import-linter` (`7` contracts) and deferred off import paths.
+- **Conversation Manager (Task 4.2)** ([`domain/conversation.py`](../src/felops/domain/conversation.py), [`ports/conversations.py`](../src/felops/ports/conversations.py), [`services/conversation_manager.py`](../src/felops/services/conversation_manager.py), [`adapters/postgres/conversations.py`](../src/felops/adapters/postgres/conversations.py)):
+  Durable workspace-scoped thread metadata (`mode`: `active | assistance_requested | human_control | closed`,
+  V1 pinned `active_sub_agent_id="customer_support"`, `audience="external"`), 1-based monotonic ordered
+  messages (`message_id`-idempotent), and job-to-thread bindings. `ALLOWED_MODE_TRANSITIONS` prevents
+  `human_control` and `closed` from regressing to `assistance_requested`, and `request_assistance()`
+  uses conditional `expected_modes={ACTIVE}` under a distinct `conv:`-prefixed Postgres transaction
+  advisory lock (`InMemoryConversationRepository` has contract parity). `guardrails_in` skips
+  `block_predicate` for silent modes (`human_control`, `closed`) while `make_router_node` refreshes
+  live mode and routes silent turns straight to `END` with zero LLM/retrieval/tool/SSE reply activity
+  and `job.completed` (`status="done"`) still delivered; `responder` sets `assistance_requested` from
+  `active` on handoff; `MessageService` binds jobs and appends inbound messages only after
+  `jobs.create()` returns `created=True` (no duplicate/orphan rows on repeated `Idempotency-Key` or
+  `409`), refreshes live mode before `graph.astream()`, persists `handoff.requested` before SSE
+  publish, and records `message.final` (including buffered approval holding replies) fail-soft.
+  `get_conversation_manager` ([`deps.py`](../src/felops/api/deps.py)) exposes the port without
+  importing Postgres vendors (`POST .../mode` belongs to Task `4.3`). Live-verified against Postgres 16,
+  Qdrant, TEI BGE-M3, Mock Backend webhooks, and DeepSeek (`tests/integration/test_conversations_live.py`
+  3/3 passed; live Docker HTTP smoke check passed 100%).
 - **Wiring** ([`container.py`](../src/felops/app/container.py), [`main.py`](../src/felops/api/main.py)):
   the file prompt store when the prompts root exists, LiteLLM when a real key and provider are set,
   TEI embeddings and Qdrant when their URLs are set, `PostgresPool` (`Container.postgres`) and
@@ -158,7 +178,10 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   runs `message_service.shutdown()` before closing the pool), `Container.jobs` wiring
   `PostgresJobRepository(PostgresPool)` when Postgres is active (falling back to
   `InMemoryJobRepository` otherwise) into both `MessageService` and `get_jobs`
-  ([`deps.py`](../src/felops/api/deps.py)), `BackendConnector` when
+  ([`deps.py`](../src/felops/api/deps.py)), `Container.conversation_repository` /
+  `Container.conversation_manager` wiring `PostgresConversationRepository(PostgresPool)` when Postgres
+  is active (falling back to `InMemoryConversationRepository` otherwise) into `build_graph()`,
+  `MessageService`, and `get_conversation_manager` ([`deps.py`](../src/felops/api/deps.py)), `BackendConnector` when
   `BACKEND__URL` and `AUTH__AI_IDENTITY_TOKEN` are set, a dense retriever over embeddings/vector
   store, an ingestion pipeline (`HttpSourceFetcher`, `LightweightPdfParser` over `pdfplumber` +
   `pypdfium2` and `LightweightDocxParser` over `python-docx` + `lxml`, with `LocalFileImageStore`
@@ -245,7 +268,8 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   against `ToolRegistry.effective_for` (`DENY` outside `E_s` or on missing `agent_config`) and
   `requires_approval` (`REQUIRE_APPROVAL` / `ALLOW`), and is wired into `policy_check` in
   [`graph.py`](../src/felops/orchestrator/graph.py).
-- **Ports** ([`ports/`](../src/felops/ports/)): connector, embedding, events, ingestion, jobs,
+- **Ports** ([`ports/`](../src/felops/ports/)): connector, conversations (`ConversationRepository`,
+  `ConversationManagerPort`), embedding, events, ingestion, jobs,
   knowledge_sources, ledger (`IdempotencyLedger`, `CorruptLedgerEntryError`), llm, memory,
   planner (`PlannerPort`), policy, prompts, retrieval, tools, vector. No memory adapter exists.
 - **Mocks** ([`mocks/`](../mocks/)): the mock backend serves `/catalog`, `/catalog/push`, config
@@ -356,9 +380,11 @@ was not read.
 | 3.11 | Ingestion status machine | Done ([brief](work/3.11-ingestion-status/brief.md), [plan](work/3.11-ingestion-status/plan.md)) | [#42](https://github.com/FelOps-platform/felops-ai/issues/42) | [#167](https://github.com/FelOps-platform/felops-ai/pull/167) |
 | 3.12 | Heading-aware chunking | Done ([brief](work/3.12-heading-aware-chunking/brief.md), [plan](work/3.12-heading-aware-chunking/plan.md), [review](work/3.12-heading-aware-chunking/review-pr-169.md)) | [#43](https://github.com/FelOps-platform/felops-ai/issues/43) | [#169](https://github.com/FelOps-platform/felops-ai/pull/169) |
 
-**P4 and later:** not started; every issue from [#44](https://github.com/FelOps-platform/felops-ai/issues/44)
-to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with no PR
-([issue list](https://github.com/FelOps-platform/felops-ai/issues)).
+**P4, Config, modes, preview:** Task `4.2` implemented and live-verified (pending PR merge); remaining issues (`#44`, `#46`–`#53`) and P5+ issues through `#114` remain open with no PR ([issue list](https://github.com/FelOps-platform/felops-ai/issues)).
+
+| ID | Task | State | Issue | PR |
+| --- | --- | --- | --- | --- |
+| 4.2 | Conversation Manager | Verified ([brief](work/4.2-conversation-manager/brief.md), [plan](work/4.2-conversation-manager/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#45](https://github.com/FelOps-platform/felops-ai/issues/45) (close on merge) | Pending (`gamalosama1/task-4.2`) |
 
 ## In flight
 

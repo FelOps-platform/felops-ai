@@ -43,8 +43,8 @@ Task `4.2` delivers the Conversation Manager domain model, ports, Postgres and i
 - [x] **AC-5 (Race-safe `assistance_requested` handoff):** On AI handoff (`handoff.requested`), `active → assistance_requested` is persisted before event publication and never overwrites an already-active `human_control` or `closed` mode.
 - [x] **AC-6 (`closed` mode silence & reopen):** `closed` mode silences AI replies without violating Contract §3.1 `409` active-job semantics and supports explicit reopen (`closed → active | human_control`).
 - [x] **AC-7 (Idempotency & job-to-thread binding):** Duplicate `Idempotency-Key` submissions and `409 ConversationBusy` conflicts do not append duplicate or orphan messages; every created interactive and resume job is bound via `bind_job` and retrievable via `get_thread_for_job`.
-- [ ] **AC-8 (Isolation, durability & repo gates):** Strict workspace isolation holds across repositories and runtime paths, state survives Postgres pool/container restarts, and Ruff, all 7 `import-linter` contracts, offline pytest, Compose config check, and agent-harness check pass.
-- [ ] **AC-9 (Live online verification):** End-to-end live verification passes against Postgres 16, Qdrant, existing TEI BGE-M3 volume, Mock Backend, and real DeepSeek LLM from `.env`.
+- [x] **AC-8 (Isolation, durability & repo gates):** Strict workspace isolation holds across repositories and runtime paths, state survives Postgres pool/container restarts, and Ruff, all 7 `import-linter` contracts, offline pytest, Compose config check, and agent-harness check pass.
+- [x] **AC-9 (Live online verification):** End-to-end live verification passes against Postgres 16, Qdrant, existing TEI BGE-M3 volume, Mock Backend, and real DeepSeek LLM from `.env`.
 
 ## References
 
