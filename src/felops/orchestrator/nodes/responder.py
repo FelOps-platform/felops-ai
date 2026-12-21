@@ -20,6 +20,7 @@ Import rule: only ``felops.domain`` and ``felops.ports`` (plus ``langchain_core`
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -37,6 +38,9 @@ from felops.orchestrator.nodes._message_utils import (
     latest_human_text,
 )
 from felops.ports.conversations import ConversationManagerPort
+from felops.ports.prompts import PromptNotFound, PromptStore
+
+logger = logging.getLogger(__name__)
 
 _SILENT_MODES: frozenset[str] = frozenset(
     mode.value for mode in SILENT_CONVERSATION_MODES
@@ -279,11 +283,26 @@ def _select_reply(
     return _localized("low_confidence", is_arabic=is_arabic), []
 
 
+def _resolve_responder_version(
+    prompt_store: PromptStore | None, sub_agent_id: str | None
+) -> str | None:
+    if prompt_store is None:
+        return None
+    try:
+        resolved = prompt_store.resolve("responder", sub_agent_id)
+    except PromptNotFound:
+        logger.debug("responder prompt missing: responder")
+        return None
+    return resolved.version if resolved.template.strip() else None
+
+
 def _build_responder_update(
     state: AgentState,
     *,
     llm_configured: bool,
     effective_mode: str,
+    prompt_store: PromptStore | None = None,
+    sub_agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the finalized AIMessage and trace events for a non-silent turn.
 
@@ -342,15 +361,35 @@ def _build_responder_update(
     }
     if handoff is not None and effective_mode == ConversationMode.ACTIVE.value:
         update["conversation_mode"] = ConversationMode.ASSISTANCE_REQUESTED.value
+
+    effective_sub_agent = sub_agent_id if sub_agent_id is not None else state.sub_agent_id
+    version = _resolve_responder_version(prompt_store, effective_sub_agent)
+    merged_versions = dict(state.prompt_versions)
+    if version is not None:
+        merged_versions["responder"] = version
+        update["prompt_versions"] = merged_versions
+    if merged_versions:
+        update["prompt_version_history"] = [
+            {
+                "message_id": message_id,
+                "sub_agent_id": effective_sub_agent,
+                "versions": merged_versions,
+            }
+        ]
     return update
 
 
 def make_responder_node(
     *,
     llm_configured: bool = False,
+    prompt_store: PromptStore | None = None,
     conversation_manager: ConversationManagerPort | None = None,
 ) -> Callable[[AgentState], dict[str, Any] | Awaitable[dict[str, Any]]]:
-    """Create a responder node with P0 stub or P1 fallback behavior."""
+    """Create a responder node with P0 stub or P1 fallback behavior.
+
+    Response selection remains deterministic; the recorded ``responder`` hash tracks
+    template resolution by ``sub_agent_id`` rather than active LLM synthesis.
+    """
     if conversation_manager is None:
 
         def responder_node(state: AgentState) -> dict[str, Any]:
@@ -358,6 +397,7 @@ def make_responder_node(
                 state,
                 llm_configured=llm_configured,
                 effective_mode=state.conversation_mode,
+                prompt_store=prompt_store,
             )
 
         return responder_node
@@ -381,10 +421,15 @@ def make_responder_node(
                 update["sub_agent_id"] = thread.active_sub_agent_id
             return update
 
+        effective_sub_agent = (
+            thread.active_sub_agent_id if thread is not None else state.sub_agent_id
+        )
         update = _build_responder_update(
             state,
             llm_configured=llm_configured,
             effective_mode=effective_mode,
+            prompt_store=prompt_store,
+            sub_agent_id=effective_sub_agent,
         )
         if thread is not None:
             if "conversation_mode" not in update:

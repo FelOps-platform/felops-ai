@@ -12,53 +12,37 @@ from felops.api.deps import get_conversation_manager
 _MISSING = object()
 
 
-def _request_with_container(container: object = _MISSING) -> Request:
+def _req(container: object = _MISSING) -> Request:
     app = FastAPI()
     if container is not _MISSING:
         app.state.container = container
     return Request({"type": "http", "app": app})
 
 
-def test_get_conversation_manager_returns_container_manager() -> None:
-    manager = SimpleNamespace()
-    request = _request_with_container(SimpleNamespace(conversation_manager=manager))
-
-    assert get_conversation_manager(request) is manager
+def test_get_conversation_manager_returns_instance() -> None:
+    mgr = SimpleNamespace()
+    assert get_conversation_manager(_req(SimpleNamespace(conversation_manager=mgr))) is mgr
 
 
 @pytest.mark.parametrize("container", [_MISSING, None], ids=["missing", "none"])
 def test_get_conversation_manager_requires_container(container: object) -> None:
-    request = _request_with_container(container)
-
     with pytest.raises(RuntimeError, match="Container has not been initialized"):
-        get_conversation_manager(request)
+        get_conversation_manager(_req(container))
 
 
-@pytest.mark.parametrize(
-    "manager",
-    [_MISSING, None],
-    ids=["missing", "none"],
-)
-def test_get_conversation_manager_requires_container_manager(manager: object) -> None:
-    container = SimpleNamespace()
-    if manager is not _MISSING:
-        container.conversation_manager = manager
-    request = _request_with_container(container)
-
+@pytest.mark.parametrize("manager", [_MISSING, None], ids=["missing", "none"])
+def test_get_conversation_manager_requires_manager(manager: object) -> None:
+    c = SimpleNamespace() if manager is _MISSING else SimpleNamespace(conversation_manager=manager)
     with pytest.raises(
-        RuntimeError,
-        match="ConversationManager has not been initialized in the container",
+        RuntimeError, match="ConversationManager has not been initialized in the container"
     ):
-        get_conversation_manager(request)
+        get_conversation_manager(_req(c))
 
 
-def test_importing_api_deps_does_not_import_postgres_modules() -> None:
-    code = """
-import sys
-import felops.api.deps
-
-forbidden = ("psycopg", "psycopg_pool", "langgraph_checkpoint_postgres")
-loaded = [name for name in sys.modules if name.split(".", 1)[0] in forbidden]
-assert not loaded, f"unexpected Postgres imports: {loaded}"
-"""
+def test_importing_api_deps_skips_postgres_modules() -> None:
+    code = (
+        "import sys, felops.api.deps; "
+        "bad = ('psycopg', 'psycopg_pool', 'langgraph_checkpoint_postgres'); "
+        "assert not [m for m in sys.modules if m.split('.', 1)[0] in bad]"
+    )
     subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)

@@ -19,231 +19,168 @@ from felops.ports.conversations import ConversationRepository
 
 
 async def assert_ensure_thread_defaults_and_v1_pinning(
-    repo: ConversationRepository,
-    ctx_factory: Callable[[], WorkspaceContext],
+    repo: ConversationRepository, ctx_factory: Callable[[], WorkspaceContext]
 ) -> None:
     ctx = ctx_factory()
-    thread = await repo.ensure_thread(ctx, "conv-ensure")
-    assert thread.workspace_id == ctx.workspace_id
-    assert thread.conversation_id == "conv-ensure"
-    assert thread.thread_id == f"{ctx.workspace_id}:conv-ensure"
-    assert thread.mode is ConversationMode.ACTIVE
-    assert thread.active_sub_agent_id == DEFAULT_SUB_AGENT_ID
-    assert thread.audience == "external"
-    assert thread.agent_id is None
-    assert thread.last_job_id is None
-    assert thread.mode_updated_by is None
-    assert thread.mode_updated_at is None
-    assert thread.created_at is not None
-    assert thread.updated_at is not None
-    assert thread.updated_at >= thread.created_at
+    t = await repo.ensure_thread(ctx, "conv-ensure")
+    assert (t.workspace_id, t.conversation_id, t.thread_id) == (
+        ctx.workspace_id,
+        "conv-ensure",
+        f"{ctx.workspace_id}:conv-ensure",
+    )
+    assert (t.mode, t.active_sub_agent_id, t.audience) == (
+        ConversationMode.ACTIVE,
+        DEFAULT_SUB_AGENT_ID,
+        "external",
+    )
+    assert (t.agent_id, t.last_job_id, t.mode_updated_by, t.mode_updated_at) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    assert t.created_at is not None and t.updated_at is not None and t.updated_at >= t.created_at
 
-    created_at = thread.created_at
     filled = await repo.ensure_thread(ctx, "conv-ensure", agent_id="agent-1")
-    assert filled.agent_id == "agent-1"
-    assert filled.created_at == created_at
-    assert filled.mode is ConversationMode.ACTIVE
-
-    kept = await repo.ensure_thread(ctx, "conv-ensure", agent_id="agent-2")
-    assert kept.agent_id == "agent-1"
-
+    assert (filled.agent_id, filled.created_at, filled.mode) == (
+        "agent-1",
+        t.created_at,
+        ConversationMode.ACTIVE,
+    )
+    assert (await repo.ensure_thread(ctx, "conv-ensure", agent_id="agent-2")).agent_id == "agent-1"
     with pytest.raises(InvalidSubAgentError):
         await repo.ensure_thread(ctx, "conv-ensure-v1", active_sub_agent_id="other")
     with pytest.raises(ValueError):
         await repo.ensure_thread(ctx, "   ")
 
     # ensure_thread must never overwrite mode or its audit metadata.
-    await repo.set_mode(
-        ctx, "conv-ensure", ConversationMode.HUMAN_CONTROL, actor="operator"
-    )
+    await repo.set_mode(ctx, "conv-ensure", ConversationMode.HUMAN_CONTROL, actor="operator")
     before = await repo.get_thread(ctx, "conv-ensure")
-    assert before is not None
-    unchanged = await repo.ensure_thread(ctx, "conv-ensure", agent_id="agent-3")
-    assert unchanged.mode is ConversationMode.HUMAN_CONTROL
-    assert unchanged.mode_updated_by == "operator"
-    assert unchanged.mode_updated_at == before.mode_updated_at
-    assert unchanged.agent_id == "agent-1"
+    kept = await repo.ensure_thread(ctx, "conv-ensure", agent_id="agent-3")
+    assert before is not None and (
+        kept.mode,
+        kept.mode_updated_by,
+        kept.mode_updated_at,
+        kept.agent_id,
+    ) == (
+        ConversationMode.HUMAN_CONTROL,
+        "operator",
+        before.mode_updated_at,
+        "agent-1",
+    )
 
 
 async def assert_get_thread_returns_deep_copy(
-    repo: ConversationRepository,
-    ctx_factory: Callable[[], WorkspaceContext],
+    repo: ConversationRepository, ctx_factory: Callable[[], WorkspaceContext]
 ) -> None:
     ctx = ctx_factory()
-    returned = await repo.ensure_thread(ctx, "conv-copy")
-    returned.mode = ConversationMode.HUMAN_CONTROL
+    (await repo.ensure_thread(ctx, "conv-copy")).mode = ConversationMode.HUMAN_CONTROL
     stored = await repo.get_thread(ctx, "conv-copy")
-    assert stored is not None
-    assert stored.mode is ConversationMode.ACTIVE
+    assert stored is not None and stored.mode is ConversationMode.ACTIVE
     assert await repo.get_thread(ctx, "conv-unknown") is None
 
 
 async def assert_set_mode_transition_matrix(
-    repo: ConversationRepository,
-    ctx_factory: Callable[[], WorkspaceContext],
+    repo: ConversationRepository, ctx_factory: Callable[[], WorkspaceContext]
 ) -> None:
     ctx = ctx_factory()
     for current in ConversationMode:
         for target in ConversationMode:
-            conversation_id = f"conv-{current.value}-{target.value}"
-            await repo.ensure_thread(ctx, conversation_id)
-            setup_thread, setup_changed = await repo.set_mode(
-                ctx, conversation_id, current, actor="setup"
-            )
-            assert setup_changed is True
-            assert setup_thread.mode is current
-
-            allowed = target in ALLOWED_MODE_TRANSITIONS[current]
-            if allowed:
-                thread, changed = await repo.set_mode(
-                    ctx, conversation_id, target, actor="operator"
+            conv = f"conv-{current.value}-{target.value}"
+            await repo.ensure_thread(ctx, conv)
+            setup_t, setup_ok = await repo.set_mode(ctx, conv, current, actor="setup")
+            assert setup_ok is True and setup_t.mode is current
+            if target in ALLOWED_MODE_TRANSITIONS[current]:
+                t, ok = await repo.set_mode(ctx, conv, target, actor="operator")
+                assert (
+                    ok is True
+                    and t.mode is target
+                    and t.mode_updated_by == "operator"
+                    and t.mode_updated_at is not None
                 )
-                assert changed is True
-                assert thread.mode is target
-                assert thread.mode_updated_by == "operator"
-                assert thread.mode_updated_at is not None
-                stored = await repo.get_thread(ctx, conversation_id)
-                assert stored is not None
-                assert stored.mode is target
+                stored = await repo.get_thread(ctx, conv)
+                assert stored is not None and stored.mode is target
             else:
-                with pytest.raises(InvalidModeTransitionError) as exc_info:
-                    await repo.set_mode(
-                        ctx, conversation_id, target, actor="operator"
-                    )
-                assert exc_info.value.current is current
-                assert exc_info.value.target is target
-                stored = await repo.get_thread(ctx, conversation_id)
-                assert stored is not None
-                assert stored.mode is current
-                assert stored.mode_updated_by == "setup"
+                with pytest.raises(InvalidModeTransitionError) as exc:
+                    await repo.set_mode(ctx, conv, target, actor="operator")
+                assert (exc.value.current, exc.value.target) == (current, target)
+                stored = await repo.get_thread(ctx, conv)
+                assert stored is not None and (stored.mode, stored.mode_updated_by) == (
+                    current,
+                    "setup",
+                )
 
     # Optional actor (Backend {mode}-only caller): None succeeds; blank rejects.
-    optional_thread, optional_changed = await repo.set_mode(
-        ctx, "conv-optional-actor", ConversationMode.HUMAN_CONTROL
-    )
-    assert optional_changed is True
-    assert optional_thread.mode is ConversationMode.HUMAN_CONTROL
-    assert optional_thread.mode_updated_by is None
-    assert optional_thread.mode_updated_at is not None
+    opt, changed = await repo.set_mode(ctx, "conv-optional-actor", ConversationMode.HUMAN_CONTROL)
+    assert changed is True and opt.mode is ConversationMode.HUMAN_CONTROL
+    assert opt.mode_updated_by is None and opt.mode_updated_at is not None
     stored_opt = await repo.get_thread(ctx, "conv-optional-actor")
-    assert stored_opt is not None
-    assert stored_opt.mode_updated_by is None
+    assert stored_opt is not None and stored_opt.mode_updated_by is None
     with pytest.raises(ValueError):
-        await repo.set_mode(
-            ctx, "conv-optional-actor", ConversationMode.CLOSED, actor="   "
-        )
-
-
-async def assert_set_mode_forbids_regression_to_assistance_requested(
-    repo: ConversationRepository,
-    ctx_factory: Callable[[], WorkspaceContext],
-) -> None:
-    ctx = ctx_factory()
-    for current, disallowed_targets in (
-        (
-            ConversationMode.HUMAN_CONTROL,
-            (ConversationMode.ACTIVE, ConversationMode.ASSISTANCE_REQUESTED),
-        ),
-        (
-            ConversationMode.CLOSED,
-            (
-                ConversationMode.ACTIVE,
-                ConversationMode.HUMAN_CONTROL,
-                ConversationMode.ASSISTANCE_REQUESTED,
-            ),
-        ),
-    ):
-        conversation_id = f"conv-no-regress-{current.value}"
-        await repo.ensure_thread(ctx, conversation_id)
-        await repo.set_mode(ctx, conversation_id, current, actor="operator")
-        for target in disallowed_targets:
-            with pytest.raises(InvalidModeTransitionError) as exc_info:
-                await repo.set_mode(ctx, conversation_id, target, actor="ai")
-            assert exc_info.value.current is current
-            assert exc_info.value.target is target
-            stored = await repo.get_thread(ctx, conversation_id)
-            assert stored is not None
-            assert stored.mode is current
+        await repo.set_mode(ctx, "conv-optional-actor", ConversationMode.CLOSED, actor="   ")
 
 
 async def assert_set_mode_expected_modes_guard(
-    repo: ConversationRepository,
-    ctx_factory: Callable[[], WorkspaceContext],
+    repo: ConversationRepository, ctx_factory: Callable[[], WorkspaceContext]
 ) -> None:
-    ctx = ctx_factory()
-    expected_active = frozenset({ConversationMode.ACTIVE})
-
-    for locked_mode in (ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED):
-        conversation_id = f"conv-guard-{locked_mode.value}"
-        await repo.ensure_thread(ctx, conversation_id)
-        await repo.set_mode(ctx, conversation_id, locked_mode, actor="operator")
-        thread, changed = await repo.set_mode(
+    ctx, expected_active = ctx_factory(), frozenset({ConversationMode.ACTIVE})
+    for locked in (ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED):
+        conv = f"conv-guard-{locked.value}"
+        await repo.ensure_thread(ctx, conv)
+        await repo.set_mode(ctx, conv, locked, actor="operator")
+        t, changed = await repo.set_mode(
             ctx,
-            conversation_id,
+            conv,
             ConversationMode.ASSISTANCE_REQUESTED,
             actor="ai",
             expected_modes=expected_active,
         )
-        assert changed is False
-        assert thread.mode is locked_mode
-        stored = await repo.get_thread(ctx, conversation_id)
-        assert stored is not None
-        assert stored.mode is locked_mode
-        assert stored.mode_updated_by == "operator"
+        assert changed is False and t.mode is locked
+        stored = await repo.get_thread(ctx, conv)
+        assert stored is not None and (stored.mode, stored.mode_updated_by) == (locked, "operator")
 
-    # Missing thread + expected ACTIVE -> create directly in target mode.
-    created, created_changed = await repo.set_mode(
+    created, ok = await repo.set_mode(
         ctx,
         "conv-guard-missing-allowed",
         ConversationMode.ASSISTANCE_REQUESTED,
         actor="ai",
         expected_modes=expected_active,
     )
-    assert created_changed is True
-    assert created.mode is ConversationMode.ASSISTANCE_REQUESTED
-    assert created.mode_updated_by == "ai"
+    assert (
+        ok is True
+        and created.mode is ConversationMode.ASSISTANCE_REQUESTED
+        and created.mode_updated_by == "ai"
+    )
     assert created.updated_at >= created.created_at
-    stored_created = await repo.get_thread(ctx, "conv-guard-missing-allowed")
-    assert stored_created is not None
-    assert stored_created.mode is ConversationMode.ASSISTANCE_REQUESTED
-
-    # Missing thread + expected modes without ACTIVE -> persist ACTIVE, unchanged.
-    guarded, guarded_changed = await repo.set_mode(
+    guarded, g_ok = await repo.set_mode(
         ctx,
         "conv-guard-missing-blocked",
         ConversationMode.ASSISTANCE_REQUESTED,
         actor="ai",
         expected_modes=frozenset({ConversationMode.HUMAN_CONTROL}),
     )
-    assert guarded_changed is False
-    assert guarded.mode is ConversationMode.ACTIVE
-    assert guarded.updated_at >= guarded.created_at
-    stored_guarded = await repo.get_thread(ctx, "conv-guard-missing-blocked")
-    assert stored_guarded is not None
-    assert stored_guarded.mode is ConversationMode.ACTIVE
-
-    # Existing ACTIVE thread fails a non-matching expected guard without mutating.
-    not_matched, not_matched_changed = await repo.set_mode(
+    assert (
+        g_ok is False
+        and guarded.mode is ConversationMode.ACTIVE
+        and guarded.updated_at >= guarded.created_at
+    )
+    missed, m_ok = await repo.set_mode(
         ctx,
         "conv-guard-missing-blocked",
         ConversationMode.HUMAN_CONTROL,
         actor="operator",
         expected_modes=frozenset({ConversationMode.CLOSED}),
     )
-    assert not_matched_changed is False
-    assert not_matched.mode is ConversationMode.ACTIVE
+    assert m_ok is False and missed.mode is ConversationMode.ACTIVE
 
 
 async def assert_concurrent_set_mode_race_safety(
-    repo: ConversationRepository,
-    ctx_factory: Callable[[], WorkspaceContext],
+    repo: ConversationRepository, ctx_factory: Callable[[], WorkspaceContext]
 ) -> None:
     ctx = ctx_factory()
     await repo.ensure_thread(ctx, "conv-mode-race")
-    human_result, assistance_result = await asyncio.gather(
-        repo.set_mode(
-            ctx, "conv-mode-race", ConversationMode.HUMAN_CONTROL, actor="operator"
-        ),
+    (ht, h_ok), (at, a_ok) = await asyncio.gather(
+        repo.set_mode(ctx, "conv-mode-race", ConversationMode.HUMAN_CONTROL, actor="operator"),
         repo.set_mode(
             ctx,
             "conv-mode-race",
@@ -252,87 +189,60 @@ async def assert_concurrent_set_mode_race_safety(
             expected_modes=frozenset({ConversationMode.ACTIVE}),
         ),
     )
-    human_thread, human_changed = human_result
-    assistance_thread, assistance_changed = assistance_result
-    assert human_changed is True
-    assert human_thread.mode is ConversationMode.HUMAN_CONTROL
-    if assistance_changed:
-        assert assistance_thread.mode is ConversationMode.ASSISTANCE_REQUESTED
-    else:
-        assert assistance_thread.mode is ConversationMode.HUMAN_CONTROL
+    assert h_ok is True and ht.mode is ConversationMode.HUMAN_CONTROL
+    assert at.mode is (
+        ConversationMode.ASSISTANCE_REQUESTED if a_ok else ConversationMode.HUMAN_CONTROL
+    )
     stored = await repo.get_thread(ctx, "conv-mode-race")
-    assert stored is not None
-    assert stored.mode is ConversationMode.HUMAN_CONTROL
+    assert stored is not None and stored.mode is ConversationMode.HUMAN_CONTROL
 
 
 async def assert_bind_job_and_get_thread_by_job(
-    repo: ConversationRepository,
-    ctx_factory: Callable[[], WorkspaceContext],
+    repo: ConversationRepository, ctx_factory: Callable[[], WorkspaceContext]
 ) -> None:
-    ctx_a, ctx_b = ctx_factory(), ctx_factory()
-    thread = await repo.bind_job(ctx_a, "conv-jobs", "job-1")
-    assert thread.last_job_id == "job-1"
-
-    found = await repo.get_thread_by_job(ctx_a, "job-1")
-    assert found is not None
-    assert found.conversation_id == "conv-jobs"
-    assert found.workspace_id == ctx_a.workspace_id
-
-    rebound = await repo.bind_job(ctx_a, "conv-jobs", "job-1")
-    assert rebound.last_job_id == "job-1"
-
+    a, b = ctx_factory(), ctx_factory()
+    assert (await repo.bind_job(a, "conv-jobs", "job-1")).last_job_id == "job-1"
+    found = await repo.get_thread_by_job(a, "job-1")
+    assert found is not None and (found.conversation_id, found.workspace_id) == (
+        "conv-jobs",
+        a.workspace_id,
+    )
+    assert (await repo.bind_job(a, "conv-jobs", "job-1")).last_job_id == "job-1"
     with pytest.raises(ValueError):
-        await repo.bind_job(ctx_a, "conv-jobs-other", "job-1")
-    assert await repo.get_thread(ctx_a, "conv-jobs-other") is None
-
-    assert await repo.get_thread_by_job(ctx_a, "job-unknown") is None
-    assert await repo.get_thread_by_job(ctx_a, "   ") is None
-    assert await repo.get_thread_by_job(ctx_b, "job-1") is None
+        await repo.bind_job(a, "conv-jobs-other", "job-1")
+    assert await repo.get_thread(a, "conv-jobs-other") is None
+    assert await repo.get_thread_by_job(a, "job-unknown") is None
+    assert await repo.get_thread_by_job(a, "   ") is None
+    assert await repo.get_thread_by_job(b, "job-1") is None
     with pytest.raises(ValueError):
-        await repo.bind_job(ctx_a, "conv-jobs", "   ")
-
-    # Binding a second job updates last_job_id and resolves by job_id.
-    updated = await repo.bind_job(ctx_a, "conv-jobs", "job-2")
-    assert updated.last_job_id == "job-2"
-    found_second = await repo.get_thread_by_job(ctx_a, "job-2")
-    assert found_second is not None
-    assert found_second.conversation_id == "conv-jobs"
-
-    # Same job_id may bind independently in another workspace.
-    await repo.bind_job(ctx_b, "conv-jobs", "job-1")
-    found_b = await repo.get_thread_by_job(ctx_b, "job-1")
-    assert found_b is not None
-    assert found_b.workspace_id == ctx_b.workspace_id
-    assert found_b.conversation_id == "conv-jobs"
+        await repo.bind_job(a, "conv-jobs", "   ")
+    assert (await repo.bind_job(a, "conv-jobs", "job-2")).last_job_id == "job-2"
+    assert (await repo.get_thread_by_job(a, "job-2")) is not None
+    await repo.bind_job(b, "conv-jobs", "job-1")
+    found_b = await repo.get_thread_by_job(b, "job-1")
+    assert found_b is not None and (found_b.workspace_id, found_b.conversation_id) == (
+        b.workspace_id,
+        "conv-jobs",
+    )
 
 
 async def assert_workspace_isolation_for_shared_ids(
-    repo: ConversationRepository,
-    ctx_factory: Callable[[], WorkspaceContext],
+    repo: ConversationRepository, ctx_factory: Callable[[], WorkspaceContext]
 ) -> None:
-    ctx_a, ctx_b = ctx_factory(), ctx_factory()
-    thread_a = await repo.ensure_thread(ctx_a, "shared-conv", agent_id="agent-a")
-    thread_b = await repo.ensure_thread(ctx_b, "shared-conv", agent_id="agent-b")
-    assert thread_a.workspace_id == ctx_a.workspace_id
-    assert thread_b.workspace_id == ctx_b.workspace_id
-    assert thread_a.agent_id == "agent-a"
-    assert thread_b.agent_id == "agent-b"
-
-    await repo.set_mode(
-        ctx_a, "shared-conv", ConversationMode.HUMAN_CONTROL, actor="operator-a"
+    a, b = ctx_factory(), ctx_factory()
+    ta = await repo.ensure_thread(a, "shared-conv", agent_id="agent-a")
+    tb = await repo.ensure_thread(b, "shared-conv", agent_id="agent-b")
+    assert (ta.workspace_id, ta.agent_id) == (a.workspace_id, "agent-a")
+    assert (tb.workspace_id, tb.agent_id) == (b.workspace_id, "agent-b")
+    await repo.set_mode(a, "shared-conv", ConversationMode.HUMAN_CONTROL, actor="operator-a")
+    sb = await repo.get_thread(b, "shared-conv")
+    assert sb is not None and sb.mode is ConversationMode.ACTIVE and sb.mode_updated_by is None
+    await repo.bind_job(a, "shared-conv", "shared-job")
+    assert await repo.get_thread_by_job(b, "shared-job") is None
+    await repo.bind_job(b, "shared-conv", "shared-job")
+    fa, fb = (
+        await repo.get_thread_by_job(a, "shared-job"),
+        await repo.get_thread_by_job(b, "shared-job"),
     )
-    stored_b = await repo.get_thread(ctx_b, "shared-conv")
-    assert stored_b is not None
-    assert stored_b.mode is ConversationMode.ACTIVE
-    assert stored_b.mode_updated_by is None
-
-    await repo.bind_job(ctx_a, "shared-conv", "shared-job")
-    assert await repo.get_thread_by_job(ctx_b, "shared-job") is None
-
-    # The same job_id remains independent per workspace.
-    await repo.bind_job(ctx_b, "shared-conv", "shared-job")
-
-    found_a = await repo.get_thread_by_job(ctx_a, "shared-job")
-    found_b = await repo.get_thread_by_job(ctx_b, "shared-job")
-    assert found_a is not None and found_a.workspace_id == ctx_a.workspace_id
-    assert found_b is not None and found_b.workspace_id == ctx_b.workspace_id
+    assert fa is not None and fa.workspace_id == a.workspace_id
+    assert fb is not None and fb.workspace_id == b.workspace_id

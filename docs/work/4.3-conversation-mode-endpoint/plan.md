@@ -14,7 +14,7 @@ Expose `POST /workspaces/{workspace_id}/conversations/{conversation_id}/mode` as
 
 | Decision | Choice | Why |
 | --- | --- | --- |
-| Branch stacking | Fast-forward `gamalosama1/task-4.3` onto `gamal/feature/4.2-conversation-manager` (`ff7f89a`) and open stacked PR targeting PR #172's branch | Task `4.3` depends directly on Task `4.2`'s `ConversationManagerPort` and `get_conversation_manager`; PR stays open until #172 merges into `dev`. |
+| Branch stacking | Fast-forward `gamalosama1/task-4.3` onto `gamal/feature/4.2-conversation-manager` (`ff7f89a`); after PR #172 and PR #174 merged into `dev`, merged `origin/dev` (`9f34759`) and retargeted PR #173 to `dev` | Task `4.3` depends directly on Task `4.2`'s `ConversationManagerPort` and `get_conversation_manager`; PR #173 is now ready for review and merge into `dev`. |
 | Manual mode literal | `ManualConversationMode = Literal["active", "human_control", "closed"]` | Matches `MANUAL_CONVERSATION_MODES`; rejects internal `assistance_requested` state with `422`. |
 | Strict request body | `ConfigDict(extra="forbid")` on `SetConversationModeRequest` | Rejects typos like `actor_id` or `updated_by` with `422` instead of silently persisting `mode_updated_by = NULL`. |
 | Optional `actor` coercion | Reuse `coerce_domain_id` for non-`None` `actor` with `max_length=255` | Accepts `{mode}`-only and string/integer actors matching repo ID conventions while rejecting booleans, blanks, floats, collections, and oversized strings. |

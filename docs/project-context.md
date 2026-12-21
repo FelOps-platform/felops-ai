@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Phase 4 Tasks 4.2 & 4.3 — Conversation Manager & mode endpoint offline + live Docker stack verification, 20 December 2026)
+## Verified technical state (updated for Phase 4 Tasks 4.1–4.3 — Prompt templates, Conversation Manager & mode endpoint, 21 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -234,11 +234,19 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **Prompts** ([`file_store.py`](../src/felops/adapters/prompts/file_store.py)): files under
   [`prompts/`](../prompts/) keyed by `sub_agent_id`, falling back to `prompts/platform/`; the version
   is a content hash, and files are reread on every call
-  ([#147](https://github.com/FelOps-platform/felops-ai/pull/147)). The reasoner resolves `default`,
-  `persona` and `wizard_block` ([`reasoner.py`](../src/felops/orchestrator/nodes/reasoner.py));
-  planner uses [`planner.md`](../prompts/platform/planner.md) through `PromptStore`, and
-  [`domain/prompts.py`](../src/felops/domain/prompts.py) shares sanitization and wizard-block
-  rendering with the reasoner. No node loads `router.md` or `responder.md`.
+  ([#147](https://github.com/FelOps-platform/felops-ai/pull/147)). Task 4.1 adds
+  [`tool_block.md`](../prompts/platform/tool_block.md) (`[[tool_ids]]`) and
+  [`planner_tool_block.md`](../prompts/platform/planner_tool_block.md) (`[[tools_list]]`),
+  generalizes single-pass `render_slots` in [`domain/prompts.py`](../src/felops/domain/prompts.py),
+  and wires `prompt_store` across `router`, `planner`, `reasoner`, and `responder` via
+  [`graph.py`](../src/felops/orchestrator/graph.py). Every template actually applied on a turn
+  records its `sha256:<16 hex>` hash in `AgentState.prompt_versions` (reset to `{}` in
+  `guardrails_in` each turn) and `PlanResult.prompt_versions`; `responder` appends a per-turn
+  snapshot to `AgentState.prompt_version_history` (and `message_service.py` logs the latest map
+  at `INFO` on job completion) so prior-turn hashes survive resets without altering `execution_trace`
+  or Contract §9 `message.final` payloads. `router` skips resolution in `human_control`,
+  `wizard_block` is recorded only when rendered non-empty, and `reasoner` gates `tool_block` on
+  the winning attempt actually appending it.
 - **Tool domain** ([`domain/tools.py`](../src/felops/domain/tools.py), [`ports/tools.py`](../src/felops/ports/tools.py)):
   `SideEffectClass`, `ToolSpec`, `ToolOutcome` (including `deduplicated`), `ExecutionScope`, `ToolCallRequest`,
   `ProposedToolCall`, `ToolResult`, `ToolError`, `mock_preview_write`, pure `effective_tools(P, S)`
@@ -322,7 +330,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   config check on pushes and pull requests to `dev` and `main`. CI sets no `LLM__API_KEY`, so the
   `live` tests skip ([`test_litellm_live.py`](../tests/unit/adapters/test_litellm_live.py)).
 
-## Execution Plan progress (local git and GitHub, 20 December 2026)
+## Execution Plan progress (local git and GitHub, 21 December 2026)
 
 Task names follow the Execution Plan at `ffa6fa3`. States come from GitHub issues and pull requests:
 Done is a closed issue with a merged PR; In review is an open PR; Not started is an open issue with
@@ -396,12 +404,13 @@ was not read.
 | 3.11 | Ingestion status machine | Done ([brief](work/3.11-ingestion-status/brief.md), [plan](work/3.11-ingestion-status/plan.md)) | [#42](https://github.com/FelOps-platform/felops-ai/issues/42) | [#167](https://github.com/FelOps-platform/felops-ai/pull/167) |
 | 3.12 | Heading-aware chunking | Done ([brief](work/3.12-heading-aware-chunking/brief.md), [plan](work/3.12-heading-aware-chunking/plan.md), [review](work/3.12-heading-aware-chunking/review-pr-169.md)) | [#43](https://github.com/FelOps-platform/felops-ai/issues/43) | [#169](https://github.com/FelOps-platform/felops-ai/pull/169) |
 
-**P4, Config, modes, preview:** Tasks `4.2` and `4.3` implemented and live-verified (pending PR merge); remaining issues (`#44`, `#47`–`#53`) and P5+ issues through `#114` remain open with no PR ([issue list](https://github.com/FelOps-platform/felops-ai/issues)).
+**P4, Config, modes, preview:** Tasks `4.1` ([#174](https://github.com/FelOps-platform/felops-ai/pull/174)) and `4.2` ([#172](https://github.com/FelOps-platform/felops-ai/pull/172)) merged; Task `4.3` verified with [PR #173](https://github.com/FelOps-platform/felops-ai/pull/173) targeting `dev`; remaining issues (`#47`–`#53`) and P5+ issues through `#114` remain open with no PR ([issue list](https://github.com/FelOps-platform/felops-ai/issues)).
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
-| 4.2 | Conversation Manager | Verified ([brief](work/4.2-conversation-manager/brief.md), [plan](work/4.2-conversation-manager/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#45](https://github.com/FelOps-platform/felops-ai/issues/45) (close on merge) | [#172](https://github.com/FelOps-platform/felops-ai/pull/172) |
-| 4.3 | `POST .../conversations/{id}/mode` | Verified ([brief](work/4.3-conversation-mode-endpoint/brief.md), [plan](work/4.3-conversation-mode-endpoint/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#46](https://github.com/FelOps-platform/felops-ai/issues/46) (close on merge) | Pending (`gamalosama1/task-4.3`, stacked on [#172](https://github.com/FelOps-platform/felops-ai/pull/172)) |
+| 4.1 | File prompt templates v1 | Done ([brief](work/4.1-file-prompt-templates-v1/brief.md), [plan](work/4.1-file-prompt-templates-v1/plan.md)) | [#44](https://github.com/FelOps-platform/felops-ai/issues/44) | [#174](https://github.com/FelOps-platform/felops-ai/pull/174) |
+| 4.2 | Conversation Manager | Done ([brief](work/4.2-conversation-manager/brief.md), [plan](work/4.2-conversation-manager/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#45](https://github.com/FelOps-platform/felops-ai/issues/45) | [#172](https://github.com/FelOps-platform/felops-ai/pull/172) |
+| 4.3 | `POST .../conversations/{id}/mode` | Verified ([brief](work/4.3-conversation-mode-endpoint/brief.md), [plan](work/4.3-conversation-mode-endpoint/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#46](https://github.com/FelOps-platform/felops-ai/issues/46) (close on merge) | [#173](https://github.com/FelOps-platform/felops-ai/pull/173) |
 
 ## In flight
 
@@ -423,9 +432,10 @@ was not read.
   LangGraph's `custom` stream ([`emit_to_stream`](../src/felops/orchestrator/stream_events.py)), while
   `state.execution_trace` records `retrieval.completed`, `approval.required`, `approval.resolved`, and `message.final`. The canonical
   `/trace` endpoint and Postgres events table are task 4.4.
-- **Router and responder prompts are inactive:** `prompts/platform/router.md` and
-  `prompts/platform/responder.md` exist, but `router` and `responder` are deterministic Python nodes,
-  so editing those files has no runtime effect until tasks 4.7 and 4.1.
+- **Router and responder remain deterministic:** `router` and `responder` now resolve
+  `prompts/platform/router.md` and `prompts/platform/responder.md` by `sub_agent_id` to record
+  content-hash versions in `AgentState.prompt_versions` (Task 4.1), but neither invokes an LLM yet;
+  LLM routing belongs to Task 4.7.
 - **SSE replay is process-local:** [`EventBus`](../src/felops/services/event_bus.py) keeps a bounded
   history of 1000 events per conversation in memory; a restart wipes it and deltas are not retained,
   so durable `Last-Event-ID` replay is task 4.4.
