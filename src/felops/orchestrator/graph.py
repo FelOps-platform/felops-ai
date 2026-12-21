@@ -192,7 +192,10 @@ def build_graph(
     )
     builder.add_node(
         "router",
-        make_router_node(conversation_manager=conversation_manager),
+        make_router_node(
+            conversation_manager=conversation_manager,
+            prompt_store=prompt_store,
+        ),
     )
     builder.add_node(
         "planner",
@@ -236,6 +239,7 @@ def build_graph(
         "responder",
         make_responder_node(
             llm_configured=llm is not None,
+            prompt_store=prompt_store,
             conversation_manager=conversation_manager,
         ),
     )

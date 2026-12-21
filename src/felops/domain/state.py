@@ -182,6 +182,14 @@ class AgentState(BaseModel):
     # Bounding/compaction strategy (windowing, summarization, or offloading to storage)
     # is deferred to P4 (observability & trace compaction).
     execution_trace: Annotated[list[TraceEvent], operator.add] = Field(default_factory=list)
+    # Resolved prompt template content-hash versions for the current turn (reset in guardrails_in).
+    prompt_versions: dict[str, str] = Field(default_factory=dict)
+    # Per-turn snapshots appended in responder so prior-turn hashes survive guardrails_in resets
+    # without adding uncontracted EventType entries to execution_trace (Task 4.4 can project these).
+    # TODO(P4): bounding/compaction deferred alongside execution_trace to Task 4.4.
+    prompt_version_history: Annotated[list[dict[str, Any]], operator.add] = Field(
+        default_factory=list
+    )
 
     # Confidence & handoff
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
