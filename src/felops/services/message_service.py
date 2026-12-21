@@ -41,10 +41,12 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from felops.domain.agent import DEFAULT_AUDIENCE, DEFAULT_SUB_AGENT_ID
+from felops.domain.conversation import SILENT_CONVERSATION_MODES
 from felops.domain.events import EventEnvelope, EventType
 from felops.domain.job import ActiveJobExists, Job, JobSender, JobStatus, JobType
 from felops.domain.state import AgentConfig, ApprovalStatus, TraceEvent
 from felops.domain.workspace import WorkspaceContext, make_thread_id, workspace_ctx_var
+from felops.ports.conversations import ConversationManagerPort
 from felops.ports.events import EventSender
 from felops.ports.jobs import JobRepository
 from felops.ports.tools import ToolRegistryPort
@@ -57,6 +59,7 @@ logger = logging.getLogger(__name__)
 ERROR_INTERNAL = "internal_error"
 ERROR_CANCELLED = "cancelled"
 _CANCELLATION_WEBHOOK_TIMEOUT_SECONDS = 1.5
+_SILENT_MODE_CHECK_INTERVAL_SECONDS = 0.25
 _TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (TimeoutError, ConnectionError)
 
 
@@ -306,6 +309,7 @@ async def run_graph_job(
     channel: str = "",
     sub_agent_id: str = DEFAULT_SUB_AGENT_ID,
     event_sender: EventSender | None = None,
+    conversation_manager: ConversationManagerPort | None = None,
 ) -> None:
     """Run one graph invocation, stream SSE events, and record the job outcome.
 
@@ -320,13 +324,75 @@ async def run_graph_job(
     pending_approval_webhook: EventEnvelope | None = None
     pending_terminal_webhook: EventEnvelope | None = None
     latest_prompt_versions: dict[str, str] = {}
+    live_silent_mode = False
+    last_silent_check_at: float | None = None
+
+    async def _is_live_silent_mode(*, force: bool = False) -> bool:
+        nonlocal live_silent_mode, last_silent_check_at
+        if conversation_manager is None or not job.conversation_id.strip():
+            return False
+        now = asyncio.get_running_loop().time()
+        if (
+            not force
+            and last_silent_check_at is not None
+            and (now - last_silent_check_at) < _SILENT_MODE_CHECK_INTERVAL_SECONDS
+        ):
+            return live_silent_mode
+        try:
+            thread = await conversation_manager.get_thread(ctx, job.conversation_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Conversation mode check failed for job %s (error=%s).",
+                job.job_id,
+                type(exc).__name__,
+            )
+            return live_silent_mode
+        last_silent_check_at = now
+        live_silent_mode = (
+            thread is not None and thread.mode in SILENT_CONVERSATION_MODES
+        )
+        return live_silent_mode
+
+    async def _record_trace_side_effects(trace_event: TraceEvent) -> bool:
+        nonlocal live_silent_mode, last_silent_check_at
+        if conversation_manager is None or not job.conversation_id.strip():
+            return False
+        if trace_event.event_type == EventType.HANDOFF_REQUESTED.value:
+            try:
+                thread, _changed = await conversation_manager.request_assistance(
+                    ctx,
+                    job.conversation_id,
+                    actor="system",
+                    agent_id=job.agent_id,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Conversation request_assistance failed for job %s (error=%s).",
+                    job.job_id,
+                    type(exc).__name__,
+                )
+                return await _is_live_silent_mode(force=True)
+            last_silent_check_at = asyncio.get_running_loop().time()
+            live_silent_mode = thread.mode in SILENT_CONVERSATION_MODES
+            return live_silent_mode
+        if trace_event.event_type == EventType.MESSAGE_FINAL.value:
+            return await _is_live_silent_mode(force=True)
+        if trace_event.event_type == EventType.MESSAGE_DELTA.value:
+            return await _is_live_silent_mode()
+        return False
 
     async def _flush_buffered() -> None:
         nonlocal final_published, pending_approval_webhook
-        if not buffered_approval_events:
-            return
-        approval_envelope: EventEnvelope | None = None
-        for trace_event in buffered_approval_events:
+        while buffered_approval_events:
+            trace_event = buffered_approval_events[0]
+            suppressed = await _record_trace_side_effects(trace_event)
+            buffered_approval_events.pop(0)
+            if suppressed:
+                continue
             captured: list[EventEnvelope] = []
             final_published = (
                 _emit_trace_event_to_bus(
@@ -341,10 +407,10 @@ async def run_graph_job(
                 or final_published
             )
             if (
-                approval_envelope is None
+                pending_approval_webhook is None
                 and trace_event.event_type == EventType.APPROVAL_REQUIRED.value
             ):
-                approval_envelope = (
+                pending_approval_webhook = (
                     captured[0]
                     if captured
                     else _fallback_envelope(
@@ -355,9 +421,7 @@ async def run_graph_job(
                         event_bus=event_bus,
                     )
                 )
-        buffered_approval_events.clear()
-        if approval_envelope is not None:
-            pending_approval_webhook = approval_envelope
+        if pending_approval_webhook is not None:
             await _send_webhook(event_sender, pending_approval_webhook)
             pending_approval_webhook = None
 
@@ -388,6 +452,27 @@ async def run_graph_job(
             logger.warning("Job %s could not transition to running; skipping.", job.job_id)
             return
 
+        if (
+            conversation_manager is not None
+            and isinstance(graph_input, dict)
+            and job.conversation_id.strip()
+        ):
+            try:
+                thread = await conversation_manager.get_thread(ctx, job.conversation_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Conversation mode refresh failed for job %s (error=%s).",
+                    job.job_id,
+                    type(exc).__name__,
+                )
+            else:
+                if thread is not None:
+                    graph_input["conversation_mode"] = thread.mode.value
+                    graph_input["sub_agent_id"] = thread.active_sub_agent_id
+                    sub_agent_id = thread.active_sub_agent_id
+
         async for mode, payload in graph.astream(
             graph_input,
             config=config,
@@ -417,6 +502,8 @@ async def run_graph_job(
                     buffered_approval_events.extend(trace_events)
                 else:
                     for trace_event in trace_events:
+                        if await _record_trace_side_effects(trace_event):
+                            continue
                         final_published = (
                             _emit_trace_event_to_bus(
                                 event_bus,
@@ -431,35 +518,37 @@ async def run_graph_job(
             elif mode == "custom":
                 if isinstance(payload, TraceEvent):
                     # Live node events (tool.*) take the same path as trace events.
-                    final_published = (
-                        _emit_trace_event_to_bus(
-                            event_bus,
-                            job,
-                            channel,
-                            payload,
-                            sub_agent_id,
-                            streamed=streamed,
+                    if not await _record_trace_side_effects(payload):
+                        final_published = (
+                            _emit_trace_event_to_bus(
+                                event_bus,
+                                job,
+                                channel,
+                                payload,
+                                sub_agent_id,
+                                streamed=streamed,
+                            )
+                            or final_published
                         )
-                        or final_published
-                    )
-                    if (
-                        payload.event_type == EventType.MESSAGE_DELTA.value
-                        and channel != "whatsapp"
-                    ):
-                        streamed = True
+                        if (
+                            payload.event_type == EventType.MESSAGE_DELTA.value
+                            and channel != "whatsapp"
+                        ):
+                            streamed = True
                 elif (
                     channel != "whatsapp"
                     and isinstance(payload, dict)
                     and isinstance(payload.get("text"), str)
                 ):
-                    _publish_event(
-                        event_bus,
-                        job,
-                        EventType.MESSAGE_DELTA,
-                        {"text": payload["text"]},
-                        sub_agent_id,
-                    )
-                    streamed = True
+                    if not await _is_live_silent_mode():
+                        _publish_event(
+                            event_bus,
+                            job,
+                            EventType.MESSAGE_DELTA,
+                            {"text": payload["text"]},
+                            sub_agent_id,
+                        )
+                        streamed = True
 
         if paused_approval_id is None and not final_published:
             interrupted, fallback_approval_id = await _extract_interrupt_approval_id(graph, config)
@@ -771,12 +860,14 @@ class MessageService:
         tool_registry: ToolRegistryPort | None = None,
         jobs: JobRepository | None = None,
         event_sender: EventSender | None = None,
+        conversation_manager: ConversationManagerPort | None = None,
     ) -> None:
         self._graph = graph
         self._event_bus = event_bus if event_bus is not None else EventBus()
         self._tool_registry = tool_registry
         self._jobs: JobRepository = jobs if jobs is not None else InMemoryJobRepository()
         self._event_sender = event_sender
+        self._conversation_manager = conversation_manager
         self._in_flight_jobs: dict[tuple[str, str], tuple[WorkspaceContext, Job]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._tasks_by_job: dict[tuple[str, str], asyncio.Task[None]] = {}
@@ -938,7 +1029,18 @@ class MessageService:
             raise DuplicateIdempotencyKey(job)
 
         job_key = (job.workspace_id, job.job_id)
+        task: asyncio.Task[None] | None = None
         try:
+            if self._conversation_manager is not None:
+                thread = await self._conversation_manager.bind_job(
+                    command.workspace,
+                    command.conversation_id,
+                    job.job_id,
+                    agent_id=command.agent_id,
+                )
+                turn_input["conversation_mode"] = thread.mode.value
+                turn_input["sub_agent_id"] = thread.active_sub_agent_id
+
             thread_config["configurable"]["job_id"] = job.job_id
 
             # The background task gets its own context with the workspace bound.
@@ -962,15 +1064,19 @@ class MessageService:
                     self._tasks_by_job.pop(key, None)
 
             task.add_done_callback(_cleanup_task)
-        except Exception:
+        except BaseException as exc:
+            abort_error = (
+                ERROR_CANCELLED
+                if isinstance(exc, asyncio.CancelledError)
+                else ERROR_INTERNAL
+            )
             self._in_flight_jobs.pop(job_key, None)
             self._tasks_by_job.pop(job_key, None)
-            try:
-                await self._transition_job(
-                    command.workspace, job, JobStatus.FAILED, error=ERROR_INTERNAL
-                )
-            except Exception:
-                logger.exception("Failed to transition unstarted job %s to failed.", job.job_id)
+            if task is not None:
+                self._tasks.discard(task)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            await self._fail_unstarted_job(command.workspace, job, error=abort_error)
             raise
         return job
 
@@ -1130,6 +1236,13 @@ class MessageService:
                 )
                 if not finalized:
                     raise ApprovalNotFound(approval_id)
+            if self._conversation_manager is not None and paused_job.conversation_id.strip():
+                await self._conversation_manager.bind_job(
+                    command.workspace,
+                    paused_job.conversation_id,
+                    job.job_id,
+                    agent_id=paused_job.agent_id,
+                )
         except BaseException as exc:
             abort_error = (
                 ERROR_CANCELLED
@@ -1154,10 +1267,11 @@ class MessageService:
         *,
         error: str,
     ) -> None:
-        """Mark an unstarted resume job failed without a completion webhook.
+        """Mark an unstarted job failed without a completion webhook.
 
-        Pre-202 resume setup aborts intentionally emit no ``job.completed``
-        webhook because the resume ``job_id`` was not returned to the Backend.
+        Pre-202 setup aborts in both ``submit_message`` and ``resume_approval``
+        intentionally emit no ``job.completed`` webhook because the ``job_id``
+        was not returned to the Backend.
         """
         try:
             await asyncio.shield(
@@ -1275,6 +1389,7 @@ class MessageService:
                 channel=channel,
                 sub_agent_id=sub_agent_id,
                 event_sender=self._event_sender,
+                conversation_manager=self._conversation_manager,
             )
         except asyncio.CancelledError:
             if not started:
@@ -1319,6 +1434,7 @@ class MessageService:
                 channel=channel,
                 sub_agent_id=sub_agent_id,
                 event_sender=self._event_sender,
+                conversation_manager=self._conversation_manager,
             )
         finally:
             self._in_flight_jobs.pop(job_key, None)

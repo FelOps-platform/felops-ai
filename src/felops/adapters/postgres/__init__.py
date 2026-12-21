@@ -13,6 +13,7 @@ if TYPE_CHECKING:
         make_checkpoint_serializer,
         setup_postgres_checkpointer,
     )
+    from felops.adapters.postgres.conversations import PostgresConversationRepository
     from felops.adapters.postgres.jobs import PostgresJobRepository
     from felops.adapters.postgres.knowledge_sources import PostgresKnowledgeSourceRepository
     from felops.adapters.postgres.ledger import PostgresLedger
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     from felops.adapters.postgres.pool import PostgresPool
 
 _POOL_EXPORTS = frozenset({"PostgresPool"})
+_CONVERSATIONS_EXPORTS = frozenset({"PostgresConversationRepository"})
 _JOBS_EXPORTS = frozenset({"PostgresJobRepository"})
 _KNOWLEDGE_SOURCES_EXPORTS = frozenset({"PostgresKnowledgeSourceRepository"})
 _LEDGER_EXPORTS = frozenset({"PostgresLedger"})
@@ -58,6 +60,7 @@ __all__ = [
     "MigrationChecksumError",
     "MigrationError",
     "PostgresConfig",
+    "PostgresConversationRepository",
     "PostgresJobRepository",
     "PostgresKnowledgeSourceRepository",
     "PostgresLedger",
@@ -79,6 +82,10 @@ def __getattr__(name: str) -> Any:
         from felops.adapters.postgres import pool
 
         return getattr(pool, name)
+    if name in _CONVERSATIONS_EXPORTS:
+        from felops.adapters.postgres import conversations
+
+        return getattr(conversations, name)
     if name in _JOBS_EXPORTS:
         from felops.adapters.postgres import jobs
 

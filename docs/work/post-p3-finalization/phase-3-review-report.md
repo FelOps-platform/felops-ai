@@ -1,6 +1,6 @@
 # Phase 3 Integration Review & Fix Report
 
-- **Branch:** `gamal/finalize-phase-3` (based on `dev` at `38814f9`; no push, no PR yet)
+- **Branch:** `gamal/finalize-phase-3` (based on `dev` at `38814f9`; merged as PR #170, commit `6729540`)
 - **Date:** 2026-12-19
 - **Plan:** [plan.md](plan.md)
 - **Goal checked:** Connect and verify all Phase 3 tasks (`3.1`–`3.12`) live against real Postgres 16, Qdrant, TEI `BAAI/bge-m3` (reusing the cached volume), Mock Backend, SSE streams, webhooks, a live LLM, and a real `api` container restart.
@@ -28,7 +28,7 @@ flowchart LR
   B -->|"POST /approvals/{id}/decision"| RS["Resume Flow (3.4)"]
   RS --> AG
   EX -->|"Backend tools/call"| B
-  EX -->|"failed -> tool_failed (3.9)"| RESP["Responder (never claims success)"]
+  EX -->|"failed -> tool_failed (2.4 / 3.8)"| RESP["Responder (never claims success)"]
   MS -->|"job.completed webhook"| WH
 ```
 
@@ -42,7 +42,7 @@ flowchart LR
 | **3.6** | Postgres `idempotency_ledger` in the executor | Live-verified (rows persisted for reads & writes) |
 | **3.7** | Verifier v0 | Superseded (verification moved to Backend per ADR-0004) |
 | **3.8** | Bounded Planner v0 (max 2 steps, pause-safe duration budget, `plan.created`) | Fixed (`G-2`, `G-3`, `G-4`) and live-verified |
-| **3.9** | Tool failure path (`handoff=tool_failed` / `connector_not_connected`, never claims success) | Live-verified end-to-end incl. post-approval `provider_error` (`#40` ready to close on merge) |
+| **3.9** | Tool failure path (`handoff=tool_failed` / `connector_not_connected`, never claims success) | Superseded — folded into 2.4 (#155), 3.4 (#166), 3.8 (#165), and 5.3 (post-approval failure test updated & expanded in #170) |
 | **3.10** | `BackendWebhookSender` (`job.completed`, `approval.required`, `ingestion.status`) | Live-verified against mock sink |
 | **3.11** | Durable Postgres ingestion status machine, retry, delete, agent purge & dedupe | Live-verified across all source types |
 | **3.12** | Heading-aware chunking (`heading-v1`) with `heading` and `heading_path` metadata | Live-verified in Qdrant |
@@ -55,7 +55,7 @@ We ran two parallel audits first — a **live online audit** (`antigravity`) aga
 
 ### G-1 (High) — Live approval integration test broke after Planner v0 was wired in
 - **What we found:** `tests/integration/test_approval_decision_live.py` failed deterministically (both tests errored out before even pausing for approval). Its fake LLM script returned a raw tool call directly, which worked before Task `3.8`, but now `Planner v0` runs first and rejects `tool_calls` as invalid planner output. Also, post-approval `provider_error` (`tool_failed`) was not separately tested live.
-- **Why it mattered:** The main end-to-end live approval test was broken, hiding whether post-approval resume and Task `3.9` actually passed together with `Planner v0`.
+- **Why it mattered:** The main end-to-end live approval test was broken, hiding whether post-approval resume and Task `3.4`'s post-approval failure checks (folded from superseded `3.9`) actually passed together with `Planner v0`.
 - **How we fixed it (`9879cd1`):** Updated `tests/integration/test_approval_decision_live.py` to return real Planner JSON steps via `raw_step(...)`, assert `plan.created` on pause (and no duplicate on resume), and added `test_live_http_approval_decision_post_approval_provider_error_handoff` so BOTH post-approval `connector_not_connected` and `provider_error` (`handoff=tool_failed`, plan marked failed, no replan, never claims success) pass live against Postgres + HTTP mock backend.
 
 ### G-2 (High) — Order-status questions bypassed the planner
@@ -81,7 +81,7 @@ We ran two parallel audits first — a **live online audit** (`antigravity`) aga
 
 ### G-6 (Medium) — Out-of-date SDD docs
 - **What we found:** Several docs drifted behind merged code:
-  - Task `3.9` (`Tool failure path`) still said `Not started` even though its behavior was implemented and verified.
+  - `#40` (Task `3.9`) was already closed as `Superseded` (folded into `2.4`, `3.4`, `3.8`, and `5.3`; aligned in the follow-up doc update).
   - `docs/tree.txt` missed `0004_knowledge_sources.sql`, `adapters/postgres/knowledge_sources.py`, `ports/knowledge_sources.py`, `heading_chunker.py`, `fingerprint.py`, `retrieval_heading_v1.json`, and work folders `3.11`/`3.12`.
   - `docs/work/2.7-document-parsers/{brief,plan}.md` still said `In Progress`.
   - `docs/work/3.11-ingestion-status/{brief,plan}.md` still said Task `3.10` webhook sink receipt was deferred.
@@ -143,7 +143,7 @@ The stack ran with real Postgres 16 (migrations `0001`–`0004`), Qdrant, TEI `B
 | `tests/integration/test_postgres_checkpointer_live.py` | **6/6 passed** |
 | `tests/integration/test_jobs_live.py` | **4/4 passed** |
 | `tests/integration/test_approval_gate_live.py` | **4/4 passed** |
-| `tests/integration/test_approval_decision_live.py` (incl. new Task `3.9` post-approval `provider_error`) | **3/3 passed** |
+| `tests/integration/test_approval_decision_live.py` (incl. new post-approval `provider_error` test covering Task 3.4's folded failure check) | **3/3 passed** |
 | `tests/integration/test_postgres_ledger_live.py` | **5/5 passed** |
 | `tests/integration/test_planner_v0_live.py` | **9/9 passed** |
 | `tests/integration/test_knowledge_sources_live.py` | **3/3 passed** |

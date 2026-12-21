@@ -45,6 +45,7 @@ from felops.domain.agent import (
 from felops.domain.agent import (
     StrictAgentToolConfig as StrictAgentToolConfig,
 )
+from felops.domain.conversation import ConversationMode
 from felops.domain.plan import Plan as Plan
 from felops.domain.plan import PlanStep as PlanStep
 from felops.domain.policy import Decision, PolicyDecision
@@ -213,6 +214,7 @@ STATE_TYPES: tuple[type, ...] = (
     TraceEvent,
     # StrEnums appearing in state channels
     ApprovalStatus,
+    ConversationMode,
     HandoffReason,
     PolicyDecision,
 )

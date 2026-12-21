@@ -8,9 +8,13 @@ from pathlib import Path
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
-from felops.domain.agent import HandoffReason
+from felops.domain.agent import DEFAULT_SUB_AGENT_ID, HandoffReason
+from felops.domain.conversation import ConversationMode
 from felops.domain.state import AgentState
+from felops.domain.workspace import WorkspaceContext
+from felops.orchestrator.nodes import make_router_node
 from felops.orchestrator.nodes.router import _contains_any, router
+from felops.services.conversation_manager import ConversationManager
 
 _QA_SEED = Path(__file__).resolve().parents[3] / "fixtures" / "qa" / "qa_seed.jsonl"
 
@@ -48,6 +52,54 @@ class TestHumanControl:
     def test_human_control_mode_has_no_handoff(self):
         result = router(_state("hello", conversation_mode="human_control"))
         assert "handoff" not in result
+
+    @pytest.mark.parametrize("text", ["How much is delivery?", "I want to talk to a human"])
+    def test_closed_mode_routes_to_human_control_without_handoff(self, text: str):
+        result = router(_state(text, conversation_mode="closed"))
+        assert result == {"route": "human_control"}
+        assert "handoff" not in result
+
+
+class TestMakeRouterNode:
+    def test_returns_sync_router_when_no_conversation_manager(self):
+        assert make_router_node() is router and make_router_node(None) is router
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED])
+    async def test_async_refreshes_silent_mode_and_sub_agent_id(self, mode: ConversationMode):
+        cm, ctx = ConversationManager(), WorkspaceContext(workspace_id="ws-test")
+        await cm.set_mode(ctx, "conv-silent", mode, actor="op-1")
+        state = _state("I want to speak to a human", conversation_mode="active").model_copy(
+            update={"conversation_id": "conv-silent"}
+        )
+        assert await make_router_node(cm)(state) == {
+            "route": "human_control",
+            "conversation_mode": mode.value,
+            "sub_agent_id": DEFAULT_SUB_AGENT_ID,
+        }
+
+    @pytest.mark.asyncio
+    async def test_async_refreshes_active_and_falls_back_when_missing_or_blank(self):
+        cm, ctx = ConversationManager(), WorkspaceContext(workspace_id="ws-test")
+        await cm.request_assistance(ctx, "conv-active", actor="system")
+        await cm.set_mode(ctx, "conv-active", ConversationMode.ACTIVE)
+        node = make_router_node(cm)
+        active = _state(
+            "What is your refund policy?", conversation_mode="assistance_requested"
+        ).model_copy(update={"conversation_id": "conv-active"})
+        assert await node(active) == {
+            "route": "question",
+            "conversation_mode": ConversationMode.ACTIVE.value,
+            "sub_agent_id": DEFAULT_SUB_AGENT_ID,
+        }
+        missing = _state("What is your refund policy?", conversation_mode="closed").model_copy(
+            update={"conversation_id": "conv-missing"}
+        )
+        assert await node(missing) == {"route": "human_control"}
+        blank = _state("hello", conversation_mode="active").model_copy(
+            update={"conversation_id": "  "}
+        )
+        assert await node(blank) == {"route": "greeting"}
 
 
 class TestEmptyInput:

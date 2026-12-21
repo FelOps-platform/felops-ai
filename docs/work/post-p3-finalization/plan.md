@@ -1,7 +1,7 @@
 # Implementation plan: Post-P3 finalization, live verification, and SDD sync
 
-- **Status:** Done (pending PR review)
-- **Created:** 2026-12-19 · **Task:** P3 integration finalization (Tasks 3.1–3.12) · **Issue:** None (covers remaining live verification for [#40](https://github.com/FelOps-platform/felops-ai/issues/40)) · **PR:** Pending review
+- **Status:** Done (merged in [#170](https://github.com/FelOps-platform/felops-ai/pull/170))
+- **Created:** 2026-12-19 · **Task:** P3 integration finalization (Tasks 3.1–3.12) · **Issue:** None (relates to Tasks 2.4/3.4/3.8; [#40](https://github.com/FelOps-platform/felops-ai/issues/40) already closed as superseded) · **PR:** [#170](https://github.com/FelOps-platform/felops-ai/pull/170)
 
 ## 1. Goal & key decisions
 
@@ -39,7 +39,7 @@ Finalize Phase 3 (Tasks `3.1`–`3.12`) in one focused hardening and SDD-sync br
 - **Routing (`router.py`):** Explicit live lookup questions asking about a specific customer order, invoice, or support case status (EN + AR) route to `task` so `planner` owns `plan.created` and tool dispatch, while general policy/how-to questions (`"How can I track my order?"`, `"Where do you ship?"`, all 40 `qa_seed.jsonl` entries) stay `question`.
 - **Planning (`prompts/platform/planner.md`, `services/planner.py`):** When an effective tool matches the requested action but required arguments are missing from conversation history, the planner emits the step with `"arguments": null` so `reasoner` asks one concise clarifying question rather than emitting `{"steps": []}` (`task_fallback`). `Planner.plan()` retries once on a transient `retryable=True` `LLMError` while honoring `timeout_seconds`.
 - **Qdrant (`adapters/vector/qdrant.py`):** `_ensure_collection` treats a concurrent `409` / already-exists conflict from `create_collection` as idempotent after verifying the collection now exists, preventing spurious `upsert_failed` errors under concurrent startup.
-- **Live approval + Task 3.9 tests (`tests/integration/test_approval_decision_live.py`):** Updated `ScriptedLLM` scripts to work through the real `Planner v0` + `Reasoner` + `ApprovalGate` + `Executor` path wired by `init_container`, and explicitly verifies both post-approval `connector_not_connected` AND `provider_error` (`handoff=tool_failed`) live against Postgres + HTTP mock backend.
+- **Live approval + post-approval failure tests (Task 3.4) (`tests/integration/test_approval_decision_live.py`):** Updated `ScriptedLLM` scripts to work through the real `Planner v0` + `Reasoner` + `ApprovalGate` + `Executor` path wired by `init_container`, and explicitly verifies both post-approval `connector_not_connected` AND `provider_error` (`handoff=tool_failed`) live against Postgres + HTTP mock backend (covering the folded `3.9` post-approval failure checks on top of the existing `2.4`/`3.8` handoff).
 - **SDD sync:** `docs/project-context.md`, `docs/tree.txt`, `docs/work/2.7-document-parsers/`, `docs/work/3.11-ingestion-status/`, `docs/work/3.12-heading-aware-chunking/review-pr-169.md`, and `docs/work/post-p3-finalization/phase-3-review-report.md` all reflect verified runtime state.
 
 ## 4. Delivery roadmap
@@ -53,7 +53,7 @@ Finalize Phase 3 (Tasks `3.1`–`3.12`) in one focused hardening and SDD-sync br
 | G-3 | High | Short phrasing `"send me the invoice"` yields `{"steps": []}` → `task_fallback` refusal instead of emitting `arguments: null` for clarification | Slice A | Done (`e3ffdb5`) |
 | G-4 | Medium | `Planner` has no single transient retry on `retryable=True` `LLMError` (unlike `reasoner.py`), causing flaky `planner_error` fallbacks live | Slice A | Done (`e3ffdb5`) |
 | G-5 | Medium | `QdrantVectorStore._ensure_collection` fails non-retryably on concurrent `409` collection-creation race | Slice B | Done (`9879cd1`) |
-| G-6 | Medium | SDD drift: Task `3.9` verification note vs status, stale `docs/tree.txt`, `2.7` still `In Progress`, `3.11` stale 3.10 deferral note, `3.12` review absolute local paths, single-replica lock note | Slice C | Done |
+| G-6 | Medium | SDD drift: Task `3.9` verification note vs status (row alignment to `Superseded` happens in this follow-up doc update/PR), stale `docs/tree.txt`, `2.7` still `In Progress`, `3.11` stale 3.10 deferral note, `3.12` review absolute local paths, single-replica lock note | Slice C | Done (3.9 row aligned in follow-up doc update) |
 
 ### Verification evidence (2026-12-19)
 

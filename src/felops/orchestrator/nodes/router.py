@@ -7,8 +7,8 @@ optional ``handoff`` for explicit human-assistance requests.
 
 Rule precedence:
 
-1. ``conversation_mode == "human_control"`` → ``human_control`` (graph ends
-   without an AI reply).
+1. ``conversation_mode`` in ``("human_control", "closed")`` → ``human_control``
+   (graph ends without an AI reply).
 2. Empty/whitespace input → ``greeting`` (clarification path).
 3. Explicit human-assistance request → ``greeting`` with
    ``HandoffReason.ASSISTANCE_REQUESTED`` so the responder can give a
@@ -31,16 +31,24 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import lru_cache
 from typing import Any
 
 from felops.domain.agent import HandoffReason
+from felops.domain.conversation import ConversationMode
 from felops.domain.state import AgentState
+from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.nodes._message_utils import latest_human_text
+from felops.ports.conversations import ConversationManagerPort
 from felops.ports.prompts import PromptNotFound, PromptStore
 
 logger = logging.getLogger(__name__)
+
+_SILENT_MODES: tuple[str, ...] = (
+    ConversationMode.HUMAN_CONTROL.value,
+    ConversationMode.CLOSED.value,
+)
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
@@ -365,7 +373,7 @@ def _resolve_router_version(
 
 def _classify_route(state: AgentState) -> dict[str, Any]:
     """Classify the latest human turn into a graph route."""
-    if state.conversation_mode == "human_control":
+    if state.conversation_mode in _SILENT_MODES:
         return {"route": "human_control"}
 
     text = _latest_human_text(state)
@@ -395,25 +403,68 @@ def _classify_route(state: AgentState) -> dict[str, Any]:
     return {"route": "question"}
 
 
+def router(state: AgentState) -> dict[str, Any]:
+    """Classify the latest human turn into a graph route."""
+    return _classify_route(state)
+
+
 def make_router_node(
+    conversation_manager: ConversationManagerPort | None = None,
+    *,
     prompt_store: PromptStore | None = None,
-) -> Callable[[AgentState], dict[str, Any]]:
-    """Create a deterministic router node that resolves ``router`` prompt version.
+) -> Callable[[AgentState], dict[str, Any] | Awaitable[dict[str, Any]]]:
+    """Return the sync router or an async router that refreshes live mode.
 
-    Routing remains rule-based until Task 4.7; the recorded ``router`` hash tracks
-    template resolution by ``sub_agent_id`` rather than active LLM usage.
+    Routing remains rule-based until Task 4.7; when ``prompt_store`` is supplied,
+    the recorded ``router`` hash tracks template resolution by ``sub_agent_id``
+    rather than active LLM usage.
     """
+    if conversation_manager is None:
+        if prompt_store is None:
+            return router
 
-    def router_node(state: AgentState) -> dict[str, Any]:
-        update = _classify_route(state)
-        if update["route"] == "human_control":
+        def sync_router_node(state: AgentState) -> dict[str, Any]:
+            update = _classify_route(state)
+            if update["route"] == "human_control":
+                return update
+            version = _resolve_router_version(prompt_store, state.sub_agent_id)
+            if version is not None:
+                update["prompt_versions"] = {**state.prompt_versions, "router": version}
             return update
-        version = _resolve_router_version(prompt_store, state.sub_agent_id)
+
+        return sync_router_node
+
+    async def router_node(state: AgentState) -> dict[str, Any]:
+        thread = None
+        if state.conversation_id.strip():
+            thread = await conversation_manager.get_thread(
+                WorkspaceContext(workspace_id=state.workspace_id),
+                state.conversation_id,
+            )
+        effective_mode = (
+            thread.mode.value if thread is not None else state.conversation_mode
+        )
+        if effective_mode in _SILENT_MODES:
+            if thread is not None:
+                return {
+                    "route": "human_control",
+                    "conversation_mode": effective_mode,
+                    "sub_agent_id": thread.active_sub_agent_id,
+                }
+            return {"route": "human_control"}
+
+        result = _classify_route(
+            state.model_copy(update={"conversation_mode": effective_mode})
+        )
+        effective_sub_agent = (
+            thread.active_sub_agent_id if thread is not None else state.sub_agent_id
+        )
+        if thread is not None:
+            result["conversation_mode"] = effective_mode
+            result["sub_agent_id"] = effective_sub_agent
+        version = _resolve_router_version(prompt_store, effective_sub_agent)
         if version is not None:
-            update["prompt_versions"] = {**state.prompt_versions, "router": version}
-        return update
+            result["prompt_versions"] = {**state.prompt_versions, "router": version}
+        return result
 
     return router_node
-
-
-router = make_router_node()

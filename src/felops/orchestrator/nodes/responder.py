@@ -22,22 +22,29 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from langchain_core.messages import AIMessage
 
 from felops.domain.agent import HandoffReason
+from felops.domain.conversation import SILENT_CONVERSATION_MODES, ConversationMode
 from felops.domain.events import EventType
 from felops.domain.policy import PolicyDecision
 from felops.domain.state import AgentState, TraceEvent
+from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.nodes._message_utils import (
     is_arabic_conversation,
     latest_human_text,
 )
+from felops.ports.conversations import ConversationManagerPort
 from felops.ports.prompts import PromptNotFound, PromptStore
 
 logger = logging.getLogger(__name__)
+
+_SILENT_MODES: frozenset[str] = frozenset(
+    mode.value for mode in SILENT_CONVERSATION_MODES
+)
 
 # P0 canned reply — preserved when LLM is not configured and no draft/fallback applies.
 CANNED_REPLY = "I received your message. (stub reply — LLM not wired yet)"
@@ -289,89 +296,148 @@ def _resolve_responder_version(
     return resolved.version if resolved.template.strip() else None
 
 
+def _build_responder_update(
+    state: AgentState,
+    *,
+    llm_configured: bool,
+    effective_mode: str,
+    prompt_store: PromptStore | None = None,
+    sub_agent_id: str | None = None,
+) -> dict[str, Any]:
+    """Build the finalized AIMessage and trace events for a non-silent turn.
+
+    Trace events (in order, §7.2):
+      1. ``handoff.requested`` with ``{reason}`` — only when ``handoff``
+         is set (i.e. any branch that hands off to a human specialist).
+      2. ``message.final`` with ``{message_id, text, citations}`` — always.
+
+    Guardrails-blocked and task-fallback branches carry no ``handoff`` in
+    state and therefore emit only ``message.final``.
+    """
+    text, citations = _select_reply(state, llm_configured=llm_configured)
+    low_confidence_fallback = (
+        state.handoff is None
+        and llm_configured
+        and not (isinstance(state.draft_answer, str) and state.draft_answer.strip())
+        and text
+        == _localized(
+            "low_confidence",
+            is_arabic=is_arabic_conversation(state),
+        )
+    )
+    handoff = (
+        state.handoff
+        or (HandoffReason.LOW_CONFIDENCE if low_confidence_fallback else None)
+    )
+    message_id = str(uuid.uuid4())
+    reply = AIMessage(content=text, id=message_id)
+
+    trace_events: list[TraceEvent] = []
+
+    # §7.2: emit handoff.requested before message.final on any human handoff.
+    if handoff is not None:
+        trace_events.append(
+            TraceEvent(
+                event_type=EventType.HANDOFF_REQUESTED.value,
+                data={"reason": handoff.value},
+            )
+        )
+
+    trace_events.append(
+        TraceEvent(
+            event_type=EventType.MESSAGE_FINAL.value,
+            data={
+                "message_id": message_id,
+                "text": text,
+                "citations": citations,
+            },
+        )
+    )
+
+    update: dict[str, Any] = {
+        "messages": [reply],
+        "execution_trace": trace_events,
+        "handoff": handoff,
+    }
+    if handoff is not None and effective_mode == ConversationMode.ACTIVE.value:
+        update["conversation_mode"] = ConversationMode.ASSISTANCE_REQUESTED.value
+
+    effective_sub_agent = sub_agent_id if sub_agent_id is not None else state.sub_agent_id
+    version = _resolve_responder_version(prompt_store, effective_sub_agent)
+    merged_versions = dict(state.prompt_versions)
+    if version is not None:
+        merged_versions["responder"] = version
+        update["prompt_versions"] = merged_versions
+    if merged_versions:
+        update["prompt_version_history"] = [
+            {
+                "message_id": message_id,
+                "sub_agent_id": effective_sub_agent,
+                "versions": merged_versions,
+            }
+        ]
+    return update
+
+
 def make_responder_node(
     *,
     llm_configured: bool = False,
     prompt_store: PromptStore | None = None,
-) -> Callable[[AgentState], dict[str, Any]]:
+    conversation_manager: ConversationManagerPort | None = None,
+) -> Callable[[AgentState], dict[str, Any] | Awaitable[dict[str, Any]]]:
     """Create a responder node with P0 stub or P1 fallback behavior.
 
     Response selection remains deterministic; the recorded ``responder`` hash tracks
     template resolution by ``sub_agent_id`` rather than active LLM synthesis.
     """
+    if conversation_manager is None:
 
-    def responder_node(state: AgentState) -> dict[str, Any]:
-        """Append a finalized AIMessage and record trace events.
-
-        Trace events (in order, §7.2):
-          1. ``handoff.requested`` with ``{reason}`` — only when ``state.handoff``
-             is set (i.e. any branch that hands off to a human specialist).
-          2. ``message.final`` with ``{message_id, text, citations}`` — always.
-
-        Guardrails-blocked and task-fallback branches carry no ``handoff`` in
-        state and therefore emit only ``message.final``.
-        """
-        text, citations = _select_reply(state, llm_configured=llm_configured)
-        low_confidence_fallback = (
-            state.handoff is None
-            and llm_configured
-            and not (isinstance(state.draft_answer, str) and state.draft_answer.strip())
-            and text
-            == _localized(
-                "low_confidence",
-                is_arabic=is_arabic_conversation(state),
-            )
-        )
-        handoff = (
-            state.handoff
-            or (HandoffReason.LOW_CONFIDENCE if low_confidence_fallback else None)
-        )
-        message_id = str(uuid.uuid4())
-        reply = AIMessage(content=text, id=message_id)
-
-        trace_events: list[TraceEvent] = []
-
-        # §7.2: emit handoff.requested before message.final on any human handoff.
-        if handoff is not None:
-            trace_events.append(
-                TraceEvent(
-                    event_type=EventType.HANDOFF_REQUESTED.value,
-                    data={"reason": handoff.value},
-                )
+        def responder_node(state: AgentState) -> dict[str, Any]:
+            return _build_responder_update(
+                state,
+                llm_configured=llm_configured,
+                effective_mode=state.conversation_mode,
+                prompt_store=prompt_store,
             )
 
-        trace_events.append(
-            TraceEvent(
-                event_type=EventType.MESSAGE_FINAL.value,
-                data={
-                    "message_id": message_id,
-                    "text": text,
-                    "citations": citations,
-                },
-            )
-        )
+        return responder_node
 
-        update: dict[str, Any] = {
-            "messages": [reply],
-            "execution_trace": trace_events,
-            "handoff": handoff,
-        }
-        version = _resolve_responder_version(prompt_store, state.sub_agent_id)
-        merged_versions = dict(state.prompt_versions)
-        if version is not None:
-            merged_versions["responder"] = version
-            update["prompt_versions"] = merged_versions
-        if merged_versions:
-            update["prompt_version_history"] = [
-                {
-                    "message_id": message_id,
-                    "sub_agent_id": state.sub_agent_id,
-                    "versions": merged_versions,
-                }
-            ]
+    async def async_responder_node(state: AgentState) -> dict[str, Any]:
+        thread = None
+        if state.conversation_id.strip():
+            thread = await conversation_manager.get_thread(
+                WorkspaceContext(workspace_id=state.workspace_id),
+                state.conversation_id,
+            )
+        effective_mode = (
+            thread.mode.value if thread is not None else state.conversation_mode
+        )
+        if effective_mode in _SILENT_MODES:
+            update: dict[str, Any] = {
+                "conversation_mode": effective_mode,
+                "handoff": None,
+            }
+            if thread is not None:
+                update["sub_agent_id"] = thread.active_sub_agent_id
+            return update
+
+        effective_sub_agent = (
+            thread.active_sub_agent_id if thread is not None else state.sub_agent_id
+        )
+        update = _build_responder_update(
+            state,
+            llm_configured=llm_configured,
+            effective_mode=effective_mode,
+            prompt_store=prompt_store,
+            sub_agent_id=effective_sub_agent,
+        )
+        if thread is not None:
+            if "conversation_mode" not in update:
+                update["conversation_mode"] = effective_mode
+            update["sub_agent_id"] = thread.active_sub_agent_id
         return update
 
-    return responder_node
+    return async_responder_node
 
 
 responder = make_responder_node(llm_configured=False)

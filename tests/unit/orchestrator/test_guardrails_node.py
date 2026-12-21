@@ -4,15 +4,19 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
-from felops.domain.agent import HandoffReason
+from felops.domain.agent import DEFAULT_SUB_AGENT_ID, HandoffReason
+from felops.domain.conversation import ConversationMode
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import AgentState, Plan, PlanStep
+from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.nodes.guardrails import (
     guardrails_in,
     make_guardrails_in_node,
 )
+from felops.services.conversation_manager import ConversationManager
 
 _EXPECTED_RESET = {
     "guardrails_blocked": False,
@@ -176,3 +180,77 @@ class TestBlockPredicate:
         state = AgentState(workspace_id="ws-test", agent_id="agent-test")
         node = make_guardrails_in_node(block_predicate=lambda text: bool(text))
         assert node(state)["guardrails_blocked"] is False
+
+
+class TestSilentConversationModes:
+    @pytest.mark.parametrize("mode", ["human_control", "closed"])
+    def test_sync_silent_mode_bypasses_block_predicate(self, mode: str):
+        called = False
+
+        def predicate(_text: str) -> bool:
+            nonlocal called
+            called = True
+            return True
+
+        update = make_guardrails_in_node(block_predicate=predicate)(
+            _state(text="forbidden text", conversation_mode=mode)
+        )
+        assert (called, update["guardrails_blocked"], update["route"]) == (False, False, None)
+        assert "execution_trace" not in update
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED])
+    async def test_async_refreshes_silent_mode_and_bypasses_block_predicate(
+        self, mode: ConversationMode
+    ):
+        cm, ctx, called = ConversationManager(), WorkspaceContext(workspace_id="ws-test"), False
+        await cm.set_mode(ctx, "conv-silent", mode, actor="operator-1")
+
+        def predicate(_text: str) -> bool:
+            nonlocal called
+            called = True
+            return True
+
+        node = make_guardrails_in_node(block_predicate=predicate, conversation_manager=cm)
+        state = _state(text="forbidden text", conversation_mode="active").model_copy(
+            update={"conversation_id": "conv-silent"}
+        )
+        update = await node(state)
+        assert (called, update["guardrails_blocked"], update["conversation_mode"]) == (
+            False,
+            False,
+            mode.value,
+        )
+        assert update["sub_agent_id"] == DEFAULT_SUB_AGENT_ID
+
+    @pytest.mark.asyncio
+    async def test_async_refreshes_active_and_falls_back_when_missing_or_blank(self):
+        cm, ctx = ConversationManager(), WorkspaceContext(workspace_id="ws-test")
+        await cm.request_assistance(ctx, "conv-resume", actor="system")
+        await cm.set_mode(ctx, "conv-resume", ConversationMode.ACTIVE)
+        node = make_guardrails_in_node(
+            block_predicate=lambda text: "forbidden" in text, conversation_manager=cm
+        )
+        upd = await node(
+            _state(text="forbidden text", conversation_mode="assistance_requested").model_copy(
+                update={"conversation_id": "conv-resume"}
+            )
+        )
+        assert (upd["guardrails_blocked"], upd["conversation_mode"], upd["sub_agent_id"]) == (
+            True,
+            ConversationMode.ACTIVE.value,
+            DEFAULT_SUB_AGENT_ID,
+        )
+
+        upd_missing = await node(
+            _state(text="hello", conversation_mode="closed").model_copy(
+                update={"conversation_id": "conv-missing"}
+            )
+        )
+        assert upd_missing["guardrails_blocked"] is False and "conversation_mode" not in upd_missing
+        upd_blank = await node(
+            _state(text="forbidden", conversation_mode="active").model_copy(
+                update={"conversation_id": "   "}
+            )
+        )
+        assert upd_blank["guardrails_blocked"] is True and "conversation_mode" not in upd_blank

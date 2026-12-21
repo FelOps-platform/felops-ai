@@ -25,6 +25,7 @@ from felops.app.settings import Settings, VisionConfig
 from felops.domain.ingestion import SourceType
 from felops.orchestrator.graph import build_graph
 from felops.ports.connector import Connector
+from felops.ports.conversations import ConversationManagerPort, ConversationRepository
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.events import EventSender
 from felops.ports.ingestion import Chunker, ImageStore, VisionClient
@@ -38,6 +39,10 @@ from felops.ports.prompts import PromptStore
 from felops.ports.retrieval import RetrievalStrategy
 from felops.ports.tools import CatalogSource, ToolExecutor, ToolRegistryPort
 from felops.ports.vector import VectorStore
+from felops.services.conversation_manager import (
+    ConversationManager,
+    InMemoryConversationRepository,
+)
 from felops.services.event_bus import EventBus
 from felops.services.executor import Executor, ExecutorOptions
 from felops.services.ingestion.pipeline import IngestionPipeline
@@ -81,6 +86,8 @@ class Container:
     postgres: PostgresPool | None = None
     jobs: JobRepository | None = None
     ledger: IdempotencyLedger | None = None
+    conversation_repository: ConversationRepository | None = None
+    conversation_manager: ConversationManagerPort | None = None
 
 
 def _resolve_chunker(
@@ -172,6 +179,8 @@ def init_container(
     jobs: JobRepository | None = None,
     event_sender: EventSender | None = None,
     ledger: IdempotencyLedger | None = None,
+    conversation_repository: ConversationRepository | None = None,
+    conversation_manager: ConversationManagerPort | None = None,
 ) -> Container:
     """Build the process-level container once.
 
@@ -386,6 +395,24 @@ def init_container(
     else:
         resolved_planner = None
 
+    resolved_conv_repo: ConversationRepository | None
+    resolved_conversation_manager: ConversationManagerPort
+    if conversation_manager is not None:
+        resolved_conv_repo = conversation_repository
+        resolved_conversation_manager = conversation_manager
+    else:
+        if conversation_repository is not None:
+            resolved_conv_repo = conversation_repository
+        elif resolved_postgres is not None:
+            from felops.adapters.postgres.conversations import (
+                PostgresConversationRepository,
+            )
+
+            resolved_conv_repo = PostgresConversationRepository(resolved_postgres)
+        else:
+            resolved_conv_repo = InMemoryConversationRepository()
+        resolved_conversation_manager = ConversationManager(resolved_conv_repo)
+
     graph = build_graph(
         checkpointer=resolved_checkpointer,
         llm=resolved_llm,
@@ -399,6 +426,7 @@ def init_container(
         max_plan_steps=resolved_settings.planner.max_steps,
         max_plan_duration_seconds=resolved_settings.planner.max_duration_seconds,
         approval_ttl_seconds=resolved_settings.tools.approval_ttl_seconds,
+        conversation_manager=resolved_conversation_manager,
     )
     if graph.checkpointer is None:
         raise RuntimeError("Graph was built without a checkpointer.")
@@ -520,6 +548,7 @@ def init_container(
             tool_registry=resolved_tool_registry if tools_wired else None,
             jobs=resolved_jobs,
             event_sender=resolved_event_sender,
+            conversation_manager=resolved_conversation_manager,
         ),
         event_bus=resolved_event_bus,
         embedding=resolved_embedding,
@@ -536,6 +565,8 @@ def init_container(
         postgres=resolved_postgres,
         jobs=resolved_jobs,
         ledger=resolved_ledger,
+        conversation_repository=resolved_conv_repo,
+        conversation_manager=resolved_conversation_manager,
     )
 
 

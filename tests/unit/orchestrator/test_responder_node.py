@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from felops.domain.agent import HandoffReason
+from felops.domain.conversation import ConversationMode
 from felops.domain.events import EventType
 from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.state import AgentState
 from felops.domain.tools import ToolCall
+from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.nodes.responder import CANNED_REPLY, make_responder_node, responder
+from felops.services.conversation_manager import ConversationManager
 
 
 def _state(
@@ -23,12 +27,14 @@ def _state(
     policy_decision: Decision | None = None,
     turn_tool_calls: list[ToolCall] | None = None,
     locale: str = "en",
+    conversation_mode: str = "active",
 ) -> AgentState:
     return AgentState(
         workspace_id="ws-1",
         agent_id="agent-1",
         sub_agent_id="customer_support",
         locale=locale,
+        conversation_mode=conversation_mode,  # type: ignore[arg-type]
         messages=[HumanMessage(content="Hello")] if messages is None else messages,
         guardrails_blocked=guardrails_blocked,
         handoff=handoff,
@@ -587,3 +593,68 @@ def test_deny_approval_reasons_en_and_ar() -> None:
         assert ar_fragment in ar_text
         assert ar_citations == []
         _assert_no_handoff_event(ar_result)
+
+
+def test_handoff_mode_updates() -> None:
+    node = make_responder_node(llm_configured=True)
+    for st in (
+        _state(handoff=HandoffReason.ASSISTANCE_REQUESTED, conversation_mode="active"),
+        _state(handoff=HandoffReason.TOOL_FAILED, conversation_mode="active"),
+        _state(messages=[HumanMessage(content="Unanswerable?")], conversation_mode="active"),
+    ):
+        assert node(st)["conversation_mode"] == "assistance_requested"
+    for mode in ("human_control", "closed"):
+        res = node(_state(handoff=HandoffReason.ASSISTANCE_REQUESTED, conversation_mode=mode))
+        assert "conversation_mode" not in res
+    assert "conversation_mode" not in node(_state(route="greeting", conversation_mode="active"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live_mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED])
+async def test_async_responder_silent_active_and_fail_closed(live_mode: ConversationMode) -> None:
+    cm, ctx = ConversationManager(), WorkspaceContext(workspace_id="ws-1")
+    await cm.set_mode(ctx, "conv-silent", live_mode, actor="operator-1")
+    node = make_responder_node(llm_configured=True, conversation_manager=cm)
+    silent = await node(
+        _state(
+            handoff=HandoffReason.ASSISTANCE_REQUESTED,
+            draft_answer="Should never be emitted",
+            conversation_mode="active",
+        ).model_copy(update={"conversation_id": "conv-silent"})
+    )
+    assert silent == {
+        "conversation_mode": live_mode.value,
+        "handoff": None,
+        "sub_agent_id": "customer_support",
+    }
+    assert "messages" not in silent and "execution_trace" not in silent
+
+    if live_mode is ConversationMode.HUMAN_CONTROL:
+        await cm.get_or_create_thread(ctx, "conv-active")
+        ho = await node(
+            _state(
+                handoff=HandoffReason.ASSISTANCE_REQUESTED, conversation_mode="active"
+            ).model_copy(update={"conversation_id": "conv-active"})
+        )
+        _assert_contract(ho)
+        _assert_handoff_event(ho, reason=HandoffReason.ASSISTANCE_REQUESTED)
+        assert (ho["conversation_mode"], ho["sub_agent_id"]) == (
+            "assistance_requested",
+            "customer_support",
+        )
+        gr = await node(
+            _state(route="greeting", conversation_mode="active").model_copy(
+                update={"conversation_id": "conv-active"}
+            )
+        )
+        _assert_contract(gr)
+        _assert_no_handoff_event(gr)
+        assert (gr["conversation_mode"], gr["sub_agent_id"]) == ("active", "customer_support")
+
+        class _FailingCM(ConversationManager):
+            async def get_thread(self, ctx, conversation_id):  # noqa: ANN001
+                raise RuntimeError("db down")
+
+        err_node = make_responder_node(llm_configured=True, conversation_manager=_FailingCM())
+        with pytest.raises(RuntimeError, match="db down"):
+            await err_node(_state(route="greeting").model_copy(update={"conversation_id": "c-err"}))
