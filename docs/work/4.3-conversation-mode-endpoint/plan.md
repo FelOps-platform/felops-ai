@@ -107,6 +107,6 @@ An independent read-only `antigravity` reviewer audited `git diff gamal/feature/
   - **Boolean accepted as integer `actor`:** Mitigated by reusing `coerce_domain_id`, which explicitly rejects `bool`.
   - **Internal mode exposed externally:** Mitigated by restricting `ManualConversationMode` to `active`, `human_control`, and `closed`.
   - **Indirect Postgres import in `api/`:** Mitigated by importing only `ports/conversations.py` and `domain/` and verifying `lint-imports` on every slice.
-  - **Stacked PR drift before #172 merges:** PR targets `gamal/feature/4.2-conversation-manager`; retarget to `dev` and re-check after #172 merges.
+  - **Stacked PR drift before #172 merges:** Resolved: merged `origin/dev` (`9f34759`) after #172 and #174 landed and retargeted PR #173 to `dev`.
 - **Deploy order:** Deploy after Task `4.2` (`0005_conversations.sql`). No extra migrations, env vars, or Compose changes.
 - **Rollback:** Clean `git revert` of Task `4.3` commits (removes only the HTTP endpoint without touching Postgres tables).
