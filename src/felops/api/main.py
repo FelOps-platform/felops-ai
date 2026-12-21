@@ -9,6 +9,7 @@ from felops.api.knowledge_sources import router as knowledge_sources_router
 from felops.api.routes.agents import router as agents_router
 from felops.api.routes.approvals import router as approvals_router
 from felops.api.routes.catalog import router as catalog_router
+from felops.api.routes.conversations import router as conversations_router
 from felops.api.routes.events import router as events_router
 from felops.api.routes.jobs import router as jobs_router
 from felops.api.routes.messages import router as messages_router
@@ -85,6 +86,7 @@ app.include_router(knowledge_sources_purge_router)
 app.include_router(agents_router)
 app.include_router(catalog_router)
 app.include_router(messages_router)
+app.include_router(conversations_router)
 app.include_router(approvals_router)
 app.include_router(jobs_router)
 app.include_router(events_router)

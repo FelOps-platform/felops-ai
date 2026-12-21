@@ -10,11 +10,13 @@ from langchain_core.messages import HumanMessage
 
 from felops.adapters.prompts.file_store import FilePromptStore
 from felops.domain.agent import AgentConfig, AgentRef
+from felops.domain.conversation import ConversationMode
 from felops.domain.events import EventType
 from felops.domain.plan import Plan, PlanRequest, PlanResult, PlanStep
 from felops.domain.prompts import render_slots
 from felops.domain.state import AgentState
 from felops.domain.tools import ToolSpec
+from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.graph import build_graph, make_thread_config
 from felops.orchestrator.nodes.guardrails import make_guardrails_in_node
 from felops.orchestrator.nodes.planner import make_planner_node
@@ -22,6 +24,10 @@ from felops.orchestrator.nodes.reasoner import _format_tool_use_instruction, mak
 from felops.orchestrator.nodes.responder import make_responder_node
 from felops.orchestrator.nodes.router import make_router_node
 from felops.ports.llm import LLMError, LLMRequest, LLMResponse, ProviderCaps
+from felops.services.conversation_manager import (
+    ConversationManager,
+    InMemoryConversationRepository,
+)
 from felops.services.planner import Planner
 
 _REPO_PROMPTS = Path(__file__).resolve().parents[3] / "prompts"
@@ -585,3 +591,105 @@ def test_tool_block_template_matches_embedded_fallback() -> None:
     tool_ids = ", ".join(spec.tool_id for spec in specs)
     rendered = render_slots(resolved.template, {"tool_ids": tool_ids}, label="tool_block")
     assert rendered == _format_tool_use_instruction(specs)
+
+
+@pytest.mark.asyncio
+async def test_router_and_responder_combined_conversation_manager_and_prompt_store_active() -> None:
+    store = FilePromptStore(_REPO_PROMPTS)
+    manager = ConversationManager(InMemoryConversationRepository())
+    ctx = WorkspaceContext(workspace_id="ws-1")
+    await manager.get_or_create_thread(ctx, "conv-combined", agent_id="agent-1")
+
+    expected_router_version = store.resolve("router", "customer_support").version
+    expected_responder_version = store.resolve("responder", "customer_support").version
+
+    router_node = make_router_node(manager, prompt_store=store)
+    router_state = _make_state("What is your refund policy?").model_copy(
+        update={"conversation_id": "conv-combined"}
+    )
+    router_update = await router_node(router_state)
+
+    assert router_update["route"] == "question"
+    assert router_update["conversation_mode"] == "active"
+    assert router_update["sub_agent_id"] == "customer_support"
+    assert router_update["prompt_versions"] == {"router": expected_router_version}
+
+    responder_node = make_responder_node(
+        llm_configured=True,
+        prompt_store=store,
+        conversation_manager=manager,
+    )
+    responder_state = router_state.model_copy(
+        update={
+            "prompt_versions": router_update["prompt_versions"],
+            "draft_answer": "Here is the answer.",
+        }
+    )
+    responder_update = await responder_node(responder_state)
+
+    assert responder_update["conversation_mode"] == "active"
+    assert responder_update["sub_agent_id"] == "customer_support"
+    assert responder_update["prompt_versions"] == {
+        "router": expected_router_version,
+        "responder": expected_responder_version,
+    }
+    assert len(responder_update["prompt_version_history"]) == 1
+    history_entry = responder_update["prompt_version_history"][0]
+    assert history_entry["sub_agent_id"] == "customer_support"
+    assert history_entry["versions"] == {
+        "router": expected_router_version,
+        "responder": expected_responder_version,
+    }
+    assert any(
+        ev.event_type == EventType.MESSAGE_FINAL.value
+        for ev in responder_update["execution_trace"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "silent_mode",
+    [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED],
+)
+async def test_router_and_responder_combined_skip_prompt_store_in_silent_modes(
+    silent_mode: ConversationMode,
+) -> None:
+    calls: list[tuple[str, str | None]] = []
+
+    class _SpyPromptStore:
+        def resolve(self, name: str, sub_agent_id: str | None = None):
+            calls.append((name, sub_agent_id))
+            raise AssertionError(f"resolve must not be called in {silent_mode.value} mode")
+
+    manager = ConversationManager(InMemoryConversationRepository())
+    ctx = WorkspaceContext(workspace_id="ws-1")
+    await manager.set_mode(ctx, "conv-silent", silent_mode, actor="ops-1", agent_id="agent-1")
+
+    state = _make_state("Please help me").model_copy(
+        update={
+            "conversation_id": "conv-silent",
+            "conversation_mode": "active",
+        }
+    )
+
+    router_node = make_router_node(manager, prompt_store=_SpyPromptStore())
+    router_update = await router_node(state)
+    assert router_update == {
+        "route": "human_control",
+        "conversation_mode": silent_mode.value,
+        "sub_agent_id": "customer_support",
+    }
+    assert calls == []
+
+    responder_node = make_responder_node(
+        llm_configured=True,
+        prompt_store=_SpyPromptStore(),
+        conversation_manager=manager,
+    )
+    responder_update = await responder_node(state)
+    assert responder_update == {
+        "conversation_mode": silent_mode.value,
+        "handoff": None,
+        "sub_agent_id": "customer_support",
+    }
+    assert calls == []

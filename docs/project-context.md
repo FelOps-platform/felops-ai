@@ -11,11 +11,13 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Phase 4 Task 4.2 — Conversation Manager offline + live Docker stack verification, 20 December 2026)
+## Verified technical state (updated for Phase 4 Tasks 4.1–4.3 — Prompt templates, Conversation Manager & mode endpoint, 21 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
   mismatch, 500 when the token is unset ([`deps.py`](../src/felops/api/deps.py)).
+- **Conversation mode** ([`routes/conversations.py`](../src/felops/api/routes/conversations.py), [`schemas/conversations.py`](../src/felops/api/schemas/conversations.py)):
+  `POST /workspaces/{workspace_id}/conversations/{conversation_id}/mode` accepts `{mode: "active" | "human_control" | "closed", actor?}` (`extra="forbid"`, rejecting internal `assistance_requested` with `422`; optional `actor` coerces non-blank `str | int` up to 255 chars and rejects `bool`/blank/float/collections/control chars), validates auth (`401`/`500`) and path/workspace bounds (`400`), delegates atomically to `ConversationManagerPort.set_mode()`, returns `200` with `{conversation_id, mode, mode_updated_by, mode_updated_at}` (idempotent self-transitions and pre-emptive missing-thread creation supported), and maps `InvalidModeTransitionError` to `409` with `{"code": "invalid_mode_transition", "current_mode": ..., "requested_mode": ...}`. Logs only sanitized metadata (`workspace_id`, `conversation_id`, `mode`, `has_actor`) with zero Postgres vendor imports in `api/`.
 - **Messages** ([`routes/messages.py`](../src/felops/api/routes/messages.py)):
   `POST /workspaces/{workspace_id}/conversations/{conversation_id}/messages` returns `202` with a
   `job_id`; `Idempotency-Key` is required (`400` without it, blank keys rejected); a repeated key
@@ -180,7 +182,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   incrementally without duplicating `approval.required` or retrying timed-out approval webhooks on
   cancellation, and persists `handoff.requested` before SSE publish. `get_conversation_manager`
   ([`deps.py`](../src/felops/api/deps.py)) exposes the port without importing Postgres vendors
-  (`POST .../mode` belongs to Task `4.3`). Live-verified against Postgres 16 (`felops_task42_v2`),
+  (wired into `POST .../mode` in Task `4.3`). Live-verified against Postgres 16 (`felops_task42_v2`),
   Qdrant, TEI BGE-M3, Mock Backend webhooks, and DeepSeek (`tests/integration/test_conversations_live.py`
   3/3 passed in 9.52s; live HTTP §8 MVP smoke check passed 100%; `lint-imports` 7/7 kept across 187
   files and 976 dependencies; offline CI suite `2944 passed, 34 skipped, 53 deselected`).
@@ -328,7 +330,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   config check on pushes and pull requests to `dev` and `main`. CI sets no `LLM__API_KEY`, so the
   `live` tests skip ([`test_litellm_live.py`](../tests/unit/adapters/test_litellm_live.py)).
 
-## Execution Plan progress (local git and GitHub, 19 December 2026)
+## Execution Plan progress (local git and GitHub, 21 December 2026)
 
 Task names follow the Execution Plan at `ffa6fa3`. States come from GitHub issues and pull requests:
 Done is a closed issue with a merged PR; In review is an open PR; Not started is an open issue with
@@ -402,11 +404,13 @@ was not read.
 | 3.11 | Ingestion status machine | Done ([brief](work/3.11-ingestion-status/brief.md), [plan](work/3.11-ingestion-status/plan.md)) | [#42](https://github.com/FelOps-platform/felops-ai/issues/42) | [#167](https://github.com/FelOps-platform/felops-ai/pull/167) |
 | 3.12 | Heading-aware chunking | Done ([brief](work/3.12-heading-aware-chunking/brief.md), [plan](work/3.12-heading-aware-chunking/plan.md), [review](work/3.12-heading-aware-chunking/review-pr-169.md)) | [#43](https://github.com/FelOps-platform/felops-ai/issues/43) | [#169](https://github.com/FelOps-platform/felops-ai/pull/169) |
 
-**P4, Config, modes, preview:** Task `4.2` implemented and live-verified (pending PR merge); remaining issues (`#44`, `#46`–`#53`) and P5+ issues through `#114` remain open with no PR ([issue list](https://github.com/FelOps-platform/felops-ai/issues)).
+**P4, Config, modes, preview:** Tasks `4.1` ([#174](https://github.com/FelOps-platform/felops-ai/pull/174)) and `4.2` ([#172](https://github.com/FelOps-platform/felops-ai/pull/172)) merged; Task `4.3` verified with [PR #173](https://github.com/FelOps-platform/felops-ai/pull/173) targeting `dev`; remaining issues (`#47`–`#53`) and P5+ issues through `#114` remain open with no PR ([issue list](https://github.com/FelOps-platform/felops-ai/issues)).
 
 | ID | Task | State | Issue | PR |
 | --- | --- | --- | --- | --- |
-| 4.2 | Conversation Manager | Verified ([brief](work/4.2-conversation-manager/brief.md), [plan](work/4.2-conversation-manager/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#45](https://github.com/FelOps-platform/felops-ai/issues/45) (close on merge) | Pending (`gamal/feature/4.2-conversation-manager`) |
+| 4.1 | File prompt templates v1 | Done ([brief](work/4.1-file-prompt-templates-v1/brief.md), [plan](work/4.1-file-prompt-templates-v1/plan.md)) | [#44](https://github.com/FelOps-platform/felops-ai/issues/44) | [#174](https://github.com/FelOps-platform/felops-ai/pull/174) |
+| 4.2 | Conversation Manager | Done ([brief](work/4.2-conversation-manager/brief.md), [plan](work/4.2-conversation-manager/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#45](https://github.com/FelOps-platform/felops-ai/issues/45) | [#172](https://github.com/FelOps-platform/felops-ai/pull/172) |
+| 4.3 | `POST .../conversations/{id}/mode` | Verified ([brief](work/4.3-conversation-mode-endpoint/brief.md), [plan](work/4.3-conversation-mode-endpoint/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#46](https://github.com/FelOps-platform/felops-ai/issues/46) (close on merge) | [#173](https://github.com/FelOps-platform/felops-ai/pull/173) |
 
 ## In flight
 
