@@ -34,6 +34,7 @@ _EXPECTED_RESET = {
     "needs_clarification": False,
     "active_approval_id": None,
     "approved_by": None,
+    "prompt_versions": {},
 }
 
 

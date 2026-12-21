@@ -19,7 +19,7 @@ from typing import Any
 from felops.domain._freeze import unfreeze_value
 from felops.domain.agent import AgentRef
 from felops.domain.plan import Plan, PlanRejectionReason, PlanRequest, PlanResult, PlanStep
-from felops.domain.prompts import format_agent_instructions, render_wizard_block
+from felops.domain.prompts import format_agent_instructions, render_slots, render_wizard_block
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.tools import ToolSpec
 from felops.ports.llm import LLMError, LLMMessage, LLMProvider, LLMRequest, LLMResponse
@@ -125,24 +125,35 @@ def _resolve_optional_prompt(
     return cleaned, resolved.version
 
 
-def _format_effective_tools(effective_specs: Sequence[ToolSpec]) -> str:
+def _format_effective_tools(
+    effective_specs: Sequence[ToolSpec],
+    tool_block_template: str = "",
+) -> tuple[str, bool]:
     if not effective_specs:
-        return "Available Effective Tools:\n(none)"
-    lines = ["Available Effective Tools:"]
-    for spec in effective_specs:
-        schema_json = json.dumps(
-            spec.parameters,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
+        tools_list = "(none)"
+    else:
+        entries: list[str] = []
+        for spec in effective_specs:
+            schema_json = json.dumps(
+                spec.parameters,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            desc = spec.description.strip() or "(no description)"
+            entries.append(
+                f"- tool_id: {spec.tool_id} | side_effect: {spec.side_effect_class.value}\n"
+                f"  description: {desc}\n"
+                f"  parameters_schema: {schema_json}"
+            )
+        tools_list = "\n".join(entries)
+    if tool_block_template:
+        rendered = render_slots(
+            tool_block_template, {"tools_list": tools_list}, label="planner_tool_block"
         )
-        desc = spec.description.strip() or "(no description)"
-        lines.append(
-            f"- tool_id: {spec.tool_id} | side_effect: {spec.side_effect_class.value}\n"
-            f"  description: {desc}\n"
-            f"  parameters_schema: {schema_json}"
-        )
-    return "\n".join(lines)
+        if rendered:
+            return rendered, True
+    return f"Available Effective Tools:\n{tools_list}", False
 
 
 def _format_retrieved_context(chunks: Sequence[RetrievedChunk]) -> str:
@@ -290,19 +301,37 @@ class Planner:
         effective_specs: Sequence[ToolSpec],
         *,
         planner_prompt: str,
+        planner_version: str | None,
         cap: int,
-    ) -> LLMRequest:
-        persona, _ = _resolve_optional_prompt(
+    ) -> tuple[LLMRequest, dict[str, str]]:
+        versions: dict[str, str] = {}
+        if planner_version:
+            versions["planner"] = planner_version
+
+        persona, persona_version = _resolve_optional_prompt(
             self._prompt_store, request.sub_agent_id, "persona"
         )
-        wizard_template, _ = _resolve_optional_prompt(
+        if persona_version:
+            versions["persona"] = persona_version
+
+        wizard_template, wizard_version = _resolve_optional_prompt(
             self._prompt_store, request.sub_agent_id, "wizard_block"
         )
-        wizard_block = (
-            render_wizard_block(wizard_template, request.agent_config)
-            if wizard_template
-            else format_agent_instructions(request.agent_config)
+        if wizard_template:
+            wizard_block = render_wizard_block(wizard_template, request.agent_config)
+            if wizard_block and wizard_version:
+                versions["wizard_block"] = wizard_version
+        else:
+            wizard_block = format_agent_instructions(request.agent_config)
+
+        tool_block_template, candidate_tool_block_version = _resolve_optional_prompt(
+            self._prompt_store, request.sub_agent_id, "planner_tool_block"
         )
+        effective_tools_section, used_tool_block_template = _format_effective_tools(
+            effective_specs, tool_block_template
+        )
+        if used_tool_block_template and candidate_tool_block_version:
+            versions["planner_tool_block"] = candidate_tool_block_version
 
         sections = [planner_prompt]
         if persona:
@@ -314,7 +343,7 @@ class Planner:
             f"- max_steps: {cap}\n"
             f"- has_retriever: {'true' if request.has_retriever else 'false'}"
         )
-        sections.append(_format_effective_tools(effective_specs))
+        sections.append(effective_tools_section)
         context_section = _format_retrieved_context(request.retrieved_context)
         if context_section:
             sections.append(context_section)
@@ -324,7 +353,7 @@ class Planner:
             messages.append(LLMMessage(role=item.role, content=item.content))
         messages.append(LLMMessage(role="user", content=request.user_message))
 
-        return LLMRequest(
+        llm_req = LLMRequest(
             messages=tuple(messages),
             temperature=0.0,
             json_mode=bool(self._llm.capabilities.json_mode),
@@ -336,6 +365,7 @@ class Planner:
                 "node": "planner",
             },
         )
+        return llm_req, versions
 
     async def _complete_with_json_fallback(self, llm_req: LLMRequest) -> LLMResponse:
         active_req = llm_req
@@ -456,11 +486,14 @@ class Planner:
         has_retriever: bool,
         cap: int,
         prompt_version: str | None,
+        prompt_versions: dict[str, str],
     ) -> PlanResult:
         stripped = _unwrap_fenced_json(raw_text)
         if not stripped:
             return PlanResult(
-                rejection_reason="planner_invalid_output", prompt_version=prompt_version
+                rejection_reason="planner_invalid_output",
+                prompt_version=prompt_version,
+                prompt_versions=prompt_versions,
             )
 
         try:
@@ -468,12 +501,16 @@ class Planner:
         except (json.JSONDecodeError, ValueError):
             logger.warning("planner failed to parse JSON output")
             return PlanResult(
-                rejection_reason="planner_invalid_output", prompt_version=prompt_version
+                rejection_reason="planner_invalid_output",
+                prompt_version=prompt_version,
+                prompt_versions=prompt_versions,
             )
 
         if not isinstance(parsed, dict) or not isinstance(parsed.get("steps"), list):
             return PlanResult(
-                rejection_reason="planner_invalid_output", prompt_version=prompt_version
+                rejection_reason="planner_invalid_output",
+                prompt_version=prompt_version,
+                prompt_versions=prompt_versions,
             )
 
         # Validate every proposed step before filtering or truncation so invalid
@@ -493,6 +530,7 @@ class Planner:
                 return PlanResult(
                     rejection_reason=rejection or "planner_invalid_output",
                     prompt_version=prompt_version,
+                    prompt_versions=prompt_versions,
                 )
             accepted_all_ids.add(step.step_id)
 
@@ -502,6 +540,7 @@ class Planner:
                 return PlanResult(
                     rejection_reason="planner_invalid_output",
                     prompt_version=prompt_version,
+                    prompt_versions=prompt_versions,
                 )
             runnable_entries.append((step, raw_item))
             runnable_step_ids.add(step.step_id)
@@ -520,6 +559,7 @@ class Planner:
             step_arguments=step_arguments,
             rejection_reason=None,
             prompt_version=prompt_version,
+            prompt_versions=prompt_versions,
         )
 
     async def plan(self, request: PlanRequest) -> PlanResult:
@@ -533,10 +573,11 @@ class Planner:
             self._prompt_store, request.sub_agent_id
         )
         cap = min(self._max_steps, request.max_steps, _MAX_STEPS_UPPER_BOUND)
-        llm_req = self._build_llm_request(
+        llm_req, prompt_versions = self._build_llm_request(
             request,
             effective_specs,
             planner_prompt=planner_prompt,
+            planner_version=prompt_version,
             cap=cap,
         )
 
@@ -547,10 +588,18 @@ class Planner:
             )
         except (asyncio.TimeoutError, TimeoutError):
             logger.warning("planner timed out after %.2fs", self._timeout_seconds)
-            return PlanResult(rejection_reason="planner_timeout", prompt_version=prompt_version)
+            return PlanResult(
+                rejection_reason="planner_timeout",
+                prompt_version=prompt_version,
+                prompt_versions=prompt_versions,
+            )
         except Exception as exc:
             logger.warning("planner failed with %s", type(exc).__name__)
-            return PlanResult(rejection_reason="planner_error", prompt_version=prompt_version)
+            return PlanResult(
+                rejection_reason="planner_error",
+                prompt_version=prompt_version,
+                prompt_versions=prompt_versions,
+            )
 
         if response.finish_reason != "stop":
             logger.warning("planner response finish_reason=%s", response.finish_reason)
@@ -561,6 +610,7 @@ class Planner:
                     else "planner_invalid_output"
                 ),
                 prompt_version=prompt_version,
+                prompt_versions=prompt_versions,
             )
 
         return self._parse_and_validate(
@@ -569,6 +619,7 @@ class Planner:
             has_retriever=request.has_retriever,
             cap=cap,
             prompt_version=prompt_version,
+            prompt_versions=prompt_versions,
         )
 
 

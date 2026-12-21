@@ -195,11 +195,19 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
 - **Prompts** ([`file_store.py`](../src/felops/adapters/prompts/file_store.py)): files under
   [`prompts/`](../prompts/) keyed by `sub_agent_id`, falling back to `prompts/platform/`; the version
   is a content hash, and files are reread on every call
-  ([#147](https://github.com/FelOps-platform/felops-ai/pull/147)). The reasoner resolves `default`,
-  `persona` and `wizard_block` ([`reasoner.py`](../src/felops/orchestrator/nodes/reasoner.py));
-  planner uses [`planner.md`](../prompts/platform/planner.md) through `PromptStore`, and
-  [`domain/prompts.py`](../src/felops/domain/prompts.py) shares sanitization and wizard-block
-  rendering with the reasoner. No node loads `router.md` or `responder.md`.
+  ([#147](https://github.com/FelOps-platform/felops-ai/pull/147)). Task 4.1 adds
+  [`tool_block.md`](../prompts/platform/tool_block.md) (`[[tool_ids]]`) and
+  [`planner_tool_block.md`](../prompts/platform/planner_tool_block.md) (`[[tools_list]]`),
+  generalizes single-pass `render_slots` in [`domain/prompts.py`](../src/felops/domain/prompts.py),
+  and wires `prompt_store` across `router`, `planner`, `reasoner`, and `responder` via
+  [`graph.py`](../src/felops/orchestrator/graph.py). Every template actually applied on a turn
+  records its `sha256:<16 hex>` hash in `AgentState.prompt_versions` (reset to `{}` in
+  `guardrails_in` each turn) and `PlanResult.prompt_versions`; `responder` appends a per-turn
+  snapshot to `AgentState.prompt_version_history` (and `message_service.py` logs the latest map
+  at `INFO` on job completion) so prior-turn hashes survive resets without altering `execution_trace`
+  or Contract §9 `message.final` payloads. `router` skips resolution in `human_control`,
+  `wizard_block` is recorded only when rendered non-empty, and `reasoner` gates `tool_block` on
+  the winning attempt actually appending it.
 - **Tool domain** ([`domain/tools.py`](../src/felops/domain/tools.py), [`ports/tools.py`](../src/felops/ports/tools.py)):
   `SideEffectClass`, `ToolSpec`, `ToolOutcome` (including `deduplicated`), `ExecutionScope`, `ToolCallRequest`,
   `ProposedToolCall`, `ToolResult`, `ToolError`, `mock_preview_write`, pure `effective_tools(P, S)`
@@ -379,9 +387,10 @@ to [#114](https://github.com/FelOps-platform/felops-ai/issues/114) is open with 
   LangGraph's `custom` stream ([`emit_to_stream`](../src/felops/orchestrator/stream_events.py)), while
   `state.execution_trace` records `retrieval.completed`, `approval.required`, `approval.resolved`, and `message.final`. The canonical
   `/trace` endpoint and Postgres events table are task 4.4.
-- **Router and responder prompts are inactive:** `prompts/platform/router.md` and
-  `prompts/platform/responder.md` exist, but `router` and `responder` are deterministic Python nodes,
-  so editing those files has no runtime effect until tasks 4.7 and 4.1.
+- **Router and responder remain deterministic:** `router` and `responder` now resolve
+  `prompts/platform/router.md` and `prompts/platform/responder.md` by `sub_agent_id` to record
+  content-hash versions in `AgentState.prompt_versions` (Task 4.1), but neither invokes an LLM yet;
+  LLM routing belongs to Task 4.7.
 - **SSE replay is process-local:** [`EventBus`](../src/felops/services/event_bus.py) keeps a bounded
   history of 1000 events per conversation in memory; a restart wipes it and deltas are not retained,
   so durable `Last-Event-ID` replay is task 4.4.

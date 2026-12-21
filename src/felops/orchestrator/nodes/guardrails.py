@@ -49,6 +49,7 @@ def _reset_transient_state() -> dict[str, Any]:
         "needs_clarification": False,
         "active_approval_id": None,
         "approved_by": None,
+        "prompt_versions": {},
     }
 
 

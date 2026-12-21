@@ -26,8 +26,8 @@ from felops.orchestrator.nodes import (
     make_reasoner_node,
     make_responder_node,
     make_retriever_node,
+    make_router_node,
     make_tool_selector_node,
-    router,
 )
 from felops.ports.llm import LLMProvider
 from felops.ports.planner import PlannerPort
@@ -185,7 +185,7 @@ def build_graph(
         "guardrails_in",
         make_guardrails_in_node(block_predicate=guardrails_block_predicate),
     )
-    builder.add_node("router", router)
+    builder.add_node("router", make_router_node(prompt_store=prompt_store))
     builder.add_node(
         "planner",
         make_planner_node(
@@ -224,7 +224,10 @@ def build_graph(
         make_approval_gate_node(tool_registry, clock=clock),
     )
     builder.add_node("executor", make_executor_node(tool_executor))
-    builder.add_node("responder", make_responder_node(llm_configured=llm is not None))
+    builder.add_node(
+        "responder",
+        make_responder_node(llm_configured=llm is not None, prompt_store=prompt_store),
+    )
 
     builder.add_edge(START, "guardrails_in")
     builder.add_conditional_edges(

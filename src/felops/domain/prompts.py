@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from felops.domain.agent import AgentConfig
@@ -54,6 +55,19 @@ def format_agent_instructions(agent_config: AgentConfig | None) -> str:
     )
 
 
+def render_slots(template: str, values: Mapping[str, str], *, label: str = "template") -> str:
+    """Substitute ``[[slot]]`` placeholders in one pass, dropping unknown slots.
+
+    Values inserted by the substitution callback are never scanned again, so
+    literal ``[[...]]`` markers inside runtime data survive untouched.
+    """
+    for match in _WIZARD_SLOT_RE.finditer(template):
+        name = match.group(1)
+        if name not in values:
+            logger.warning("%s template referenced unknown slot: %s", label, name)
+    return _WIZARD_SLOT_RE.sub(lambda match: values.get(match.group(1), ""), template).strip()
+
+
 def render_wizard_block(template: str, agent_config: AgentConfig) -> str:
     """Substitute ``[[slot]]`` placeholders in a wizard prompt template."""
     instructions = agent_config.instructions
@@ -78,23 +92,14 @@ def render_wizard_block(template: str, agent_config: AgentConfig) -> str:
                 continue
             if not values[name]:
                 continue
-        else:
-            for match in _WIZARD_SLOT_RE.finditer(line):
-                if match.group(1) not in values:
-                    logger.warning(
-                        "wizard_block template referenced unknown slot: %s", match.group(1)
-                    )
         rendered_lines.append(line)
 
-    # Substitute known slots and drop unknown template slots in one pass. Values
-    # inserted by the callback are not scanned again, so literal markers survive.
-    return _WIZARD_SLOT_RE.sub(
-        lambda match: values.get(match.group(1), ""), "\n".join(rendered_lines)
-    ).strip()
+    return render_slots("\n".join(rendered_lines), values, label="wizard_block")
 
 
 __all__ = [
     "format_agent_instructions",
+    "render_slots",
     "render_wizard_block",
     "sanitize_config_value",
 ]
