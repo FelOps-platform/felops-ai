@@ -36,6 +36,7 @@ _ENV_PREFIXES = (
     "BACKEND__",
     "TOOLS__",
     "PLANNER__",
+    "ROUTER__",
     "DATABASE__",
 )
 

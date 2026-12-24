@@ -35,6 +35,7 @@ from felops.ports.planner import PlannerPort
 from felops.ports.policy import PolicyEvaluator
 from felops.ports.prompts import PromptStore
 from felops.ports.retrieval import RetrievalStrategy
+from felops.ports.router import IntentRouterPort
 from felops.ports.tools import ToolExecutor, ToolRegistryPort
 
 
@@ -134,6 +135,8 @@ def build_graph(
     clock: Callable[[], datetime] | None = None,
     guardrails_block_predicate: Callable[[str], bool] | None = None,
     conversation_manager: ConversationManagerPort | None = None,
+    intent_router: IntentRouterPort | None = None,
+    router_max_history_messages: int = 6,
 ) -> CompiledStateGraph:
     """Compile Graph v2 with optional application-provided adapters.
 
@@ -171,6 +174,15 @@ def build_graph(
         raise ValueError(
             f"max_tool_steps must be an int >= 1, got {effective_max_tool_steps!r}"
         )
+    if (
+        isinstance(router_max_history_messages, bool)
+        or not isinstance(router_max_history_messages, int)
+        or router_max_history_messages < 0
+    ):
+        raise ValueError(
+            "router_max_history_messages must be an int >= 0, "
+            f"got {router_max_history_messages!r}"
+        )
 
     if checkpointer is None:
         checkpointer = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES))
@@ -195,6 +207,8 @@ def build_graph(
         make_router_node(
             conversation_manager=conversation_manager,
             prompt_store=prompt_store,
+            intent_router=intent_router,
+            max_history_messages=router_max_history_messages,
         ),
     )
     builder.add_node(

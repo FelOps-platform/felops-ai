@@ -37,6 +37,7 @@ from felops.ports.planner import PlannerPort
 from felops.ports.policy import PolicyEvaluator
 from felops.ports.prompts import PromptStore
 from felops.ports.retrieval import RetrievalStrategy
+from felops.ports.router import IntentRouterPort
 from felops.ports.tools import CatalogSource, ToolExecutor, ToolRegistryPort
 from felops.ports.vector import VectorStore
 from felops.services.conversation_manager import (
@@ -56,6 +57,7 @@ from felops.services.message_service import MessageService
 from felops.services.planner import Planner
 from felops.services.policy import PolicyEngine
 from felops.services.retrieval.dense import DenseRetriever
+from felops.services.router import LLMIntentRouter
 from felops.services.tool_registry import ToolRegistry
 
 if TYPE_CHECKING:
@@ -82,6 +84,7 @@ class Container:
     tool_registry: ToolRegistryPort | None = None
     policy_evaluator: PolicyEvaluator | None = None
     planner: PlannerPort | None = None
+    intent_router: IntentRouterPort | None = None
     executor: ToolExecutor | None = None
     postgres: PostgresPool | None = None
     jobs: JobRepository | None = None
@@ -174,6 +177,7 @@ def init_container(
     tool_registry: ToolRegistryPort | None = None,
     policy_evaluator: PolicyEvaluator | None = None,
     planner: PlannerPort | None = None,
+    intent_router: IntentRouterPort | None = None,
     tool_executor: ToolExecutor | None = None,
     chunker: Chunker | None = None,
     jobs: JobRepository | None = None,
@@ -395,6 +399,25 @@ def init_container(
     else:
         resolved_planner = None
 
+    resolved_intent_router: IntentRouterPort | None
+    if intent_router is not None:
+        resolved_intent_router = intent_router
+    elif resolved_llm is not None and resolved_settings.router.enabled:
+        router_settings = resolved_settings.router
+        resolved_intent_router = LLMIntentRouter(
+            resolved_llm,
+            resolved_prompt_store,
+            model=router_settings.model,
+            timeout_seconds=router_settings.timeout_seconds,
+            max_tokens=router_settings.max_tokens,
+            max_history_messages=router_settings.max_history_messages,
+            max_message_chars=router_settings.max_message_chars,
+            max_history_message_chars=router_settings.max_history_message_chars,
+            retry_on_transient=router_settings.retry_on_transient,
+        )
+    else:
+        resolved_intent_router = None
+
     resolved_conv_repo: ConversationRepository | None
     resolved_conversation_manager: ConversationManagerPort
     if conversation_manager is not None:
@@ -427,6 +450,8 @@ def init_container(
         max_plan_duration_seconds=resolved_settings.planner.max_duration_seconds,
         approval_ttl_seconds=resolved_settings.tools.approval_ttl_seconds,
         conversation_manager=resolved_conversation_manager,
+        intent_router=resolved_intent_router,
+        router_max_history_messages=resolved_settings.router.max_history_messages,
     )
     if graph.checkpointer is None:
         raise RuntimeError("Graph was built without a checkpointer.")
@@ -561,6 +586,7 @@ def init_container(
         tool_registry=resolved_tool_registry,
         policy_evaluator=resolved_policy,
         planner=resolved_planner,
+        intent_router=resolved_intent_router,
         executor=resolved_executor,
         postgres=resolved_postgres,
         jobs=resolved_jobs,

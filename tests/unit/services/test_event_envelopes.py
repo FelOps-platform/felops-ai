@@ -346,7 +346,7 @@ async def test_init_container_wired_graph_emits_tool_events_once(
         ]
     )
     container = init_container(
-        Settings(_env_file=None),
+        Settings(_env_file=None, router={"enabled": False}),
         connector=_Connector(),
         llm=llm,
         retriever=FakeRetriever([_shipping_chunk()]),

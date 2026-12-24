@@ -77,6 +77,7 @@ from felops.services.message_service import MessageService
 from felops.services.planner import Planner
 from felops.services.policy import PolicyEngine
 from felops.services.retrieval.dense import DenseRetriever
+from felops.services.router import LLMIntentRouter
 from felops.services.tool_registry import ToolRegistry
 
 _ENV_PREFIXES = (
@@ -89,6 +90,7 @@ _ENV_PREFIXES = (
     "BACKEND__",
     "TOOLS__",
     "DATABASE__",
+    "ROUTER__",
 )
 
 
@@ -1129,6 +1131,67 @@ def test_init_container_leaves_planner_none_without_backend_url(
     assert container.planner is None
     assert captured["planner"] is None
     assert captured["tool_registry"] is None
+
+
+def test_init_container_auto_wires_intent_router_when_llm_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM__API_KEY", "test-api-key")
+    monkeypatch.setenv("LLM__PROVIDER", "openai")
+    monkeypatch.setenv("ROUTER__MODEL", "tiny-router-model")
+    monkeypatch.setenv("ROUTER__MAX_HISTORY_MESSAGES", "4")
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=Settings(_env_file=None))
+
+    assert isinstance(container.intent_router, LLMIntentRouter)
+    assert captured["intent_router"] is container.intent_router
+    assert captured["router_max_history_messages"] == 4
+    assert container.intent_router._model == "tiny-router-model"
+    assert container.intent_router._max_history_messages == 4
+
+
+def test_init_container_leaves_intent_router_none_without_llm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=Settings(_env_file=None))
+
+    assert container.intent_router is None
+    assert captured["intent_router"] is None
+    assert captured["router_max_history_messages"] == 6
+
+
+def test_init_container_disables_intent_router_when_router_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM__API_KEY", "test-api-key")
+    monkeypatch.setenv("LLM__PROVIDER", "openai")
+    monkeypatch.setenv("ROUTER__ENABLED", "false")
+    captured = _capture_graph_build(monkeypatch)
+
+    container = init_container(settings=Settings(_env_file=None))
+
+    assert container.intent_router is None
+    assert captured["intent_router"] is None
+    assert captured["llm"] is not None
+
+
+def test_init_container_respects_explicit_intent_router_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROUTER__ENABLED", "false")
+    captured = _capture_graph_build(monkeypatch)
+    explicit_router = object()
+
+    container = init_container(
+        settings=Settings(_env_file=None),
+        intent_router=explicit_router,  # type: ignore[arg-type]
+    )
+
+    assert container.intent_router is explicit_router
+    assert captured["intent_router"] is explicit_router
 
 
 def test_init_container_forwards_explicit_planner_override(

@@ -86,6 +86,7 @@ def _build_settings(
         embedding={"url": None},
         vector={"url": None},
         tools={"approval_ttl_seconds": approval_ttl_seconds},
+        router={"enabled": False},
         backend={"url": backend_url},
         auth={
             "ai_identity_token": _TEST_AI_TOKEN,
