@@ -21,6 +21,7 @@ from felops.orchestrator.nodes import (
     make_approval_request_node,
     make_executor_node,
     make_guardrails_in_node,
+    make_guardrails_out_node,
     make_planner_node,
     make_policy_check_node,
     make_reasoner_node,
@@ -30,6 +31,7 @@ from felops.orchestrator.nodes import (
     make_tool_selector_node,
 )
 from felops.ports.conversations import ConversationManagerPort
+from felops.ports.guardrails import GuardrailsPort
 from felops.ports.llm import LLMProvider
 from felops.ports.planner import PlannerPort
 from felops.ports.policy import PolicyEvaluator
@@ -132,7 +134,9 @@ def build_graph(
     max_plan_duration_seconds: float = 45.0,
     approval_ttl_seconds: float = 86_400.0,
     clock: Callable[[], datetime] | None = None,
+    guardrails: GuardrailsPort | None = None,
     guardrails_block_predicate: Callable[[str], bool] | None = None,
+    buffer_output_deltas: bool | None = None,
     conversation_manager: ConversationManagerPort | None = None,
 ) -> CompiledStateGraph:
     """Compile Graph v2 with optional application-provided adapters.
@@ -182,10 +186,14 @@ def build_graph(
         else ("reasoner" if tools_enabled else "responder")
     )
 
+    should_buffer_deltas = (
+        (guardrails is not None) if buffer_output_deltas is None else buffer_output_deltas
+    )
     builder = StateGraph(AgentState)
     builder.add_node(
         "guardrails_in",
         make_guardrails_in_node(
+            guardrails=guardrails,
             block_predicate=guardrails_block_predicate,
             conversation_manager=conversation_manager,
         ),
@@ -218,6 +226,7 @@ def build_graph(
             tool_registry=tool_registry,
             confidence_threshold=confidence_threshold,
             max_tool_steps=effective_max_tool_steps,
+            buffer_deltas_for_guardrails=should_buffer_deltas,
         ),
     )
     builder.add_node("tool_selector", make_tool_selector_node(tool_registry))
@@ -240,6 +249,14 @@ def build_graph(
         make_responder_node(
             llm_configured=llm is not None,
             prompt_store=prompt_store,
+            conversation_manager=conversation_manager,
+            defer_final_emission=True,
+        ),
+    )
+    builder.add_node(
+        "guardrails_out",
+        make_guardrails_out_node(
+            guardrails=guardrails,
             conversation_manager=conversation_manager,
         ),
     )
@@ -312,7 +329,8 @@ def build_graph(
         _after_executor,
         {"planner": "planner", "reasoner": "reasoner", "responder": "responder"},
     )
-    builder.add_edge("responder", END)
+    builder.add_edge("responder", "guardrails_out")
+    builder.add_edge("guardrails_out", END)
     return builder.compile(checkpointer=checkpointer)
 
 

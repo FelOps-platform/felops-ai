@@ -102,6 +102,7 @@ class TestGraphCompiles:
             "approval_gate",
             "executor",
             "responder",
+            "guardrails_out",
             "__end__",
         }
 

@@ -10,6 +10,7 @@ Merges configuration from:
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -22,6 +23,7 @@ from pydantic import (
     Field,
     SecretStr,
     StringConstraints,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -43,6 +45,7 @@ if TYPE_CHECKING:
     from felops.adapters.ingestion._pdf_config import PdfParserConfig
     from felops.adapters.ingestion._url_config import UrlParserConfig
     from felops.adapters.vector import QdrantConfig
+    from felops.services.guardrails.engine import GuardrailsConfig
 
 
 def resolve_project_root() -> Path:
@@ -619,6 +622,107 @@ class PlannerSettings(BaseModel):
         return value
 
 
+class GuardrailsSettings(BaseModel):
+    """Deterministic Guardrails v1 toggles, thresholds, and custom rules."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    enabled: bool = True
+    input_enabled: bool = True
+    output_enabled: bool = True
+    max_input_chars: int = Field(default=32_000, gt=0)
+    max_output_chars: int = Field(default=65_536, gt=0)
+    min_letters_for_language_check: int = Field(default=6, ge=1)
+    arabic_min_ratio: float = Field(default=0.40, gt=0.0, le=1.0, allow_inf_nan=False)
+    english_min_ratio: float = Field(default=0.60, gt=0.0, le=1.0, allow_inf_nan=False)
+    unsupported_script_max_ratio: float = Field(
+        default=0.15, gt=0.0, le=1.0, allow_inf_nan=False
+    )
+    extra_injection_patterns: list[str] = Field(default_factory=list)
+    forbidden_terms: list[str] = Field(default_factory=list)
+    forbidden_patterns: list[str] = Field(default_factory=list)
+
+    @field_validator(
+        "max_input_chars",
+        "max_output_chars",
+        "min_letters_for_language_check",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_integers(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(
+                "guardrails.max_input_chars, max_output_chars and "
+                "min_letters_for_language_check must be integers, not bool"
+            )
+        return value
+
+    @field_validator(
+        "arabic_min_ratio",
+        "english_min_ratio",
+        "unsupported_script_max_ratio",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_ratios(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("guardrails ratio settings must be numbers, not bool")
+        return value
+
+    @field_validator("extra_injection_patterns", "forbidden_patterns")
+    @classmethod
+    def _validate_regex_patterns(cls, value: list[str], info: ValidationInfo) -> list[str]:
+        field_name = info.field_name or "pattern"
+        cleaned: list[str] = []
+        for index, pattern in enumerate(value):
+            if not pattern.strip():
+                raise ValueError(f"guardrails.{field_name}[{index}] must not be blank")
+            try:
+                re.compile(pattern, re.IGNORECASE)
+            except re.error as exc:
+                detail = getattr(exc, "msg", "invalid regular expression")
+                raise ValueError(
+                    f"guardrails.{field_name}[{index}] is not a valid regular "
+                    f"expression: {detail}"
+                ) from None
+            cleaned.append(pattern)
+        return cleaned
+
+    @field_validator("forbidden_terms")
+    @classmethod
+    def _validate_forbidden_terms(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for index, term in enumerate(value):
+            stripped = term.strip()
+            if not stripped:
+                raise ValueError(f"guardrails.forbidden_terms[{index}] must not be blank")
+            cleaned.append(stripped)
+        return cleaned
+
+    def to_guardrails_config(self) -> GuardrailsConfig:
+        """Build ``GuardrailsConfig`` from merged YAML + env settings."""
+        from felops.services.guardrails.engine import GuardrailsConfig
+
+        return GuardrailsConfig(
+            enabled=self.enabled,
+            input_enabled=self.input_enabled,
+            output_enabled=self.output_enabled,
+            max_input_chars=self.max_input_chars,
+            max_output_chars=self.max_output_chars,
+            min_letters_for_language_check=self.min_letters_for_language_check,
+            arabic_min_ratio=self.arabic_min_ratio,
+            english_min_ratio=self.english_min_ratio,
+            unsupported_script_max_ratio=self.unsupported_script_max_ratio,
+            extra_injection_patterns=tuple(
+                re.compile(pattern, re.IGNORECASE) for pattern in self.extra_injection_patterns
+            ),
+            forbidden_terms=tuple(term.strip() for term in self.forbidden_terms),
+            forbidden_patterns=tuple(
+                re.compile(pattern, re.IGNORECASE) for pattern in self.forbidden_patterns
+            ),
+        )
+
+
 class Settings(BaseSettings):
     """Single source of truth for runtime configuration."""
 
@@ -638,6 +742,7 @@ class Settings(BaseSettings):
     prompts: PromptSettings = Field(default_factory=PromptSettings)
     tools: ToolsSettings = Field(default_factory=ToolsSettings)
     planner: PlannerSettings = Field(default_factory=PlannerSettings)
+    guardrails: GuardrailsSettings = Field(default_factory=GuardrailsSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
     backend: BackendSettings = Field(default_factory=BackendSettings)
     database: DatabaseSettings = Field(default_factory=DatabaseSettings)

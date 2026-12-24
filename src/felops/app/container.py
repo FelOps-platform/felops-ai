@@ -28,6 +28,7 @@ from felops.ports.connector import Connector
 from felops.ports.conversations import ConversationManagerPort, ConversationRepository
 from felops.ports.embedding import EmbeddingModel
 from felops.ports.events import EventSender
+from felops.ports.guardrails import GuardrailsPort
 from felops.ports.ingestion import Chunker, ImageStore, VisionClient
 from felops.ports.jobs import JobRepository
 from felops.ports.knowledge_sources import KnowledgeSourceRepository
@@ -45,6 +46,7 @@ from felops.services.conversation_manager import (
 )
 from felops.services.event_bus import EventBus
 from felops.services.executor import Executor, ExecutorOptions
+from felops.services.guardrails import GuardrailsEngine
 from felops.services.ingestion.pipeline import IngestionPipeline
 from felops.services.jobs import InMemoryJobRepository
 from felops.services.knowledge_sources import (
@@ -82,6 +84,7 @@ class Container:
     tool_registry: ToolRegistryPort | None = None
     policy_evaluator: PolicyEvaluator | None = None
     planner: PlannerPort | None = None
+    guardrails: GuardrailsPort | None = None
     executor: ToolExecutor | None = None
     postgres: PostgresPool | None = None
     jobs: JobRepository | None = None
@@ -174,6 +177,7 @@ def init_container(
     tool_registry: ToolRegistryPort | None = None,
     policy_evaluator: PolicyEvaluator | None = None,
     planner: PlannerPort | None = None,
+    guardrails: GuardrailsPort | None = None,
     tool_executor: ToolExecutor | None = None,
     chunker: Chunker | None = None,
     jobs: JobRepository | None = None,
@@ -413,6 +417,25 @@ def init_container(
             resolved_conv_repo = InMemoryConversationRepository()
         resolved_conversation_manager = ConversationManager(resolved_conv_repo)
 
+    resolved_guardrails: GuardrailsPort | None
+    if guardrails is not None:
+        resolved_guardrails = guardrails
+    elif resolved_settings.guardrails.enabled:
+        resolved_guardrails = GuardrailsEngine(
+            resolved_settings.guardrails.to_guardrails_config()
+        )
+    else:
+        resolved_guardrails = None
+
+    if resolved_guardrails is None:
+        buffer_output_deltas = False
+    elif guardrails is None:
+        buffer_output_deltas = resolved_settings.guardrails.output_enabled
+    elif isinstance(resolved_guardrails, GuardrailsEngine):
+        buffer_output_deltas = resolved_guardrails.config.output_enabled
+    else:
+        buffer_output_deltas = True
+
     graph = build_graph(
         checkpointer=resolved_checkpointer,
         llm=resolved_llm,
@@ -427,6 +450,8 @@ def init_container(
         max_plan_duration_seconds=resolved_settings.planner.max_duration_seconds,
         approval_ttl_seconds=resolved_settings.tools.approval_ttl_seconds,
         conversation_manager=resolved_conversation_manager,
+        guardrails=resolved_guardrails,
+        buffer_output_deltas=buffer_output_deltas,
     )
     if graph.checkpointer is None:
         raise RuntimeError("Graph was built without a checkpointer.")
@@ -561,6 +586,7 @@ def init_container(
         tool_registry=resolved_tool_registry,
         policy_evaluator=resolved_policy,
         planner=resolved_planner,
+        guardrails=resolved_guardrails,
         executor=resolved_executor,
         postgres=resolved_postgres,
         jobs=resolved_jobs,

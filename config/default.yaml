@@ -31,6 +31,20 @@ planner:
   plan_timeout_seconds: 15.0
   max_duration_seconds: 45.0
 
+guardrails:
+  enabled: true
+  input_enabled: true
+  output_enabled: true
+  max_input_chars: 32000
+  max_output_chars: 65536
+  min_letters_for_language_check: 6
+  arabic_min_ratio: 0.40
+  english_min_ratio: 0.60
+  unsupported_script_max_ratio: 0.15
+  extra_injection_patterns: []
+  forbidden_terms: []
+  forbidden_patterns: []
+
 backend:
   timeout: 10.0
   max_running_polls: 5

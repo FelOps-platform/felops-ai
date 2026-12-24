@@ -7,7 +7,12 @@ from felops.orchestrator.nodes.approval_gate import (
     make_approval_request_node,
 )
 from felops.orchestrator.nodes.executor import executor, make_executor_node
-from felops.orchestrator.nodes.guardrails import guardrails_in, make_guardrails_in_node
+from felops.orchestrator.nodes.guardrails import (
+    guardrails_in,
+    guardrails_out,
+    make_guardrails_in_node,
+    make_guardrails_out_node,
+)
 from felops.orchestrator.nodes.planner import make_planner_node, planner
 from felops.orchestrator.nodes.policy_check import make_policy_check_node, policy_check
 from felops.orchestrator.nodes.reasoner import make_reasoner_node, reasoner
@@ -24,7 +29,9 @@ __all__ = [
     "executor",
     "make_executor_node",
     "guardrails_in",
+    "guardrails_out",
     "make_guardrails_in_node",
+    "make_guardrails_out_node",
     "planner",
     "make_planner_node",
     "policy_check",
