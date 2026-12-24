@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.messages import HumanMessage
 
+from felops.domain.guardrails import (
+    is_arabic_locale,
+)
+from felops.domain.guardrails import (
+    resolve_expected_language as _domain_resolve_expected_language,
+)
 from felops.domain.state import AgentState
 
 _ARABIC_SCRIPT_RE = re.compile(r"[\u0600-\u06FF]")
@@ -66,5 +72,16 @@ def is_arabic_conversation(state: AgentState) -> bool:
         stripped_ids = _REFERENCE_ID_RE.sub("", text)
         if _LATIN_LETTER_RE.search(stripped_ids):
             return False
-    locale = state.locale.lower()
-    return locale == "ar" or locale.startswith("ar-")
+    return is_arabic_locale(state.locale)
+
+
+def resolve_expected_language(state: AgentState) -> Literal["en", "ar"]:
+    """Resolve expected reply language from explicit agent constraints or thread language.
+
+    Bilingual directives always defer to the conversation/locale fallback so
+    neither English nor Arabic turns are misclassified.
+    """
+    fallback: Literal["en", "ar"] = "ar" if is_arabic_conversation(state) else "en"
+    return _domain_resolve_expected_language(
+        state.agent_config, fallback_language=fallback
+    )

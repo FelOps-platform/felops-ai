@@ -803,6 +803,7 @@ async def _stream_reasoner_output(
     clarification_only: bool = False,
     clear_proposal: bool = False,
     stream_state: dict[str, bool] | None = None,
+    buffer_deltas_for_guardrails: bool = False,
 ) -> dict[str, Any]:
     parser = _AnswerStreamParser()
     writer = _get_stream_writer()
@@ -884,7 +885,11 @@ async def _stream_reasoner_output(
                         pending_delta += fragment
                         # While tools are offered, hold deltas until finish_reason == "stop"
                         # so valid gated JSON preceding a tool call never leaks before tool_calls.
-                        if not allow_tool_calls and len(pending_delta) >= 24:
+                        if (
+                            not allow_tool_calls
+                            and not buffer_deltas_for_guardrails
+                            and len(pending_delta) >= 24
+                        ):
                             writer({"text": pending_delta})
                             pending_delta = ""
                             sent_delta = True
@@ -952,7 +957,11 @@ async def _stream_reasoner_output(
             confidence_threshold,
             clear_proposal=clear_proposal,
         )
-        if result.get("needs_clarification") is True and result.get("draft_answer"):
+        if (
+            not buffer_deltas_for_guardrails
+            and result.get("needs_clarification") is True
+            and result.get("draft_answer")
+        ):
             writer({"text": result["draft_answer"]})
         return result
 
@@ -967,12 +976,13 @@ async def _stream_reasoner_output(
         # This buffered fallback is safe, but is not progressive streaming.
         if parser.answer_started_before_metadata and parser.answer_text != draft_answer:
             raise ValueError("Streamed answer differs from the fully parsed answer")
-        writer({"text": draft_answer})
+        if not buffer_deltas_for_guardrails:
+            writer({"text": draft_answer})
+            sent_delta = True
         streamed_text = draft_answer
-        sent_delta = True
     elif streamed_text != draft_answer:
         raise ValueError("Streamed answer differs from the fully parsed answer")
-    elif pending_delta:
+    elif pending_delta and not buffer_deltas_for_guardrails:
         writer({"text": pending_delta})
         sent_delta = True
 
@@ -1018,6 +1028,7 @@ def make_reasoner_node(
     max_chunks: int = 5,
     max_history_messages: int = 8,
     max_tool_steps: int = 1,
+    buffer_deltas_for_guardrails: bool = False,
 ) -> Callable[[AgentState], Awaitable[dict[str, Any]]]:
     """Create the async reasoner node with injected LLM, prompt store and tool registry.
 
@@ -1242,8 +1253,8 @@ def make_reasoner_node(
                 max([fallback_score, *(c.score for c in selected_chunks)])
             )
             if state.channel != "whatsapp":
-                # TODO: Output guardrails (P4/P5) need a design review: answer text is
-                # released before they could run.
+                # Per ADR-0012, buffer mid-stream text deltas when output guardrails are
+                # active so MessageService emits deltas only after guardrails_out approves.
                 return await _stream_reasoner_output(
                     llm,
                     request,
@@ -1256,6 +1267,7 @@ def make_reasoner_node(
                     clarification_only=clarification_only,
                     clear_proposal=clear_proposal,
                     stream_state=stream_state,
+                    buffer_deltas_for_guardrails=buffer_deltas_for_guardrails,
                 )
 
             try:

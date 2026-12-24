@@ -46,6 +46,13 @@ from felops.domain.agent import (
     StrictAgentToolConfig as StrictAgentToolConfig,
 )
 from felops.domain.conversation import ConversationMode
+from felops.domain.guardrails import (
+    GuardrailAction,
+    GuardrailCategory,
+    GuardrailResult,
+    GuardrailStage,
+    GuardrailViolation,
+)
 from felops.domain.plan import Plan as Plan
 from felops.domain.plan import PlanStep as PlanStep
 from felops.domain.policy import Decision, PolicyDecision
@@ -153,8 +160,16 @@ class AgentState(BaseModel):
     conversation_mode: Literal["active", "assistance_requested", "human_control", "closed"] = (
         "active"
     )
-    # guardrails_blocked is the input-guardrails stub output.
+    # guardrails_blocked is the input-guardrails decision.
     guardrails_blocked: bool = False
+    # Per-turn guardrail and candidate fields; all reset in guardrails_in.
+    guardrails_input_result: GuardrailResult | None = None
+    guardrails_output_result: GuardrailResult | None = None
+    guardrails_output_blocked: bool = False
+    candidate_reply: str | None = None
+    candidate_citations: list[dict[str, Any]] = Field(default_factory=list)
+    candidate_is_platform_template: bool = False
+    responder_silent: bool = False
     # draft_answer is the reasoner draft before the responder finalizes it.
     draft_answer: str | None = None
     # citations are JSON-safe citation records passed to the final event.
@@ -217,4 +232,9 @@ STATE_TYPES: tuple[type, ...] = (
     ConversationMode,
     HandoffReason,
     PolicyDecision,
+    GuardrailViolation,
+    GuardrailResult,
+    GuardrailAction,
+    GuardrailStage,
+    GuardrailCategory,
 )

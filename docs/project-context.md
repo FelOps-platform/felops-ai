@@ -11,7 +11,7 @@ the business's knowledge sources, and acts through connected tools, with human a
 requires it (design §1, §8). In V1 every agent has exactly one sub-agent, `customer_support`. Agent, sub-agent, system catalog
 and tool (the UI's "action") are defined in the design doc's terminology table (§1).
 
-## Verified technical state (updated for Phase 4 Tasks 4.1–4.3 — Prompt templates, Conversation Manager & mode endpoint, 21 December 2026)
+## Verified technical state (updated for Phase 4 Task 4.6 — Guardrails v1, 23 December 2026)
 
 - **HTTP API** ([`api/`](../src/felops/api/)): `GET /health` is open. Every workspace route and global
   `PUT /catalog` need `Authorization: Bearer` matching `AUTH__BACKEND_IDENTITY_TOKEN`: 401 on a
@@ -100,7 +100,7 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   collection-creation conflicts after confirming the collection exists), live TEI BGE-M3, and real
   FastAPI lifespan restart.
 - **Graph v2** ([`graph.py`](../src/felops/orchestrator/graph.py), [`nodes/`](../src/felops/orchestrator/nodes/)):
-  `guardrails_in → router → planner / retriever / reasoner → tool_selector → policy_check → (approval_request → approval_gate | executor | responder)`.
+  `guardrails_in → router → planner / retriever / reasoner → tool_selector → policy_check → (approval_request → approval_gate | executor | responder) → guardrails_out → END`.
   A blocked input goes straight to the responder; `human_control` ends silently; `question` goes
   `retriever → reasoner`; task requests route through `planner` (`make_planner_node`) when a
   `PlannerPort` is wired, falling back to legacy `reasoner` routing when `planner=None` (or to
@@ -130,6 +130,8 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   `executor` passes `initiated_by = approved_by or "auto"`, clears `approved_by` on exit, streams
   `tool.*` live via [`emit_to_stream`](../src/felops/orchestrator/stream_events.py), and loops
   successful calls back to `reasoner` or hands off on `TOOL_FAILED` / `CONNECTOR_NOT_CONNECTED`.
+- **Guardrails v1 (Task 4.6)** ([`domain/guardrails.py`](../src/felops/domain/guardrails.py), [`ports/guardrails.py`](../src/felops/ports/guardrails.py), [`services/guardrails/`](../src/felops/services/guardrails/), [`nodes/guardrails.py`](../src/felops/orchestrator/nodes/guardrails.py), [ADR-0012](adr/ADR-0012-guardrails-v1-and-buffered-output-screening.md)):
+  Deterministic EN/AR `GuardrailsPort` + Chain-of-Responsibility `GuardrailsEngine` wired by default (`Container.guardrails`, `config/default.yaml` `guardrails:`, `GUARDRAILS__*` env overrides, `max_input_chars=32000`, `max_output_chars=65536` with overlapping-window scanning and `262144` fail-closed ceilings — zero midpoint smuggling). `guardrails_in` blocks EN/AR/obfuscated prompt-injection, delimiter-spoof (`<agent_config_data>`, `[[...]]`, Llama-3/ChatML/XML tags), and policy-bypass attacks with localized refusals (no `handoff.requested`), strips all Unicode `Cf`/format chars plus Arabic diacritics/tatweel and Persian/Urdu `ک`/`ی`/`ہ`, and skips silent modes (`human_control`, `closed`). `responder` defers final `AIMessage`/`message.final` emission to `guardrails_out`, and `reasoner` buffers mid-stream `writer()` deltas when `output_enabled=True` (`buffer_output_deltas`) so violating drafts never leak over SSE `message.delta` or `message.final`; on violation, `guardrails_out` emits a localized fallback, clears citations and checkpointed `draft_answer`, and logs only sanitized metadata (`workspace_id`, `conversation_id`, `rule_ids`, `categories` with ASCII/C1/`\u2028`/`\u2029` control-char escaping). Shared `is_arabic_locale` and `resolve_expected_language` live in `domain/guardrails.py` and drive `responder`, `approval_request`, and `guardrails_out`. `OutputLanguageCheck` skips tatweel/`Lm`, catches short unsupported scripts, and honors `unsupported_script_max_ratio`; `ForbiddenContentCheck` blocks internal markers, actual nested FelOps env-var names, credentials/tokens (`Bearer`, `sk-`, `sk_live_`/`sk_test_`, `gsk_`, `AIza`, `xox[baprs]-`, `gh[pousr]_`/`github_pat_`, `AKIA`/`ASIA`, JWT, PEM, Postgres URIs), word-boundary EN/AR profanity, configured terms/patterns, and conservatively parsed mention prohibitions while preserving `is_platform_template=True` handoff/approval templates. Live-verified against Postgres 16, Qdrant, existing TEI BGE-M3 (`felops_teidata`), Mock Backend, and DeepSeek (`tests/integration/test_guardrails_v1_live.py` 3/3 passed in 25.85s incl. live `forbidden.configured_term` and `lang.mismatch` SSE interceptions; TCP `uvicorn` walkthrough 9/9 passed in 12s; offline suite `3159 passed, 34 skipped, 59 deselected`; `lint-imports` 7/7 kept).
 - **Checkpoints** ([`adapters/postgres/`](../src/felops/adapters/postgres/), [`migrate.py`](../src/felops/app/migrate.py)):
   `DatabaseSettings.checkpointer_backend` supports `auto`, `postgres`, and `memory`. `auto`
   wires LangGraph's `AsyncPostgresSaver` (with `JsonPlusSerializer(allowed_msgpack_modules=STATE_TYPES)`)
@@ -411,6 +413,7 @@ was not read.
 | 4.1 | File prompt templates v1 | Done ([brief](work/4.1-file-prompt-templates-v1/brief.md), [plan](work/4.1-file-prompt-templates-v1/plan.md)) | [#44](https://github.com/FelOps-platform/felops-ai/issues/44) | [#174](https://github.com/FelOps-platform/felops-ai/pull/174) |
 | 4.2 | Conversation Manager | Done ([brief](work/4.2-conversation-manager/brief.md), [plan](work/4.2-conversation-manager/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#45](https://github.com/FelOps-platform/felops-ai/issues/45) | [#172](https://github.com/FelOps-platform/felops-ai/pull/172) |
 | 4.3 | `POST .../conversations/{id}/mode` | Verified ([brief](work/4.3-conversation-mode-endpoint/brief.md), [plan](work/4.3-conversation-mode-endpoint/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#46](https://github.com/FelOps-platform/felops-ai/issues/46) (close on merge) | [#173](https://github.com/FelOps-platform/felops-ai/pull/173) |
+| 4.6 | Guardrails v1 (injection regex, output language & forbidden content) | Verified ([brief](work/4.6-guardrails-v1/brief.md), [plan](work/4.6-guardrails-v1/plan.md), [ADR-0012](adr/ADR-0012-guardrails-v1-and-buffered-output-screening.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#49](https://github.com/FelOps-platform/felops-ai/issues/49) | [#176](https://github.com/FelOps-platform/felops-ai/pull/176) |
 
 ## In flight
 

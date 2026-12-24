@@ -35,7 +35,7 @@ from felops.domain.events import EventType
 from felops.domain.policy import Decision, PolicyDecision
 from felops.domain.state import AgentState, Approval, ApprovalStatus, TraceEvent
 from felops.domain.tools import render_effect_summary
-from felops.orchestrator.nodes._message_utils import is_arabic_conversation
+from felops.orchestrator.nodes._message_utils import resolve_expected_language
 from felops.orchestrator.nodes._plan_utils import as_utc, fail_active_plan, utc_now
 from felops.orchestrator.nodes.tool_selector import compute_params_hash
 from felops.ports.tools import ToolRegistryPort
@@ -281,9 +281,8 @@ def make_approval_request_node(
             approver_id=None,
         )
 
-        holding_text = (
-            _HOLDING_MESSAGE_AR if is_arabic_conversation(state) else _HOLDING_MESSAGE_EN
-        )
+        is_arabic = resolve_expected_language(state) == "ar"
+        holding_text = _HOLDING_MESSAGE_AR if is_arabic else _HOLDING_MESSAGE_EN
         holding_msg_id = str(uuid.uuid4())
         holding_ai_msg = AIMessage(content=holding_text, id=holding_msg_id)
 

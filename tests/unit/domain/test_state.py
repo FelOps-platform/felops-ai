@@ -9,6 +9,13 @@ from langgraph.graph.message import add_messages
 from pydantic import ValidationError
 
 from felops.domain.agent import HandoffReason
+from felops.domain.guardrails import (
+    GuardrailAction,
+    GuardrailCategory,
+    GuardrailResult,
+    GuardrailStage,
+    GuardrailViolation,
+)
 from felops.domain.retrieval_types import RetrievedChunk
 from felops.domain.state import (
     STATE_TYPES,
@@ -139,7 +146,17 @@ class TestToolCall:
     def test_state_types_allowlist(self):
         assert ToolCall in STATE_TYPES
         assert RetrievedChunk in STATE_TYPES
-        assert len(STATE_TYPES) == 15
+        assert len(STATE_TYPES) == 20
+        assert all(
+            guardrail_type in STATE_TYPES
+            for guardrail_type in (
+                GuardrailViolation,
+                GuardrailResult,
+                GuardrailAction,
+                GuardrailStage,
+                GuardrailCategory,
+            )
+        )
         assert all(t.__name__ != "SideEffectClass" for t in STATE_TYPES)
 
 

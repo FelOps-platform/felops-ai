@@ -34,8 +34,8 @@ from felops.domain.policy import PolicyDecision
 from felops.domain.state import AgentState, TraceEvent
 from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.nodes._message_utils import (
-    is_arabic_conversation,
     latest_human_text,
+    resolve_expected_language,
 )
 from felops.ports.conversations import ConversationManagerPort
 from felops.ports.prompts import PromptNotFound, PromptStore
@@ -222,44 +222,49 @@ _DENY_REASON_TO_KEY: dict[str, str] = {
 }
 
 
-def _select_reply(
+def _select_reply_with_meta(
     state: AgentState,
     *,
     llm_configured: bool,
-) -> tuple[str, list[dict[str, Any]]]:
+) -> tuple[str, list[dict[str, Any]], bool]:
+    """Return ``(text, citations, is_platform_template)`` for the turn."""
     human_text = latest_human_text(state, separator="\n")
-    is_arabic = is_arabic_conversation(state)
+    is_arabic = resolve_expected_language(state) == "ar"
 
     if state.guardrails_blocked:
-        return _localized("blocked", is_arabic=is_arabic), []
+        return _localized("blocked", is_arabic=is_arabic), [], True
 
     if state.handoff == HandoffReason.ASSISTANCE_REQUESTED:
-        return _localized("assistance_requested", is_arabic=is_arabic), []
+        return _localized("assistance_requested", is_arabic=is_arabic), [], True
 
     if state.handoff == HandoffReason.LOW_CONFIDENCE:
-        return _localized("low_confidence", is_arabic=is_arabic), []
+        return _localized("low_confidence", is_arabic=is_arabic), [], True
 
     if state.handoff == HandoffReason.TOOL_FAILED:
-        return _localized("tool_failed", is_arabic=is_arabic), []
+        return _localized("tool_failed", is_arabic=is_arabic), [], True
 
     if state.handoff == HandoffReason.CONNECTOR_NOT_CONNECTED:
-        return _localized("connector_not_connected", is_arabic=is_arabic), []
+        return _localized("connector_not_connected", is_arabic=is_arabic), [], True
 
     if state.handoff is not None:
-        return _localized("handoff_generic", is_arabic=is_arabic), []
+        return _localized("handoff_generic", is_arabic=is_arabic), [], True
 
     decision = state.policy_decision
     if decision is not None:
         if decision.decision is PolicyDecision.REQUIRE_APPROVAL:
-            return _localized("approval_required", is_arabic=is_arabic), []
+            return _localized("approval_required", is_arabic=is_arabic), [], True
         if decision.decision is PolicyDecision.DENY:
             if decision.reason == "duplicate_tool_call":
                 result = _duplicate_tool_result(state)
                 if result:
-                    return _localized("duplicate_tool_result", is_arabic=is_arabic) + result, []
-                return _localized("low_confidence", is_arabic=is_arabic), []
+                    return (
+                        _localized("duplicate_tool_result", is_arabic=is_arabic) + result,
+                        [],
+                        False,
+                    )
+                return _localized("low_confidence", is_arabic=is_arabic), [], True
             key = _DENY_REASON_TO_KEY.get(decision.reason or "", "tool_denied")
-            return _localized(key, is_arabic=is_arabic), []
+            return _localized(key, is_arabic=is_arabic), [], True
 
     if (
         state.route == "task"
@@ -267,20 +272,29 @@ def _select_reply(
         and not state.needs_clarification
         and not _has_completed_knowledge_answer(state)
     ):
-        return _localized("task_fallback", is_arabic=is_arabic), []
+        return _localized("task_fallback", is_arabic=is_arabic), [], True
 
     if state.route == "greeting":
         if not human_text.strip():
-            return _localized("clarification", is_arabic=is_arabic), []
-        return _localized("greeting", is_arabic=is_arabic), []
+            return _localized("clarification", is_arabic=is_arabic), [], True
+        return _localized("greeting", is_arabic=is_arabic), [], True
 
     if isinstance(state.draft_answer, str) and state.draft_answer.strip():
-        return state.draft_answer, list(state.citations)
+        return state.draft_answer, list(state.citations), False
 
     if not llm_configured:
-        return CANNED_REPLY, []
+        return CANNED_REPLY, [], True
 
-    return _localized("low_confidence", is_arabic=is_arabic), []
+    return _localized("low_confidence", is_arabic=is_arabic), [], True
+
+
+def _select_reply(
+    state: AgentState,
+    *,
+    llm_configured: bool,
+) -> tuple[str, list[dict[str, Any]]]:
+    text, citations, _ = _select_reply_with_meta(state, llm_configured=llm_configured)
+    return text, citations
 
 
 def _resolve_responder_version(
@@ -303,8 +317,9 @@ def _build_responder_update(
     effective_mode: str,
     prompt_store: PromptStore | None = None,
     sub_agent_id: str | None = None,
+    defer_final_emission: bool = False,
 ) -> dict[str, Any]:
-    """Build the finalized AIMessage and trace events for a non-silent turn.
+    """Build the finalized AIMessage and trace events (or deferred candidate fields).
 
     Trace events (in order, §7.2):
       1. ``handoff.requested`` with ``{reason}`` — only when ``handoff``
@@ -312,23 +327,46 @@ def _build_responder_update(
       2. ``message.final`` with ``{message_id, text, citations}`` — always.
 
     Guardrails-blocked and task-fallback branches carry no ``handoff`` in
-    state and therefore emit only ``message.final``.
+    state and therefore emit only ``message.final``. When
+    ``defer_final_emission=True``, candidate fields are written instead so
+    ``guardrails_out`` emits the final message, trace events, and prompt
+    version history after output screening.
     """
-    text, citations = _select_reply(state, llm_configured=llm_configured)
+    text, citations, is_platform_template = _select_reply_with_meta(
+        state, llm_configured=llm_configured
+    )
+    is_arabic = resolve_expected_language(state) == "ar"
     low_confidence_fallback = (
         state.handoff is None
         and llm_configured
         and not (isinstance(state.draft_answer, str) and state.draft_answer.strip())
-        and text
-        == _localized(
-            "low_confidence",
-            is_arabic=is_arabic_conversation(state),
-        )
+        and text == _localized("low_confidence", is_arabic=is_arabic)
     )
     handoff = (
         state.handoff
         or (HandoffReason.LOW_CONFIDENCE if low_confidence_fallback else None)
     )
+
+    effective_sub_agent = sub_agent_id if sub_agent_id is not None else state.sub_agent_id
+    version = _resolve_responder_version(prompt_store, effective_sub_agent)
+    merged_versions = dict(state.prompt_versions)
+    if version is not None:
+        merged_versions["responder"] = version
+
+    if defer_final_emission:
+        update: dict[str, Any] = {
+            "candidate_reply": text,
+            "candidate_citations": citations,
+            "candidate_is_platform_template": is_platform_template,
+            "responder_silent": False,
+            "handoff": handoff,
+        }
+        if handoff is not None and effective_mode == ConversationMode.ACTIVE.value:
+            update["conversation_mode"] = ConversationMode.ASSISTANCE_REQUESTED.value
+        if version is not None:
+            update["prompt_versions"] = merged_versions
+        return update
+
     message_id = str(uuid.uuid4())
     reply = AIMessage(content=text, id=message_id)
 
@@ -354,19 +392,14 @@ def _build_responder_update(
         )
     )
 
-    update: dict[str, Any] = {
+    update = {
         "messages": [reply],
         "execution_trace": trace_events,
         "handoff": handoff,
     }
     if handoff is not None and effective_mode == ConversationMode.ACTIVE.value:
         update["conversation_mode"] = ConversationMode.ASSISTANCE_REQUESTED.value
-
-    effective_sub_agent = sub_agent_id if sub_agent_id is not None else state.sub_agent_id
-    version = _resolve_responder_version(prompt_store, effective_sub_agent)
-    merged_versions = dict(state.prompt_versions)
     if version is not None:
-        merged_versions["responder"] = version
         update["prompt_versions"] = merged_versions
     if merged_versions:
         update["prompt_version_history"] = [
@@ -384,6 +417,7 @@ def make_responder_node(
     llm_configured: bool = False,
     prompt_store: PromptStore | None = None,
     conversation_manager: ConversationManagerPort | None = None,
+    defer_final_emission: bool = False,
 ) -> Callable[[AgentState], dict[str, Any] | Awaitable[dict[str, Any]]]:
     """Create a responder node with P0 stub or P1 fallback behavior.
 
@@ -398,6 +432,7 @@ def make_responder_node(
                 llm_configured=llm_configured,
                 effective_mode=state.conversation_mode,
                 prompt_store=prompt_store,
+                defer_final_emission=defer_final_emission,
             )
 
         return responder_node
@@ -417,6 +452,11 @@ def make_responder_node(
                 "conversation_mode": effective_mode,
                 "handoff": None,
             }
+            if defer_final_emission:
+                update["responder_silent"] = True
+                update["candidate_reply"] = None
+                update["candidate_citations"] = []
+                update["candidate_is_platform_template"] = False
             if thread is not None:
                 update["sub_agent_id"] = thread.active_sub_agent_id
             return update
@@ -430,6 +470,7 @@ def make_responder_node(
             effective_mode=effective_mode,
             prompt_store=prompt_store,
             sub_agent_id=effective_sub_agent,
+            defer_final_emission=defer_final_emission,
         )
         if thread is not None:
             if "conversation_mode" not in update:
