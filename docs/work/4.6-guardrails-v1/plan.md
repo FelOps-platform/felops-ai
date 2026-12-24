@@ -101,7 +101,7 @@ Replace the P1 pass-through `guardrails_in` stub with deterministic EN/AR prompt
 ### Fresh-eyes review & final docs
 
 - [x] **Done** · **Depends on:** Slice 5 · **Satisfies:** All ACs + `AGENTS.md` fresh review
-- **Scope:** Independent read-only `antigravity` review of `git diff dev...HEAD`, fix every actionable finding via the matching tier worker, re-run offline + live checks, update `docs/project-context.md`, mark `brief.md`/`plan.md` `Done`, and author `docs/work/4.6-guardrails-v1/overview.md`.
+- **Scope:** Independent read-only `antigravity` review of `git diff dev...HEAD`, fix every actionable finding via the matching tier worker, re-run offline + live checks, update `docs/project-context.md`, and mark `brief.md`/`plan.md` `Done`.
 
 ### Fresh-eyes review & resolution
 
