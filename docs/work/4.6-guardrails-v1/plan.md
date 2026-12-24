@@ -53,7 +53,7 @@ Replace the P1 pass-through `guardrails_in` stub with deterministic EN/AR prompt
 
 ## 4. Delivery roadmap
 
-### Slice 1 — Domain models, state fields & GuardrailsPort (`gamalosama1/task-4.6`)
+### Slice 1 — Domain models, state fields & GuardrailsPort (`gamal/feature/4.6-guardrails-v1`)
 
 - [x] **Done** · **Depends on:** None · **Satisfies:** `AC-1`
 - **Scope:** Add `src/felops/domain/guardrails.py`, register guardrail types and transient channels in `src/felops/domain/state.py`, add `src/felops/ports/guardrails.py`, and add unit tests including `JsonPlusSerializer` round-trip.
@@ -62,7 +62,7 @@ Replace the P1 pass-through `guardrails_in` stub with deterministic EN/AR prompt
 - **Worker tier:** `codex` (simple).
 - **Session notes:** Codex implemented `src/felops/domain/guardrails.py`, updated `src/felops/domain/state.py`, added `src/felops/ports/guardrails.py`, and added unit tests. After coordinator review requested updating the stale `len(STATE_TYPES) == 15` assertion in `tests/unit/domain/test_state.py`, enabling strict msgpack allowlisting in `tests/unit/domain/test_guardrails_domain.py`, and fixing the stale comment in `src/felops/domain/state.py`, Codex completed all fixes and coordinator re-verified green (`ruff` clean, `lint-imports` 7/7 kept across 191 files and 1008 deps, `93 passed in 0.28s`).
 
-### Slice 2 — Guardrails engine, checks & fixture test set (`gamalosama1/task-4.6`)
+### Slice 2 — Guardrails engine, checks & fixture test set (`gamal/feature/4.6-guardrails-v1`)
 
 - [x] **Done** · **Depends on:** Slice 1 · **Satisfies:** `AC-2`, `AC-3`, `AC-4`
 - **Scope:** Implement `src/felops/services/guardrails/` (`normalization.py`, `injection.py`, `output_checks.py`, `engine.py`, `__init__.py`), add `fixtures/guardrails/guardrails_v1_cases.json`, and add unit + ReDoS + dataset tests.
@@ -71,7 +71,7 @@ Replace the P1 pass-through `guardrails_in` stub with deterministic EN/AR prompt
 - **Worker tier:** `antigravity` (heavy/complex).
 - **Session notes:** Antigravity created the full `services/guardrails/` package, fixture dataset, and 47 unit/ReDoS/dataset tests. Coordinator line-by-line security review caught 6 bypass gaps (curly apostrophe folding, Arabic quote/markdown boundary lookarounds, Arabic possessive `ك` suffix, EN `ignore your instructions`/`show me your prompt`/XML `<system>` rules, case-insensitive `Bearer`/`postgresql://` secret detection, and `in your answer`/Arabic trailing-modifier stripping in `extract_prohibited_mentions`). Returned to Antigravity, fixed all 6 with regression cases (106 total dataset cases), and re-verified green (`ruff` clean, `lint-imports` 7/7 kept across 197 files and 1038 deps, `47 passed in 0.39s`).
 
-### Slice 3 — Orchestrator nodes, buffered streaming & graph wiring (`gamalosama1/task-4.6`)
+### Slice 3 — Orchestrator nodes, buffered streaming & graph wiring (`gamal/feature/4.6-guardrails-v1`)
 
 - [x] **Done** · **Depends on:** Slice 2 · **Satisfies:** `AC-2`, `AC-5`, `AC-6`, `AC-7 (partial)`
 - **Scope:** Add `resolve_expected_language` in `_message_utils.py`, upgrade `guardrails_in` and add `guardrails_out`, update `responder` (`defer_final_emission`), `reasoner` (`buffer_deltas_for_guardrails` and replace line-1245 TODO), `graph.py`, `nodes/__init__.py`, update `test_graph.py`, expand `test_guardrails_node.py`, and add `test_guardrails_e2e.py`.
@@ -80,7 +80,7 @@ Replace the P1 pass-through `guardrails_in` stub with deterministic EN/AR prompt
 - **Worker tier:** `antigravity` (heavy/complex).
 - **Session notes:** Antigravity implemented `resolve_expected_language`, upgraded `guardrails_in`, added `guardrails_out` with sanitized logging and deferred emission, added `defer_final_emission` to `responder`, gated all 4 `writer()` paths in `reasoner` behind `buffer_deltas_for_guardrails` (replacing line-1245 TODO with ADR-0012), wired `responder → guardrails_out → END` in `graph.py`, updated `test_graph.py`, expanded `test_guardrails_node.py`, and added `test_guardrails_e2e.py`. Coordinator reviewed diffs line-by-line (including `streamed_text`/`pending_delta` end-of-stream invariants and zero `felops.services` imports) and verified green (`ruff` clean, `lint-imports` 7/7 kept across 197 files and 1047 deps, worker reported 626 passed in full `tests/unit/orchestrator/`, coordinator re-ran 177 core orchestrator tests in 2.84s).
 
-### Slice 4 — Settings, defaults, container wiring & SSE buffering tests (`gamalosama1/task-4.6`)
+### Slice 4 — Settings, defaults, container wiring & SSE buffering tests (`gamal/feature/4.6-guardrails-v1`)
 
 - [x] **Done** · **Depends on:** Slice 3 · **Satisfies:** `AC-5`, `AC-7`
 - **Scope:** Add `GuardrailsSettings` in `src/felops/app/settings.py`, `guardrails:` defaults in `config/default.yaml`, wire `Container.guardrails` in `src/felops/app/container.py`, and add `tests/unit/app/test_guardrails_settings.py` and `tests/unit/services/test_guardrails_sse_buffering.py`.
@@ -89,7 +89,7 @@ Replace the P1 pass-through `guardrails_in` stub with deterministic EN/AR prompt
 - **Worker tier:** `opencode` (moderate).
 - **Session notes:** OpenCode added `GuardrailsSettings` (`hide_input_in_errors=True`, bool/bounds/blank/regex validators, lazy `to_guardrails_config()`), `guardrails:` defaults in `config/default.yaml`, `Container.guardrails` wiring (default-on, `GUARDRAILS__ENABLED=false`, explicit DI), and 61 tests across `test_guardrails_settings.py` and `test_guardrails_sse_buffering.py`. Coordinator reviewed full diff and verified green (`ruff` clean, `lint-imports` 7/7 kept across 197 files and 1051 deps, 61/61 new tests passed in 1.22s; worker reported full offline suite `3128 passed, 34 skipped, 56 deselected` with zero regressions).
 
-### Slice 5 — Live & online E2E verification (`gamalosama1/task-4.6`)
+### Slice 5 — Live & online E2E verification (`gamal/feature/4.6-guardrails-v1`)
 
 - [x] **Done** · **Depends on:** Slice 4 · **Satisfies:** `AC-8`
 - **Scope:** Add `tests/integration/test_guardrails_v1_live.py` covering live DeepSeek EN/AR benign chat, EN/AR/obfuscated/delimiter/bypass injection blocking + thread recovery, output language & forbidden-content SSE interception with zero leakage, grounded RAG with live TEI BGE-M3 (`felops_teidata`) + Qdrant, `human_control` silence on attacks, and post-approval output screening. Run live pytest AND a live `uvicorn` HTTP+SSE walkthrough.
