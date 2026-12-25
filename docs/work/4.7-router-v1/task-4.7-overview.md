@@ -120,7 +120,16 @@ All 66 curated bilingual cases (`33 EN / 33 AR`) were run live against `deepseek
 | Cleanup (`DELETE /knowledge-sources/{id}`) | `204 No Content` |
 | Server log redaction audit | `CANARY_CLEAN=true`, `KEY_CLEAN=true`, `ARABIC_TEXT_CLEAN=true`, `HANDOFF_TEXT_CLEAN=true`; zero fallbacks/retries; `router: sha256:7d19ef6bb980400f` on all 6 active turns |
 
-## 5. Rollback & Next Steps
+## 5. Test & Fixture Compaction
+
+Following initial verification, all 8 Task `4.7` test and fixture files were compacted across 3 orchestrated waves (`codex` → `opencode` → `antigravity`) with **zero edits to `src/`, `config/`, or `prompts/`** and **zero lost scenarios or assertions**:
+
+- **Total reduction:** **`-1,765` net lines** (`5,054` → `3,289` total branch insertions vs `dev`; Task `4.7` test/fixture lines cut **`-50.1%`** from `3,522` to `1,757`).
+- **Per-file line counts:** `router_v1_cases.json` (`602` → `68`), `test_router_domain.py` (`182` → `110`), `test_router_settings.py` (`116` → `74`), `test_container.py` (`-18` on the 4 new tests), `test_router_service.py` (`722` → `370`), `test_router_node.py` (`876` → `720`, lines 1–513 untouched), `test_router_v1_e2e.py` (`532` → `286`), and `test_router_v1_live.py` (`900` → `555`).
+- **Integrity:** Canonical JSON SHA-256 of `fixtures/router/router_v1_cases.json` stayed identical (`3f795db8...d596e`, 66 cases).
+- **Post-compaction verification:** `ruff` clean, `lint-imports` **7/7 kept** (192 files, 1021 deps), Compose config valid, agent harness check passed, `pytest -m "not live"` **`3138 passed, 34 skipped, 58 deselected`** (56.12s; 17 fewer collected test *functions* from combining related assertions), and live `test_router_v1_live.py` **`2 passed in 37.23s`** (`66/66 = 100.0%`, `0/66` fallbacks, `p50=846.1ms`, `p95=1423.1ms`, `max=1797.8ms`, zero `RuntimeWarning`).
+
+## 6. Rollback & Next Steps
 
 - **Instant runtime rollback:** Set `ROUTER__ENABLED=false` to return to deterministic EN/AR rules immediately without code rollback or migrations.
 - **Full rollback:** Clean `git revert` on `gamal/feature/4.7-router-v1`.
