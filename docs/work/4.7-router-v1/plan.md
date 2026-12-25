@@ -104,7 +104,7 @@ Replace deterministic-only P1 regex routing with a bounded small-LLM intent clas
 ### Fresh-eyes review & final docs
 
 - [x] **Done** · **Depends on:** Slice 5 · **Satisfies:** All ACs + `AGENTS.md` fresh review
-- **Scope:** Independent read-only `antigravity` review of full diff, fix every actionable finding via tier-matched workers, re-run offline CI + live checks, drop `felops_task47_live`, update `docs/project-context.md`, write `docs/work/4.7-router-v1/task-4.7-overview.md`, and mark `brief.md`/`plan.md` `Done`.
+- **Scope:** Independent read-only `antigravity` review of full diff, fix every actionable finding via tier-matched workers, re-run offline CI + live checks, drop `felops_task47_live`, update `docs/project-context.md`, and mark `brief.md`/`plan.md` `Done`.
 
 ### Fresh-eyes review & resolution
 
