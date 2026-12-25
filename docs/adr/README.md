@@ -28,3 +28,4 @@ Start from docs/templates/ADR-template.md or use the adr-writer skill.
 | [ADR-0009](ADR-0009-two-node-approval-gate-interrupt.md) | Two-node approval_request and approval_gate split around LangGraph interrupt() | Accepted | 2026-12-13 |
 | [ADR-0010](ADR-0010-bounded-planner-v0-port-and-hybrid-dispatch.md) | Bounded Planner v0 port separation, hybrid dispatch, and pause-safe duration caps | Accepted | 2026-12-16 |
 | [ADR-0011](ADR-0011-single-ai-message-store-and-conversation-control-plane.md) | Single AI-side message store, lean conversation control plane, and MVP one-way takeover policy | Accepted | 2026-12-20 |
+| [ADR-0013](ADR-0013-small-llm-intent-router-v1.md) | Small-LLM Intent Router v1, port separation, and deterministic fallback | Accepted | 2026-12-24 |

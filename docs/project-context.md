@@ -247,6 +247,8 @@ and tool (the UI's "action") are defined in the design doc's terminology table (
   or Contract §9 `message.final` payloads. `router` skips resolution in `human_control`,
   `wizard_block` is recorded only when rendered non-empty, and `reasoner` gates `tool_block` on
   the winning attempt actually appending it.
+- **Router v1 (Task 4.7)** ([`domain/router.py`](../src/felops/domain/router.py), [`ports/router.py`](../src/felops/ports/router.py), [`services/router.py`](../src/felops/services/router.py), [`nodes/router.py`](../src/felops/orchestrator/nodes/router.py), [`ADR-0013`](adr/ADR-0013-small-llm-intent-router-v1.md)):
+  `LLMIntentRouter` implements `IntentRouterPort` over four intents (`question`, `task`, `greeting`, `assistance_requested`), reusing the single audited deterministic EN/AR classifier and `sanitize_log_value` extracted into `domain/router.py` as its fail-safe fallback. It resolves `prompts/platform/router.md` by `sub_agent_id` (falling back cleanly to an embedded prompt even on unexpected `PromptStore` errors), frames bounded `<recent_history>` and `<latest_customer_message>` blocks with linear-time opening/closing XML frame-tag escaping, runs at `temperature=0.0`, `max_tokens=256` (bumped from `64` after live `deepseek-flash` truncated `ar_tricky_01`), and `timeout_seconds=5.0` with optional `router.model` override, handles one `json_validate_failed` downgrade and one transient retry inside the timeout budget, and parses strict duplicate-key-free JSON. `make_router_node` short-circuits silent modes (`human_control`, `closed`) and blank input with zero `intent_router` and zero `prompt_store` calls, maps `assistance_requested` to `route="greeting"` + `handoff=HandoffReason.ASSISTANCE_REQUESTED`, omits `prompt_versions` on crash fallback, propagates `asyncio.CancelledError`, emits zero `execution_trace` entries, and preserves sync compatibility (`make_router_node() is router`, `_contains_any`). `Container.intent_router` auto-wires when an LLM is configured and `router.enabled=True` (`ROUTER__*` overrides, instant disable via `ROUTER__ENABLED=false`), keeping `intent_router=None` as `build_graph()`'s default. Live-verified on `deepseek-flash` (`66/66 = 100.0%` vs P1 `45/66 = 68.2%`, `0/66` fallbacks, `p50=818.0ms`, `p95=1420.3ms`, 8/8 full-stack E2E + 8/8 live TCP `uvicorn` HTTP+SSE walkthrough; offline CI `3155 passed, 34 skipped, 58 deselected`).
 - **Tool domain** ([`domain/tools.py`](../src/felops/domain/tools.py), [`ports/tools.py`](../src/felops/ports/tools.py)):
   `SideEffectClass`, `ToolSpec`, `ToolOutcome` (including `deduplicated`), `ExecutionScope`, `ToolCallRequest`,
   `ProposedToolCall`, `ToolResult`, `ToolError`, `mock_preview_write`, pure `effective_tools(P, S)`
@@ -411,6 +413,7 @@ was not read.
 | 4.1 | File prompt templates v1 | Done ([brief](work/4.1-file-prompt-templates-v1/brief.md), [plan](work/4.1-file-prompt-templates-v1/plan.md)) | [#44](https://github.com/FelOps-platform/felops-ai/issues/44) | [#174](https://github.com/FelOps-platform/felops-ai/pull/174) |
 | 4.2 | Conversation Manager | Done ([brief](work/4.2-conversation-manager/brief.md), [plan](work/4.2-conversation-manager/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#45](https://github.com/FelOps-platform/felops-ai/issues/45) | [#172](https://github.com/FelOps-platform/felops-ai/pull/172) |
 | 4.3 | `POST .../conversations/{id}/mode` | Verified ([brief](work/4.3-conversation-mode-endpoint/brief.md), [plan](work/4.3-conversation-mode-endpoint/plan.md); live Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & DeepSeek verified) | [#46](https://github.com/FelOps-platform/felops-ai/issues/46) (close on merge) | [#173](https://github.com/FelOps-platform/felops-ai/pull/173) |
+| 4.7 | Router v1: small-LLM intent | Verified ([brief](work/4.7-router-v1/brief.md), [plan](work/4.7-router-v1/plan.md), [ADR-0013](adr/ADR-0013-small-llm-intent-router-v1.md); live `deepseek-flash` `66/66 = 100.0%`, `0/66` fallbacks, Postgres 16, TEI BGE-M3, Qdrant, Mock Backend & live HTTP+SSE verified) | [#50](https://github.com/FelOps-platform/felops-ai/issues/50) | – |
 
 ## In flight
 
@@ -432,10 +435,7 @@ was not read.
   LangGraph's `custom` stream ([`emit_to_stream`](../src/felops/orchestrator/stream_events.py)), while
   `state.execution_trace` records `retrieval.completed`, `approval.required`, `approval.resolved`, and `message.final`. The canonical
   `/trace` endpoint and Postgres events table are task 4.4.
-- **Router and responder remain deterministic:** `router` and `responder` now resolve
-  `prompts/platform/router.md` and `prompts/platform/responder.md` by `sub_agent_id` to record
-  content-hash versions in `AgentState.prompt_versions` (Task 4.1), but neither invokes an LLM yet;
-  LLM routing belongs to Task 4.7.
+- **Responder remains deterministic:** `router` now runs small-LLM intent classification with deterministic EN/AR fallback (Task `4.7`, [ADR-0013](adr/ADR-0013-small-llm-intent-router-v1.md)); `responder` still resolves `prompts/platform/responder.md` by `sub_agent_id` solely to record content-hash versions in `AgentState.prompt_versions` (Task `4.1`) without invoking an LLM.
 - **SSE replay is process-local:** [`EventBus`](../src/felops/services/event_bus.py) keeps a bounded
   history of 1000 events per conversation in memory; a restart wipes it and deltas are not retained,
   so durable `Last-Event-ID` replay is task 4.4.

@@ -31,6 +31,16 @@ planner:
   plan_timeout_seconds: 15.0
   max_duration_seconds: 45.0
 
+router:
+  enabled: true
+  model: null
+  timeout_seconds: 5.0
+  max_tokens: 256
+  max_history_messages: 6
+  max_message_chars: 1000
+  max_history_message_chars: 300
+  retry_on_transient: true
+
 backend:
   timeout: 10.0
   max_running_polls: 5

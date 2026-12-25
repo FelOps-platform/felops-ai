@@ -1,19 +1,24 @@
-"""Unit tests for the deterministic AR+EN router node (task 1.5)."""
+"""Unit tests for the router node: LLM-backed with EN+AR deterministic fallback (1.5, 4.7)."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from felops.domain.agent import DEFAULT_SUB_AGENT_ID, HandoffReason
 from felops.domain.conversation import ConversationMode
+from felops.domain.router import RouterMessage, RouterRequest, RouterResult
 from felops.domain.state import AgentState
 from felops.domain.workspace import WorkspaceContext
 from felops.orchestrator.nodes import make_router_node
 from felops.orchestrator.nodes.router import _contains_any, router
+from felops.ports.prompts import PromptScope, PromptVersion
 from felops.services.conversation_manager import ConversationManager
 
 _QA_SEED = Path(__file__).resolve().parents[3] / "fixtures" / "qa" / "qa_seed.jsonl"
@@ -504,3 +509,212 @@ class TestNoTraceEvent:
         result = router(_state(text))
         assert "execution_trace" not in result
         assert set(result) <= {"route", "handoff"}
+
+
+class _SpyIntentRouter:
+    def __init__(self, result=None, *, exc=None) -> None:
+        self._result, self._exc = result or RouterResult(intent="question"), exc
+        self.requests: list[RouterRequest] = []
+    async def classify(self, request: RouterRequest) -> RouterResult:
+        self.requests.append(request)
+        if self._exc is not None:
+            raise self._exc
+        return self._result
+class _SpyPromptStore:
+    def __init__(self, version="sha256:router-spy", template="classify") -> None:
+        self._version, self._template = version, template
+        self.calls: list[tuple[str, str | None]] = []
+    def resolve(self, name: str, sub_agent_id: str | None = None) -> PromptVersion:
+        self.calls.append((name, sub_agent_id))
+        return PromptVersion(name=name, version=self._version, template=self._template,
+                             scope=PromptScope.PLATFORM)
+class _StubConversationManager:
+    def __init__(self, thread) -> None:
+        self._thread, self.calls = thread, []
+    async def get_thread(self, ctx: WorkspaceContext, conversation_id: str):
+        self.calls.append((ctx, conversation_id))
+        return self._thread
+def _rm(role: str, content: str) -> RouterMessage:
+    return RouterMessage(role=role, content=content)
+class TestIntentRouterIntegration:
+    @pytest.mark.parametrize("bad_limit", [True, False, -1, 1.5, "6"])
+    def test_max_history_messages_validation_rejects_invalid_values(self, bad_limit):
+        with pytest.raises(ValueError, match="max_history_messages"):
+            make_router_node(max_history_messages=bad_limit)
+    @pytest.mark.asyncio
+    async def test_max_history_messages_zero_is_allowed_and_sends_empty_history(self):
+        spy = _SpyIntentRouter(RouterResult(intent="task"))
+        state = AgentState(workspace_id="ws-test", agent_id="agent-test", messages=[
+            HumanMessage(content="Can you check my order?"),
+            AIMessage(content="What is your order number?"), HumanMessage(content="#1042")])
+        result = await make_router_node(intent_router=spy, max_history_messages=0)(state)
+        assert result == {"route": "task"}
+        assert len(spy.requests) == 1 and spy.requests[0].history == ()
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("intent", "expected"), [
+        ("question", {"route": "question"}), ("task", {"route": "task"}),
+        ("greeting", {"route": "greeting"}),
+        ("assistance_requested",
+         {"route": "greeting", "handoff": HandoffReason.ASSISTANCE_REQUESTED})])
+    async def test_intent_router_maps_all_four_intents_without_trace(self, intent, expected):
+        spy = _SpyIntentRouter(RouterResult(intent=intent))
+        result = await make_router_node(intent_router=spy)(_state("ambiguous message"))
+        assert result == expected and "execution_trace" not in result
+        assert len(spy.requests) == 1
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["human_control", "closed"])
+    async def test_state_silent_modes_skip_intent_router_and_prompt_store(self, mode):
+        spy, store = _SpyIntentRouter(RouterResult(intent="task")), _SpyPromptStore()
+        node = make_router_node(prompt_store=store, intent_router=spy)
+        result = await node(_state("cancel my order", conversation_mode=mode))
+        assert result == {"route": "human_control"} and spy.requests == [] and store.calls == []
+        result = make_router_node(prompt_store=store)(_state("hello", conversation_mode=mode))
+        assert result == {"route": "human_control"} and store.calls == []
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", [ConversationMode.HUMAN_CONTROL, ConversationMode.CLOSED])
+    async def test_refreshed_silent_modes_skip_intent_router_and_prompt_store(self, mode):
+        cm, ctx = ConversationManager(), WorkspaceContext(workspace_id="ws-test")
+        await cm.set_mode(ctx, "conv-silent", mode, actor="op-1")
+        spy, store = _SpyIntentRouter(RouterResult(intent="task")), _SpyPromptStore()
+        state = _state("I need a human", conversation_mode="active").model_copy(
+            update={"conversation_id": "conv-silent"})
+        result = await make_router_node(cm, prompt_store=store, intent_router=spy)(state)
+        assert result == {"route": "human_control", "conversation_mode": mode.value,
+                          "sub_agent_id": DEFAULT_SUB_AGENT_ID}
+        assert spy.requests == [] and store.calls == []
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", ["", "   \n\t  "])
+    async def test_empty_input_skips_intent_router_and_prompt_store(self, text):
+        cm, ctx = ConversationManager(), WorkspaceContext(workspace_id="ws-test")
+        await cm.get_or_create_thread(ctx, "conv-empty")
+        spy, store = _SpyIntentRouter(RouterResult(intent="task")), _SpyPromptStore()
+        state = _state(text).model_copy(update={"conversation_id": "conv-empty"})
+        result = await make_router_node(cm, prompt_store=store, intent_router=spy)(state)
+        assert result == {"route": "greeting", "conversation_mode": ConversationMode.ACTIVE.value,
+                          "sub_agent_id": DEFAULT_SUB_AGENT_ID}
+        assert spy.requests == [] and store.calls == []
+    @pytest.mark.asyncio
+    async def test_no_messages_skips_intent_router_and_prompt_store(self):
+        spy, store = _SpyIntentRouter(RouterResult(intent="task")), _SpyPromptStore()
+        node = make_router_node(prompt_store=store, intent_router=spy)
+        result = await node(AgentState(workspace_id="ws-test", agent_id="agent-test"))
+        assert result == {"route": "greeting"} and spy.requests == [] and store.calls == []
+    @pytest.mark.asyncio
+    async def test_history_extraction_filters_skips_latest_human_and_bounds(self):
+        spy = _SpyIntentRouter(RouterResult(intent="task"))
+        state = AgentState(workspace_id="ws-test", agent_id="agent-test", messages=[
+            SystemMessage(content="system instruction"), HumanMessage(content="Earlier turn"),
+            AIMessage(content="Earlier reply"),
+            ToolMessage(content='{"ok": true}', tool_call_id="tc-1"),
+            HumanMessage(content=[{"type": "text", "text": "Can you check"},
+                                  {"type": "text", "text": "my order?"}]),
+            AIMessage(content="Sure, what is the order number?"), HumanMessage(content="#1042")])
+        await make_router_node(intent_router=spy, max_history_messages=3)(state)
+        assert len(spy.requests) == 1
+        req = spy.requests[0]
+        assert req.user_message == "#1042"
+        assert req.history == (
+            _rm("assistant", "Earlier reply"), _rm("user", "Can you check\nmy order?"),
+            _rm("assistant", "Sure, what is the order number?"))
+    @pytest.mark.asyncio
+    async def test_history_extraction_with_trailing_ai_message_still_excludes_latest_human(self):
+        spy = _SpyIntentRouter(RouterResult(intent="task"))
+        state = AgentState(workspace_id="ws-test", agent_id="agent-test", messages=[
+            HumanMessage(content="First question"), AIMessage(content="First answer"),
+            HumanMessage(content="Latest human"), AIMessage(content="Trailing assistant note")])
+        await make_router_node(intent_router=spy, max_history_messages=6)(state)
+        assert len(spy.requests) == 1
+        req = spy.requests[0]
+        assert req.user_message == "Latest human"
+        assert req.history == (
+            _rm("user", "First question"), _rm("assistant", "First answer"),
+            _rm("assistant", "Trailing assistant note"))
+    @pytest.mark.asyncio
+    async def test_prompt_versions_merge_from_dict_and_fallback_from_single_version(self):
+        state = _state("policy question").model_copy(
+            update={"prompt_versions": {"existing": "sha256:keep"}})
+        spy = _SpyIntentRouter(RouterResult(
+            intent="question", prompt_version="sha256:ignored",
+            prompt_versions={"router": "sha256:dict-v1", "router_extra": "sha256:extra-v1"}))
+        result = await make_router_node(intent_router=spy)(state)
+        assert result == {
+            "route": "question",
+            "prompt_versions": {"existing": "sha256:keep", "router": "sha256:dict-v1",
+                                "router_extra": "sha256:extra-v1"}}
+        assert "execution_trace" not in result
+        spy = _SpyIntentRouter(RouterResult(
+            intent="task", prompt_version="sha256:single-v1", prompt_versions={}))
+        result = await make_router_node(intent_router=spy)(state)
+        assert result == {
+            "route": "task",
+            "prompt_versions": {"existing": "sha256:keep", "router": "sha256:single-v1"}}
+        spy = _SpyIntentRouter(RouterResult(
+            intent="greeting", prompt_version=None, prompt_versions={}))
+        result = await make_router_node(intent_router=spy)(state)
+        assert result == {"route": "greeting"} and "prompt_versions" not in result
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("text", "expected"), [
+        ("cancel my order SECRET_CUSTOMER_TEXT_4412", {"route": "task"}),
+        ("I want to talk to a human SECRET_CUSTOMER_TEXT_4412",
+         {"route": "greeting", "handoff": HandoffReason.ASSISTANCE_REQUESTED})])
+    async def test_exception_falls_back_deterministically_with_sanitized_log(
+            self, caplog, text, expected):
+        cm, ctx = ConversationManager(), WorkspaceContext(workspace_id="ws\ntest\x00id")
+        await cm.get_or_create_thread(ctx, "conv\r\tid")
+        spy = _SpyIntentRouter(exc=RuntimeError("leaked: SENSITIVE_PII_TEXT_9981"))
+        store = _SpyPromptStore(version="sha256:fallback-router")
+        state = AgentState(
+            workspace_id="ws\ntest\x00id", agent_id="agent-test", sub_agent_id="sub\nagent",
+            conversation_id="conv\r\tid", messages=[HumanMessage(content=text)])
+        with caplog.at_level(logging.WARNING, logger="felops.orchestrator.nodes.router"):
+            result = await make_router_node(cm, prompt_store=store, intent_router=spy)(state)
+        assert result == {**expected, "conversation_mode": ConversationMode.ACTIVE.value,
+                          "sub_agent_id": DEFAULT_SUB_AGENT_ID}
+        assert "prompt_versions" not in result and store.calls == []
+        assert "execution_trace" not in result
+        assert "SENSITIVE_PII_TEXT_9981" not in caplog.text
+        assert "SECRET_CUSTOMER_TEXT_4412" not in caplog.text
+        assert "error_type=RuntimeError" in caplog.text
+        assert r"ws\ntest\x00id" in caplog.text and r"conv\r\tid" in caplog.text
+    @pytest.mark.asyncio
+    async def test_exception_fallback_does_not_double_crash_when_prompt_store_fails(self):
+        class _BrokenPromptStore:
+            def __init__(self):
+                self.calls = []
+            def resolve(self, name: str, sub_agent_id: str | None = None) -> PromptVersion:
+                self.calls.append((name, sub_agent_id))
+                raise OSError("broken prompt store")
+        store = _BrokenPromptStore()
+        spy = _SpyIntentRouter(exc=RuntimeError("router boom"))
+        result = await make_router_node(
+            prompt_store=store, intent_router=spy)(_state("Cancel my order"))
+        assert result == {"route": "task"} and "prompt_versions" not in result
+        assert store.calls == []
+    @pytest.mark.asyncio
+    async def test_cancelled_intent_router_propagates_cancelled_error(self):
+        class _BlockingIntentRouter:
+            def __init__(self):
+                self.started, self.block = asyncio.Event(), asyncio.Event()
+            async def classify(self, request: RouterRequest) -> RouterResult:
+                self.started.set()
+                await self.block.wait()
+                raise AssertionError("unreachable after cancellation")
+        blocking = _BlockingIntentRouter()
+        node = make_router_node(intent_router=blocking)
+        task = asyncio.create_task(node(_state("Cancel my order")))
+        await blocking.started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    @pytest.mark.asyncio
+    async def test_combined_conversation_manager_passes_refreshed_sub_agent_id(self):
+        thread = SimpleNamespace(
+            mode=ConversationMode.ACTIVE, active_sub_agent_id="billing_specialist")
+        cm = _StubConversationManager(thread)
+        spy = _SpyIntentRouter(RouterResult(intent="task"))
+        state = _state("Check invoice INV-2210").model_copy(update={
+            "conversation_id": "conv-sub", "sub_agent_id": "customer_support"})
+        result = await make_router_node(cm, intent_router=spy)(state)
+        assert len(spy.requests) == 1 and spy.requests[0].sub_agent_id == "billing_specialist"
+        assert result == {"route": "task", "conversation_mode": ConversationMode.ACTIVE.value,
+                          "sub_agent_id": "billing_specialist"}

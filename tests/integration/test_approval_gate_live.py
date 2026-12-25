@@ -863,6 +863,7 @@ async def test_message_service_waiting_approval_and_sse_envelopes_with_postgres_
                 database={"url": dsn, "checkpointer_backend": "postgres"},
                 embedding={"url": None},
                 vector={"url": None},
+                router={"enabled": False},
                 backend={"url": backend_url},
                 auth={"ai_identity_token": _TEST_AI_TOKEN},
             )

@@ -619,6 +619,33 @@ class PlannerSettings(BaseModel):
         return value
 
 
+class RouterSettings(BaseModel):
+    """Bounded small-LLM intent router limits (Task 4.7, ADR-0013)."""
+
+    enabled: bool = True
+    model: OptionalStr = None
+    timeout_seconds: float = Field(default=5.0, gt=0, le=30.0, allow_inf_nan=False)
+    max_tokens: int = Field(default=256, ge=16, le=1024)
+    max_history_messages: int = Field(default=6, ge=0, le=20)
+    max_message_chars: int = Field(default=1000, ge=100, le=8000)
+    max_history_message_chars: int = Field(default=300, ge=50, le=2000)
+    retry_on_transient: bool = True
+
+    @field_validator(
+        "timeout_seconds",
+        "max_tokens",
+        "max_history_messages",
+        "max_message_chars",
+        "max_history_message_chars",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_router_numbers(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("router numeric settings must be numbers, not bool")
+        return value
+
+
 class Settings(BaseSettings):
     """Single source of truth for runtime configuration."""
 
@@ -638,6 +665,7 @@ class Settings(BaseSettings):
     prompts: PromptSettings = Field(default_factory=PromptSettings)
     tools: ToolsSettings = Field(default_factory=ToolsSettings)
     planner: PlannerSettings = Field(default_factory=PlannerSettings)
+    router: RouterSettings = Field(default_factory=RouterSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
     backend: BackendSettings = Field(default_factory=BackendSettings)
     database: DatabaseSettings = Field(default_factory=DatabaseSettings)
